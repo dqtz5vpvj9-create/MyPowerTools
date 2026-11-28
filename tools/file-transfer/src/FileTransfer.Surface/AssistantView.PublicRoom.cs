@@ -13,10 +13,8 @@ internal sealed partial class AssistantView
     {
         await _core.PublicRoomAsync(action);
         if (action is "join" or "private")
-        {
             await SwitchConversationAsync(SharedConversationKey, null, "文件传输助手");
-            Sync();
-        }
+        Sync();
     }
 
     private void ShowPublicRoomSheet()

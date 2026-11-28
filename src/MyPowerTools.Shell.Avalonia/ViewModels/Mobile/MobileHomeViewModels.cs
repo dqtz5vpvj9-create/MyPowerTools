@@ -220,7 +220,7 @@ public sealed class MobileHomeViewModel : ObservableViewModel
 
             if (_tools.Find(entry.ToolId) is { } item)
             {
-                Recent.Add(new MobileRecentItemViewModel("\u203A", item.Title, $"最近打开 · {item.PlatformLabel}", "", item.ShowDetailCommand));
+                Recent.Add(new MobileRecentItemViewModel(item.IconGlyph, item.Title, $"最近打开 · {item.PlatformLabel}", "", item.ShowDetailCommand));
             }
         }
     }

@@ -138,7 +138,9 @@ internal sealed partial class AssistantView : UserControl, IMptAvaloniaSurfaceAc
         {
             var trimmed = (_pairCode.Text ?? "").Trim();
             if (_pairConfirm is not null) _pairConfirm.IsEnabled = _previewedPairCode is not null && trimmed == _previewedPairCode;
-            if (_sheetOpen && _sheetTitle.Text == "添加设备" && trimmed.StartsWith("mpt://pair/", StringComparison.Ordinal) && trimmed != _previewedPairCode)
+            if (_sheetOpen && _sheetTitle.Text == "添加设备"
+                && (trimmed.StartsWith("mpt://pair/", StringComparison.Ordinal) || trimmed.StartsWith("mpt://assistant/", StringComparison.Ordinal))
+                && trimmed != _previewedPairCode)
                 _ = RunAsync(PreviewPairAsync);
         };
 
@@ -1295,8 +1297,40 @@ internal sealed partial class AssistantView : UserControl, IMptAvaloniaSurfaceAc
             _core.PublishOnUi(_core.Snapshot with { Status = "这条内容还取不到文件，请稍后重试。" });
             return;
         }
-        var sent = await _core.SendAsync(null, [opened.Path!], targetDeviceId);
+        var sendPath = await MaterializeReadablePathAsync(opened.Path!, _pendingForward?.Name);
+        if (sendPath is null)
+        {
+            _core.PublishOnUi(_core.Snapshot with { Status = "无法读取外部目录中的文件，请重新下载后再转发。" });
+            return;
+        }
+        var sent = await _core.SendAsync(null, [sendPath], targetDeviceId);
         if (sent.Count > 0) _core.PublishOnUi(_core.Snapshot with { Status = SendStatus(targetDeviceId) });
+    }
+
+    private async Task<Stream?> OpenReadableStreamAsync(string path)
+    {
+        if (!path.StartsWith("content://", StringComparison.OrdinalIgnoreCase))
+            return File.Exists(path) ? File.OpenRead(path) : null;
+        if (!Uri.TryCreate(path, UriKind.Absolute, out var uri)) return null;
+        var provider = TopLevel.GetTopLevel(this)?.StorageProvider;
+        if (provider is null) return null;
+        var storageFile = await provider.TryGetFileFromPathAsync(uri);
+        return storageFile is null ? null : await storageFile.OpenReadAsync();
+    }
+
+    private async Task<string?> MaterializeReadablePathAsync(string path, string? fallbackName)
+    {
+        if (!path.StartsWith("content://", StringComparison.OrdinalIgnoreCase))
+            return File.Exists(path) ? path : null;
+        await using var source = await OpenReadableStreamAsync(path);
+        if (source is null) return null;
+        var name = string.IsNullOrWhiteSpace(fallbackName) ? "forward-" + Guid.NewGuid().ToString("N") : Path.GetFileName(fallbackName);
+        var staging = Path.Combine(_legacy.OutboxRoot, Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(staging);
+        var local = Path.Combine(staging, name);
+        await using var destination = File.Create(local);
+        await source.CopyToAsync(destination, _lifetime.Token);
+        return local;
     }
 
     /// <summary>
@@ -1567,6 +1601,14 @@ internal sealed partial class AssistantView : UserControl, IMptAvaloniaSurfaceAc
     {
         var token = _lifetime.Token;
         var code = (_linkCode.Text ?? "").Trim();
+        if (code.StartsWith("mpt://pair/", StringComparison.Ordinal))
+        {
+            var pairResult = await _legacy.CallAsync("pair.preview", new JsonObject { ["code"] = code });
+            if (token.IsCancellationRequested || !_sheetOpen) return;
+            var name = pairResult["name"]?.GetValue<string>() ?? pairResult["deviceName"]?.GetValue<string>() ?? "另一台设备";
+            _linkPreview.Text = $"已识别文件互传设备：{name}（确认后添加到通讯录）";
+            return;
+        }
         var preview = await _core.PreviewLinkAsync(code);
         if (token.IsCancellationRequested || !_sheetOpen) return;
         _linkPreview.Text = preview;
@@ -1574,10 +1616,21 @@ internal sealed partial class AssistantView : UserControl, IMptAvaloniaSurfaceAc
 
     private async Task ImportLinkAsync()
     {
-        await _core.ImportLinkAsync((_linkCode.Text ?? "").Trim());
+        var code = (_linkCode.Text ?? "").Trim();
+        if (code.StartsWith("mpt://pair/", StringComparison.Ordinal))
+        {
+            await _legacy.CallAsync("pair.import", new JsonObject { ["code"] = code });
+            await _legacy.RefreshAsync();
+            _linkCode.Text = "";
+            _linkPreview.Text = "";
+            ShowSheetFeedback("设备已添加到通讯录，可在设备私聊中互传文件。");
+            return;
+        }
+        await _core.ImportLinkAsync(code);
         _linkCode.Text = "";
         _linkPreview.Text = "";
         SyncLinkSheet();
+        ShowSheetFeedback("已加入共享会话。");
     }
 
     /// <summary>

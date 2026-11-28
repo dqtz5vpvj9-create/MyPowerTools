@@ -181,8 +181,19 @@ public sealed class MobileDevicesViewModel : ObservableViewModel
     public string RelaySummary => RelayConfigured
         ? (RelayRunning ? "同步服务可用" : RelayChecked ? "等待恢复连接" : "等待同步")
         : "同步服务尚未就绪";
-    public string RelayDetail => _data.Snapshot?.RelayDescription
-        ?? "待发内容会保留，连接恢复后继续发送。";
+    public string RelayDetail
+    {
+        get
+        {
+            var description = _data.Snapshot?.RelayDescription?.Trim();
+            if (string.IsNullOrEmpty(description) || description.TrimEnd('。') == RelaySummary)
+            {
+                return "待发内容会保留，连接恢复后继续发送。";
+            }
+
+            return description;
+        }
+    }
 
     /// <summary>True when the relay state is a measured result rather than "never checked".</summary>
     public bool RelayChecked => _data.Snapshot?.RelayChecked ?? false;
@@ -532,7 +543,7 @@ public sealed class MobileActivityViewModel : ObservableViewModel
                 if (_tools.Find(entry.ToolId) is { } item)
                 {
                     Items.Add(new MobileActivityItemViewModel(
-                        "\u203A",
+                        item.IconGlyph,
                         item.Title,
                         $"最近打开 · {item.PlatformLabel}",
                         "",

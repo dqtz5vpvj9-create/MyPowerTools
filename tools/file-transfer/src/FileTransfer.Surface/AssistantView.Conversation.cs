@@ -152,6 +152,17 @@ internal sealed partial class AssistantView
         _previewingPairCode = code;
         try
         {
+            if (code.StartsWith("mpt://assistant/", StringComparison.Ordinal))
+            {
+                var summary = await _core.PreviewLinkAsync(code);
+                if (!_sheetOpen || _sheetTitle.Text != "添加设备" || (_pairCode.Text ?? "").Trim() != code) return;
+                _pairPreview.Text = "已识别共享会话：" + summary;
+                _pairPreview.IsVisible = true;
+                _previewedPairCode = code;
+                if (_pairConfirm is not null) _pairConfirm.IsEnabled = true;
+                ClearSheetFeedback();
+                return;
+            }
             var result = await _legacy.CallAsync("pair.preview", new JsonObject { ["code"] = code });
             if (!_sheetOpen || _sheetTitle.Text != "添加设备" || (_pairCode.Text ?? "").Trim() != code) return;
             _pairPreview.Text = "已识别：" + (result["name"]?.GetValue<string>() ?? result["deviceName"]?.GetValue<string>() ?? "另一台设备") + " · 允许文件互传";
@@ -180,6 +191,17 @@ internal sealed partial class AssistantView
         if (_pairConfirm is not null) _pairConfirm.IsEnabled = false;
         try
         {
+            if (code.StartsWith("mpt://assistant/", StringComparison.Ordinal))
+            {
+                await _core.ImportLinkAsync(code);
+                _pairCode.Text = "";
+                _pairPreview.Text = "";
+                _pairPreview.IsVisible = false;
+                _previewedPairCode = null;
+                CloseSheet();
+                Sync();
+                return;
+            }
             var result = await _legacy.CallAsync("pair.import", new JsonObject { ["code"] = code });
             await _legacy.RefreshAsync();
             var id = result["deviceId"]?.GetValue<string>();
@@ -243,9 +265,18 @@ internal sealed partial class AssistantView
         }
         else
         {
+            var actionHint = item.State switch
+            {
+                AssistantItemState.Downloading => item.Size > 0 ? $"正在下载 {item.Progress:F0}%" : "正在下载",
+                AssistantItemState.Sending => item.Size > 0 ? $"正在发送 {item.Progress:F0}%" : "正在发送",
+                AssistantItemState.Queued => "等待传输",
+                AssistantItemState.Failed => "传输失败 · 点按菜单重试",
+                AssistantItemState.Cancelled => "已取消",
+                _ => item.NeedsDownload ? "点按下载" : "点按打开"
+            };
             var captionText = item.SizeText.Length > 0
-                ? item.SizeText + (item.NeedsDownload ? " · 点按下载" : " · 点按打开")
-                : (item.NeedsDownload ? "点按下载" : "点按打开");
+                ? item.SizeText + " · " + actionHint
+                : actionHint;
             var nameBlock = new TextBlock
             {
                 Text = item.DisplayName,
@@ -456,12 +487,19 @@ internal sealed partial class AssistantView
     private void ShowMessageMenu(AssistantItem item)
     {
         _sheetTitle.Text = "消息操作";
-        var actions = new StackPanel { Spacing = 2 };
-        void Add(string title, Func<Task> action)
+        var actionButtons = new List<Control>();
+        void Add(string title, Func<Task> action, bool destructive = false)
         {
             var button = MobileUi.QuietButton(title);
+            button.MinHeight = 50;
+            button.FontSize = 15;
+            button.FontWeight = FontWeight.Medium;
+            button.Padding = new Thickness(16, 12);
+            button.HorizontalContentAlignment = HorizontalAlignment.Left;
+            button.CornerRadius = new CornerRadius(0);
+            button.Bind(Button.ForegroundProperty, new DynamicResourceExtension(destructive ? "MptMobileWarningBrush" : "MptMobileTextBrush"));
             button.Click += async (_, _) => await RunAsync(action);
-            actions.Children.Add(button);
+            actionButtons.Add(button);
         }
         if (item.IsText) Add("复制文字", async () => { await CopyTextAsync(item.Text ?? ""); CloseSheet(); });
         Add("转发", () => { _pendingForward = item; ShowDeviceSheet(); return Task.CompletedTask; });
@@ -471,7 +509,7 @@ internal sealed partial class AssistantView
         var missingReceivedFile = item.IsIncoming && item.IsFile && item.State == AssistantItemState.Available && !isExternalUri && !File.Exists(item.LocalPath);
         if (item.CanRetry || missingReceivedFile)
             Add(missingReceivedFile ? "重新下载" : item.IsIncoming ? "重试接收" : "重试", async () => { CloseSheet(); await _core.RetryAsync(item.Id); });
-        if (item.CanCancel) Add(item.IsIncoming ? "取消接收" : "取消发送", async () => { CloseSheet(); await _core.CancelAsync(item.Id); });
+        if (item.CanCancel) Add(item.IsIncoming ? "取消接收" : "取消发送", async () => { CloseSheet(); await _core.CancelAsync(item.Id); }, destructive: true);
         Add("查看详情", () =>
         {
             _sheetTitle.Text = "消息详情";
@@ -488,7 +526,19 @@ internal sealed partial class AssistantView
             _sheetScroll.Content = detailStack;
             return Task.CompletedTask;
         });
-        _sheetScroll.Content = actions;
+
+        var list = new StackPanel { Spacing = 0 };
+        for (var i = 0; i < actionButtons.Count; i++)
+        {
+            if (i > 0)
+            {
+                var divider = MobileUi.Divider();
+                divider.Margin = new Thickness(16, 0);
+                list.Children.Add(divider);
+            }
+            list.Children.Add(actionButtons[i]);
+        }
+        _sheetScroll.Content = MobileUi.ListCard(list);
         OpenSheet();
     }
 
@@ -504,8 +554,12 @@ internal sealed partial class AssistantView
     private async Task SaveCopyAsync(AssistantItem item)
     {
         var opened = await _core.OpenAsync(item.Id);
-        if (!opened.HasPath) return;
-        var fileName = item.Name ?? Path.GetFileName(opened.Path!);
+        if (!opened.HasPath)
+        {
+            ShowSheetFeedback("文件尚未下载到本地，请先点按文件下载。", isWarning: true);
+            return;
+        }
+        var fileName = item.Name ?? (opened.Path!.StartsWith("content://", StringComparison.OrdinalIgnoreCase) ? item.DisplayName : Path.GetFileName(opened.Path!));
         var extension = Path.GetExtension(fileName);
         var target = await TopLevel.GetTopLevel(this)!.StorageProvider.SaveFilePickerAsync(new FilePickerSaveOptions
         {
@@ -515,10 +569,13 @@ internal sealed partial class AssistantView
                 [new FilePickerFileType(extension.TrimStart('.').ToUpperInvariant() + " 文件") { Patterns = ["*" + extension] }]
         });
         if (target is null) return;
-        await using var source = File.OpenRead(opened.Path!);
+        await using var source = await OpenReadableStreamAsync(opened.Path!);
+        if (source is null)
+            throw new FileNotFoundException("源文件不可读取，请先重新下载后再保存副本。");
         await using var destination = await target.OpenWriteAsync();
         await source.CopyToAsync(destination, _lifetime.Token);
         CloseSheet();
+        _core.PublishOnUi(_core.Snapshot with { Status = "副本已保存：" + fileName });
     }
 
     private Image? PreviewImage(string? path, double height)
