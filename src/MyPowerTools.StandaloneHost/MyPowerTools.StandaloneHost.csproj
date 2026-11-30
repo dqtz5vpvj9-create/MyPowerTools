@@ -3,7 +3,7 @@
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
     <TargetFramework>net8.0</TargetFramework>
-    <RollForward>Major</RollForward>
+    <RollForward>LatestMajor</RollForward>
     <AssemblyName>MptStandaloneHost</AssemblyName>
     <RootNamespace>MyPowerTools.StandaloneHost</RootNamespace>
     <ImplicitUsings>enable</ImplicitUsings>

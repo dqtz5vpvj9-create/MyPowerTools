@@ -5,6 +5,8 @@
     <!-- Generated artifact trees must never be treated as source files by SDK globs. -->
     <DefaultItemExcludes>$(DefaultItemExcludes);**/artifacts/**;**/bin/**;**/obj/**</DefaultItemExcludes>
     <LangVersion Condition="'$(LangVersion)' == ''">preview</LangVersion>
-    <RollForward Condition="'$(RollForward)' == ''">Major</RollForward>
+    <!-- LatestMajor keeps .NET 8 as the minimum runtime while preferring .NET 10 when installed,
+         so the Shell/Runner can load both net8.0 and net10.0 tool plugins without System.Runtime 10.0 misses. -->
+    <RollForward Condition="'$(RollForward)' == ''">LatestMajor</RollForward>
   </PropertyGroup>
 </Project>
