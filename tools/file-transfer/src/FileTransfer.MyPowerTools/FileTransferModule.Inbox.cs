@@ -112,10 +112,16 @@ public sealed partial class FileTransferModule
             _inboxCts = poll;
             try
             {
+                if (!_receivingEnabled || CustomRelayConfigured) continue;
                 var identity = await EnsureInboxAsync(poll.Token);
                 await Task.WhenAll(InboxRoutes.Select(route => ReceiveInboxRouteAsync(route, identity, poll.Token)));
             }
             catch (OperationCanceledException) { }
+            catch (Exception ex)
+            {
+                NoteInboxUnavailable(MptLogRedactor.Redact(ex.Message));
+                await WaitInboxEventAsync(Timeout.InfiniteTimeSpan);
+            }
             finally { if (ReferenceEquals(_inboxCts, poll)) _inboxCts = null; }
         }
     }
@@ -134,7 +140,7 @@ public sealed partial class FileTransferModule
                 {
                     var revision = _inboxRevisions.GetValueOrDefault(route.Id, -1);
                     var page = await client.PollAsync(revision < 0 ? null : revision, token: token);
-                    _inboxRevisions[route.Id] = page.HasMore ? -1 : page.Revision;
+                    // Keep the previous cursor until every item on this page was adopted.
                     _inboxRevision = page.Revision;
                     _inboxLastItems = page.Items.Count;
                     NoteInboxAvailable(route.Id);
@@ -147,6 +153,7 @@ public sealed partial class FileTransferModule
                         try { if (!await ReceiveInboxItemAsync(client, item, route.Id, token)) failed = true; }
                         finally { _inboxItemGate.Release(); }
                     }
+                    _inboxRevisions[route.Id] = failed || page.HasMore ? -1 : page.Revision;
                     if (failed) { await Task.Delay(backoff, token); backoff = Bump(backoff); }
                     else backoff = TimeSpan.FromSeconds(2);
                 }

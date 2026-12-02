@@ -53,6 +53,38 @@ public sealed class TailscalePeerSourceTests
         }
     }
 
+    [Fact]
+    public async Task StalledLocalApiFallsThroughToNextSocket()
+    {
+        var reader = new TailscaleStatusReader(new TailscaleEnvironment("linux", true, [], ["first", "second"]),
+            new FakeRunner(), new StalledLocalApi(), TimeSpan.FromMilliseconds(50));
+        Assert.True((await reader.ReadAsync(default).WaitAsync(TimeSpan.FromSeconds(3))).Available);
+    }
+
+    private sealed class StalledLocalApi : ITailscaleLocalApiTransport
+    {
+        public async Task<string> GetStatusAsync(string path, CancellationToken token)
+        {
+            if (path == "first") await Task.Delay(Timeout.Infinite, token);
+            return StatusJson;
+        }
+    }
+
+    [Fact]
+    public async Task ProcessOutputAboveBothCapsStillDrainsToExit()
+    {
+        var windows = OperatingSystem.IsWindows();
+        string[] command = windows
+            ? ["-NoProfile", "-NonInteractive", "-Command",
+                "$block = 'x' * 65536; foreach ($i in 1..140) { [Console]::Out.Write($block); [Console]::Error.Write($block) }"]
+            : ["-c", "head -c 9000000 /dev/zero; head -c 9000000 /dev/zero >&2"];
+        var result = await new ProcessRunner().RunAsync(windows ? "powershell.exe" : "/bin/sh", command,
+            TimeSpan.FromSeconds(15), default);
+        Assert.Equal(0, result.ExitCode);
+        Assert.Equal(8388608, result.StandardOutput.Length);
+        Assert.Equal(8388608, result.Error.Length);
+    }
+
     private sealed class FakeLocalApi : ITailscaleLocalApiTransport
     {
         public Func<string, string>? Handler { get; set; }

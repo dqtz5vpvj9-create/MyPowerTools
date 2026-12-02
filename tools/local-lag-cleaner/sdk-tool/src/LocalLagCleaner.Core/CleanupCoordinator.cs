@@ -316,10 +316,17 @@ public sealed class CleanupCoordinator
         }
         finally
         {
-            if (File.Exists(claimedPath))
-            {
-                File.Delete(claimedPath);
-            }
+            DeleteConsumedClaim(claimedPath);
+        }
+    }
+
+    internal static void DeleteConsumedClaim(string path)
+    {
+        try { File.Delete(path); }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            // A consumed claim has a unique plan id and cannot execute again.
+            System.Diagnostics.Trace.TraceWarning($"Could not remove consumed claim {path}: {exception.Message}");
         }
     }
 

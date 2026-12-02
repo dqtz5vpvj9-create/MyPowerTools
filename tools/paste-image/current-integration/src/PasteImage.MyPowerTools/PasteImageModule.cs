@@ -20,6 +20,10 @@ public sealed partial class PasteImageModule : IMptModule
     private readonly SemaphoreSlim _uploadGate = new(1, 1);
     private string _dataDirectory = "";
     private int _disposed;
+    private readonly CancellationTokenSource _shutdown = new();
+    private readonly CancellationToken _shutdownToken;
+
+    public PasteImageModule() => _shutdownToken = _shutdown.Token;
     private INotificationService? _notifications;
     private IClipboardImageService? _clipboard;
     private IKeyboardShortcutService? _keyboardShortcuts;
@@ -129,6 +133,10 @@ public sealed partial class PasteImageModule : IMptModule
 
     public async ValueTask<CommandExecutionResult> ExecuteCommandAsync(CommandRequest request, CancellationToken cancellationToken)
     {
+        if (Volatile.Read(ref _disposed) != 0)
+            return Failed(request, MptErrorCodes.CommandCancelled, "Paste Image is shutting down.");
+        using var invocation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _shutdownToken);
+        cancellationToken = invocation.Token;
         if (string.Equals(request.CommandId, "paste-image.inspect", StringComparison.OrdinalIgnoreCase))
         {
             var status = await GetStatusAsync(cancellationToken).ConfigureAwait(false);
@@ -204,22 +212,22 @@ public sealed partial class PasteImageModule : IMptModule
             // switched to during the upload. Guarding it needs a foreground-window platform
             // capability; a raw user32 P/Invoke here violates the tool-module architecture
             // rule enforced by PasteImageProductTests. See docs/HANDOFF_2026_09.md.
-            var shortcut = await SendAfterUploadShortcutAsync(profileWatch).ConfigureAwait(false);
+            var shortcut = await SendAfterUploadShortcutAsync(profileWatch, cancellationToken).ConfigureAwait(false);
             PublishUploadEvent(upload, shortcut, request, commandStartedUtc, profileWatch.Elapsed.TotalMilliseconds);
-            await NotifyAsync("Paste Image 上传成功", $"远端路径已复制：{upload.Item.RemotePath}", CancellationToken.None).ConfigureAwait(false);
+            await NotifyAsync("Paste Image 上传成功", $"远端路径已复制：{upload.Item.RemotePath}", cancellationToken).ConfigureAwait(false);
             return new CommandExecutionResult(request.InvocationId, request.CommandId, "succeeded", true, upload.Item.RemotePath);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             PublishEvent("upload.failed", "Image upload cancelled", "The clipboard image upload was cancelled.");
-            await NotifyAsync("Paste Image 已取消", "剪贴板图片上传已取消。", CancellationToken.None).ConfigureAwait(false);
+            await NotifyAsync("Paste Image 已取消", "剪贴板图片上传已取消。", cancellationToken).ConfigureAwait(false);
             return Failed(request, MptErrorCodes.CommandCancelled, "Clipboard image upload was cancelled.");
         }
         catch (Exception exception)
         {
             var message = MptLogRedactor.Redact(exception.Message);
             PublishEvent("upload.failed", "Image upload failed", message);
-            await NotifyAsync("Paste Image 上传失败", FriendlyNotificationMessage(message), CancellationToken.None).ConfigureAwait(false);
+            await NotifyAsync("Paste Image 上传失败", FriendlyNotificationMessage(message), cancellationToken).ConfigureAwait(false);
             return Failed(request, MptErrorCodes.RuntimeUnavailable, message, retryable: true);
         }
     }
@@ -319,9 +327,10 @@ public sealed partial class PasteImageModule : IMptModule
             return ValueTask.CompletedTask;
         }
 
+        _shutdown.Cancel();
+        _shutdown.Dispose();
         _events.Writer.TryComplete();
-        _historyGate.Dispose();
-        _uploadGate.Dispose();
+        // In-flight commands still release these managed gates in their finally blocks.
         return ValueTask.CompletedTask;
     }
 
@@ -350,12 +359,24 @@ public sealed partial class PasteImageModule : IMptModule
         var uploadGateAcquiredMilliseconds = profileWatch.Elapsed.TotalMilliseconds;
         try
         {
-            var captureStartedMilliseconds = profileWatch.Elapsed.TotalMilliseconds;
-            var image = await clipboard.ReadPngAsync(cancellationToken).ConfigureAwait(false);
-            var captureCompletedMilliseconds = profileWatch.Elapsed.TotalMilliseconds;
-
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeout.CancelAfter(TimeSpan.FromSeconds(timeoutSeconds));
+            var captureStartedMilliseconds = profileWatch.Elapsed.TotalMilliseconds;
+            // A clipboard provider can enter a synchronous native call before returning its Task.
+            // Capture is read-only. Only the invocation that still holds its deadline may transfer it.
+            var captureToken = timeout.Token;
+            var capture = Task.Run(() => clipboard.ReadPngAsync(captureToken), captureToken);
+            ClipboardImagePayload image;
+            try { image = await capture.WaitAsync(captureToken).ConfigureAwait(false); }
+            catch (OperationCanceledException) when (captureToken.IsCancellationRequested)
+            {
+                // Observe a late provider fault after the command has relinquished the capture.
+                _ = capture.ContinueWith(task => _ = task.Exception, CancellationToken.None,
+                    TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+                throw;
+            }
+            var captureCompletedMilliseconds = profileWatch.Elapsed.TotalMilliseconds;
+
             var ssh = await UploadPngViaSshAsync(
                 sshPath,
                 host,
@@ -367,7 +388,7 @@ public sealed partial class PasteImageModule : IMptModule
                 timeout.Token).ConfigureAwait(false);
 
             Trace.WriteLine($"Paste Image: Clipboard will be overwritten with remote path: {remotePath}");
-            await clipboard.WriteTextAsync(remotePath, cancellationToken).ConfigureAwait(false);
+            await clipboard.WriteTextAsync(remotePath, timeout.Token).ConfigureAwait(false);
             Trace.WriteLine("Paste Image: Clipboard now contains the remote path (original image data replaced).");
             var clipboardWriteCompletedMilliseconds = profileWatch.Elapsed.TotalMilliseconds;
             var previewDirectory = Path.Combine(_dataDirectory, "history");
@@ -397,6 +418,10 @@ public sealed partial class PasteImageModule : IMptModule
                 clipboardWriteCompletedMilliseconds,
                 previewWriteCompletedMilliseconds,
                 historyWriteCompletedMilliseconds);
+        }
+        catch (OperationCanceledException exception) when (!cancellationToken.IsCancellationRequested)
+        {
+            throw new TimeoutException($"Clipboard image upload exceeded {timeoutSeconds} seconds.", exception);
         }
         finally
         {
@@ -551,8 +576,17 @@ public sealed partial class PasteImageModule : IMptModule
         }
 
         using var process = Process.Start(startInfo) ?? throw new InvalidOperationException("Could not start ssh.");
+        return await TransferAsync(process, pngBytes, profileWatch, cancellationToken).ConfigureAwait(false);
+    }
+
+    internal static async Task<SshTransferProfile> TransferAsync(Process process, byte[] pngBytes,
+        Stopwatch profileWatch, CancellationToken cancellationToken)
+    {
         var processStartedMilliseconds = profileWatch.Elapsed.TotalMilliseconds;
         var stderrTask = process.StandardError.ReadToEndAsync(cancellationToken);
+        // Windows anonymous-pipe writes may already be blocked inside WriteFile.
+        // Closing the reader by terminating ssh unblocks the write on cancellation.
+        using var abort = cancellationToken.Register(() => TryKill(process));
         double stdinWrittenMilliseconds;
         try
         {
@@ -562,24 +596,14 @@ public sealed partial class PasteImageModule : IMptModule
             stdinWrittenMilliseconds = profileWatch.Elapsed.TotalMilliseconds;
             await process.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
         }
-        catch (OperationCanceledException)
-        {
-            if (!process.HasExited)
-            {
-                process.Kill(entireProcessTree: true);
-            }
-            throw;
-        }
         catch
         {
-            if (!process.HasExited)
-            {
-                process.Kill(entireProcessTree: true);
-            }
+            TryKill(process);
+            cancellationToken.ThrowIfCancellationRequested();
             throw;
         }
 
-        var stderr = MptLogRedactor.Redact((await stderrTask.ConfigureAwait(false)).Trim());
+        var stderr = MptLogRedactor.Redact((await stderrTask.WaitAsync(cancellationToken).ConfigureAwait(false)).Trim());
         if (process.ExitCode != 0)
         {
             throw new IOException($"ssh exited with code {process.ExitCode}: {stderr}");
@@ -588,6 +612,16 @@ public sealed partial class PasteImageModule : IMptModule
             processStartedMilliseconds,
             stdinWrittenMilliseconds,
             profileWatch.Elapsed.TotalMilliseconds);
+    }
+
+    private static void TryKill(Process process)
+    {
+        try { process.Kill(entireProcessTree: true); }
+        catch (InvalidOperationException) { } // The process has already exited.
+        catch (System.ComponentModel.Win32Exception exception)
+        {
+            Trace.TraceWarning($"Could not terminate ssh: {exception.Message}");
+        }
     }
 
     private static string? FindOpenSshExecutable()
@@ -753,7 +787,7 @@ public sealed partial class PasteImageModule : IMptModule
 
     private static double RoundProfile(double value) => Math.Round(value, 2);
 
-    private async Task<AfterUploadShortcutProfile> SendAfterUploadShortcutAsync(Stopwatch profileWatch)
+    private async Task<AfterUploadShortcutProfile> SendAfterUploadShortcutAsync(Stopwatch profileWatch, CancellationToken cancellationToken)
     {
         var gesture = ReadAfterUploadShortcut();
         if (string.IsNullOrWhiteSpace(gesture))
@@ -775,7 +809,7 @@ public sealed partial class PasteImageModule : IMptModule
         var startedMilliseconds = profileWatch.Elapsed.TotalMilliseconds;
         try
         {
-            var result = await _keyboardShortcuts.SendAsync(gesture, CancellationToken.None).ConfigureAwait(false);
+            var result = await _keyboardShortcuts.SendAsync(gesture, cancellationToken).ConfigureAwait(false);
             return new AfterUploadShortcutProfile(
                 gesture,
                 true,
@@ -849,7 +883,7 @@ public sealed partial class PasteImageModule : IMptModule
         double PreviewWriteCompletedMilliseconds,
         double HistoryWriteCompletedMilliseconds);
 
-    private sealed record SshTransferProfile(
+    internal sealed record SshTransferProfile(
         double ProcessStartedMilliseconds,
         double StdinWrittenMilliseconds,
         double ProcessExitedMilliseconds);

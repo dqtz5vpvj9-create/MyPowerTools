@@ -80,7 +80,7 @@ public static class NssmElevatedClient
             ["moduleId"] = "nssm-manager",
             ["operation"] = operation,
             ["createdAt"] = now.ToString("O", CultureInfo.InvariantCulture),
-            ["expiresAt"] = now.AddMinutes(5).ToString("O", CultureInfo.InvariantCulture),
+            ["expiresAt"] = now.AddMinutes(3).ToString("O", CultureInfo.InvariantCulture),
             ["arguments"] = safeArguments,
             ["broker"] = new JsonObject { ["path"] = brokerPath, ["sha256"] = brokerHash }
         };
@@ -100,9 +100,9 @@ public static class NssmElevatedClient
             };
             if (!alreadyElevated) info.Verb = "runas";
             foreach (var argument in new[] { "nssm-service", "execute-request", "--request-file", requestPath, "--token", token, "--digest", digest, "--broker-sha256", brokerHash }) info.ArgumentList.Add(argument);
-            using var process = StartElevated(info);
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             deadline.CancelAfter(TimeSpan.FromMinutes(3));
+            using var process = await AwaitLaunchAsync(() => StartElevated(info), deadline.Token).ConfigureAwait(false);
             var processExit = process.WaitForExitAsync(deadline.Token);
             if (secretPipe is not null)
             {
@@ -187,6 +187,25 @@ public static class NssmElevatedClient
             if (found is not null) return Path.GetFullPath(found);
         }
         throw new FileNotFoundException("Packaged nssm-manager.exe was not found.");
+    }
+
+    internal static async Task<Process> AwaitLaunchAsync(Func<Process> start, CancellationToken token)
+    {
+        var launch = Task.Run(start, token);
+        try { return await launch.WaitAsync(token).ConfigureAwait(false); }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            // ShellExecute may still be waiting for consent. ExecuteAsync removes the request
+            // file as it unwinds and the broker independently checks request expiration.
+            _ = DisposeLateLaunchAsync(launch);
+            throw;
+        }
+    }
+
+    private static async Task DisposeLateLaunchAsync(Task<Process> launch)
+    {
+        try { using var process = await launch.ConfigureAwait(false); }
+        catch (Exception exception) { Trace.TraceInformation($"Broker launch ended: {exception.Message}"); }
     }
 
     private static Process StartElevated(ProcessStartInfo info)

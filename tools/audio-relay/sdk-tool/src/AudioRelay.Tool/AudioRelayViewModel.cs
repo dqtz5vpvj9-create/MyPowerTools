@@ -1,3 +1,5 @@
+using System.Diagnostics;
+using System.ComponentModel;
 using System.Text.Json.Nodes;
 using MyPowerTools.AvaloniaSdk;
 
@@ -7,6 +9,7 @@ public sealed class AudioRelayViewModel : MptObservableViewModel, IDisposable
 {
     private readonly MptAvaloniaSurfaceContext _context;
     private readonly CancellationTokenSource _lifetime = new();
+    private CancellationTokenSource? _processWatch;
     private int _disposed;
     private bool _isBusy;
     private bool _isInstalled;
@@ -64,6 +67,7 @@ public sealed class AudioRelayViewModel : MptObservableViewModel, IDisposable
             ActionMessage = IsInstalled
                 ? "MyPowerTools 只负责检测和启动；音频源、手机连接与延迟参数仍由 AudioRelay 管理。"
                 : "安装完成后回到这里点“刷新状态”，MyPowerTools 会自动识别官方安装。";
+            WatchForExit(payload["processIds"] as JsonArray);
             _context.Log(new MptSurfaceLogEntry("info", $"AudioRelay status: installed={IsInstalled}; running={IsRunning}.", DateTimeOffset.UtcNow));
         }
         catch (OperationCanceledException) when (Volatile.Read(ref _disposed) != 0)
@@ -83,6 +87,51 @@ public sealed class AudioRelayViewModel : MptObservableViewModel, IDisposable
         }
     }
 
+    private void WatchForExit(JsonArray? ids)
+    {
+        _processWatch?.Cancel();
+        _processWatch = null;
+        if (ids is not { Count: > 0 } || Volatile.Read(ref _disposed) != 0) return;
+        var watch = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
+        _processWatch = watch;
+        _ = ObserveExitAsync(ids.Select(id => id!.GetValue<int>()).ToArray(), watch);
+    }
+
+    private async Task ObserveExitAsync(int[] ids, CancellationTokenSource watch)
+    {
+        try
+        {
+            await Task.WhenAll(ids.Select(id => WaitForExitAsync(id, watch.Token)));
+            if (!watch.IsCancellationRequested)
+            {
+                IsRunning = false;
+                StatusText = "AudioRelay 已退出。";
+            }
+        }
+        catch (OperationCanceledException) when (watch.IsCancellationRequested) { }
+        catch (Win32Exception exception)
+        {
+            _context.Log(new MptSurfaceLogEntry("warning", exception.Message, DateTimeOffset.UtcNow));
+        }
+        finally
+        {
+            if (ReferenceEquals(_processWatch, watch)) _processWatch = null;
+            watch.Dispose();
+        }
+    }
+
+    private static async Task WaitForExitAsync(int id, CancellationToken token)
+    {
+        try
+        {
+            using var process = Process.GetProcessById(id);
+            if (string.Equals(process.ProcessName, "AudioRelay", StringComparison.OrdinalIgnoreCase))
+                await process.WaitForExitAsync(token);
+        }
+        catch (ArgumentException) { } // Exited between snapshot and registration.
+        catch (InvalidOperationException) { } // Exited before its name could be read.
+    }
+
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
@@ -97,18 +146,7 @@ public sealed class AudioRelayViewModel : MptObservableViewModel, IDisposable
     private async Task LaunchAsync()
     {
         if (!await ExecuteActionAsync("audio-relay.launch", "已启动 AudioRelay。请在 AudioRelay 中选择音频源和接收设备。")) return;
-        try
-        {
-            if (Volatile.Read(ref _disposed) != 0) return;
-            await Task.Delay(500, _lifetime.Token);
-            await RefreshAsync();
-        }
-        catch (OperationCanceledException)
-        {
-        }
-        catch (ObjectDisposedException) when (Volatile.Read(ref _disposed) != 0)
-        {
-        }
+        await RefreshAsync();
     }
 
     private async Task<bool> ExecuteActionAsync(string commandId, string successMessage)

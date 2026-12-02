@@ -80,6 +80,7 @@ internal sealed partial class AssistantView : UserControl, IMptAvaloniaSurfaceAc
     /// reopening the tool does not inherit a cancelled token and silently drop every later callback.
     /// </summary>
     private CancellationTokenSource _lifetime = new();
+    private CancellationTokenSource _credentials = new();
     private readonly TextBox _linkCode = MobileUi.FieldBox("粘贴连接码");
     private readonly TextBlock _linkPreview = MobileUi.Caption("");
     private readonly TextBlock _linkState = MobileUi.Caption("");
@@ -859,8 +860,9 @@ internal sealed partial class AssistantView : UserControl, IMptAvaloniaSurfaceAc
     /// <summary>Cancels this sheet's credential round-trips and re-arms the lifetime for the next open.</summary>
     private void CancelCredentialWork()
     {
-        _lifetime.Cancel();
-        _lifetime = new CancellationTokenSource();
+        _credentials.Cancel();
+        _credentials.Dispose();
+        _credentials = new CancellationTokenSource();
     }
 
     internal bool IsSheetOpen => _sheetOpen;
@@ -938,7 +940,11 @@ internal sealed partial class AssistantView : UserControl, IMptAvaloniaSurfaceAc
         if (_attached) return;
         _attached = true;
         // A fresh page gets a fresh lifetime: the previous one was cancelled on detach.
-        if (_lifetime.IsCancellationRequested) _lifetime = new CancellationTokenSource();
+        if (_lifetime.IsCancellationRequested)
+        {
+            _lifetime.Dispose();
+            _lifetime = new CancellationTokenSource();
+        }
         _ = EnsureDraftLoadedAsync();
         _core.Changed += Sync;
         _legacy.Changed += Sync;
@@ -960,6 +966,7 @@ internal sealed partial class AssistantView : UserControl, IMptAvaloniaSurfaceAc
         _core.Changed -= Sync;
         _legacy.Changed -= Sync;
         _core.CancelDiscovery();
+        CancelCredentialWork();
         _lifetime.Cancel();
         foreach (var image in _imagePreviews.Values) image.Dispose();
         _imagePreviews.Clear();
@@ -1400,14 +1407,7 @@ internal sealed partial class AssistantView : UserControl, IMptAvaloniaSurfaceAc
     {
         try
         {
-            var name = string.IsNullOrWhiteSpace(item.Name) ? Guid.NewGuid().ToString("N") : Path.GetFileName(item.Name);
-            var staging = Path.Combine(_legacy.OutboxRoot, Guid.NewGuid().ToString("N"));
-            Directory.CreateDirectory(staging);
-            var local = Path.Combine(staging, name);
-            await using var input = await item.OpenReadAsync();
-            await using var output = File.Create(local);
-            await input.CopyToAsync(output, _lifetime.Token);
-            return local;
+            return await _legacy.StageAsync(item.Name, () => item.OpenReadAsync(), _lifetime.Token);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
         {
@@ -1531,7 +1531,7 @@ internal sealed partial class AssistantView : UserControl, IMptAvaloniaSurfaceAc
     /// </summary>
     private async Task ShowMyLinkAsync()
     {
-        var token = _lifetime.Token;
+        var token = _credentials.Token;
         var code = await _core.ExportLinkAsync();
         // The user may have closed the sheet while the module was answering; a credential must not
         // appear after that.
@@ -1561,7 +1561,7 @@ internal sealed partial class AssistantView : UserControl, IMptAvaloniaSurfaceAc
     /// <summary>Copying is the user's separate, explicit choice; showing the code never copies it.</summary>
     private async Task CopyMyLinkAsync()
     {
-        var token = _lifetime.Token;
+        var token = _credentials.Token;
         var code = await _core.ExportLinkAsync();
         if (token.IsCancellationRequested || !_sheetOpen) return;
         await CopyTextAsync(code);
@@ -1580,7 +1580,7 @@ internal sealed partial class AssistantView : UserControl, IMptAvaloniaSurfaceAc
             _core.PublishOnUi(_core.Snapshot with { Status = "当前设备没有可用的扫码能力，请手动粘贴连接码。" });
             return;
         }
-        var token = _lifetime.Token;
+        var token = _credentials.Token;
         var code = await scan(token);
         // The sheet may have been closed while the camera was open: then nothing is revealed.
         if (token.IsCancellationRequested || !_sheetOpen) return;
@@ -1597,7 +1597,7 @@ internal sealed partial class AssistantView : UserControl, IMptAvaloniaSurfaceAc
 
     private async Task PreviewLinkAsync()
     {
-        var token = _lifetime.Token;
+        var token = _credentials.Token;
         var code = (_linkCode.Text ?? "").Trim();
         if (code.StartsWith("mpt://pair/", StringComparison.Ordinal))
         {

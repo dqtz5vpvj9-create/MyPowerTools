@@ -149,6 +149,8 @@ public sealed class ControlSurfaceViewModel : MptObservableViewModel
     private bool _busy;
     private bool _loaded;
     private IDisposable? _subscription;
+    private CancellationTokenSource? _attachment;
+    private long _loadVersion;
     private bool _refreshing;
     private bool _refreshPending;
     private int _refreshes;
@@ -209,12 +211,21 @@ public sealed class ControlSurfaceViewModel : MptObservableViewModel
     public void Attach(Func<Action<MptSurfaceEvent>, IDisposable>? subscribe)
     {
         Detach();
+        var attachment = _attachment = new CancellationTokenSource();
         if (subscribe is null) return;
-        _subscription = subscribe(HandleSurfaceEvent);
+        _subscription = subscribe(evt =>
+        {
+            if (ReferenceEquals(attachment, _attachment)) HandleSurfaceEvent(evt);
+        });
     }
 
     public void Detach()
     {
+        var previous = _attachment;
+        _attachment = null;
+        Interlocked.Increment(ref _loadVersion);
+        previous?.Cancel();
+        previous?.Dispose();
         _subscription?.Dispose();
         _subscription = null;
         _refreshPending = false;
@@ -250,31 +261,32 @@ public sealed class ControlSurfaceViewModel : MptObservableViewModel
             while (_refreshPending)
             {
                 _refreshPending = false;
-                await LoadAsync();
+                try { await LoadAsync(); }
+                catch (OperationCanceledException) { }
+                catch (Exception ex) { ReportFailure(ex, "无法刷新网关状态，请重试。"); }
                 await Task.Yield();
             }
-        }
-        catch (OperationCanceledException) { }
-        catch (Exception ex)
-        {
-            ReportFailure(ex, "无法刷新网关状态，请重试。");
         }
         finally { _refreshing = false; }
     }
 
     public async Task LoadAsync(CancellationToken cancellationToken = default)
     {
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var version = Interlocked.Increment(ref _loadVersion);
+        var attachment = _attachment?.Token ?? default;
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, attachment);
         deadline.CancelAfter(TimeSpan.FromSeconds(30));
         JsonObject payload;
         try
         {
             payload = await _host.ExecuteModuleCommandAsync($"{ModuleId}.inspect", new JsonObject { ["includeCatalog"] = true }, deadline.Token).WaitAsync(deadline.Token);
         }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        catch (Exception) when (version != Volatile.Read(ref _loadVersion) && !deadline.IsCancellationRequested) { return; }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && !attachment.IsCancellationRequested)
         {
             throw new TimeoutException("Gateway inspection timed out.");
         }
+        if (version != Volatile.Read(ref _loadVersion)) return;
         Apply(payload);
         _loaded = true;
         Interlocked.Increment(ref _refreshes);
@@ -416,7 +428,7 @@ public sealed class ControlSurfaceViewModel : MptObservableViewModel
     {
         await RunAsync(async () =>
         {
-            await _host.ExecuteModuleCommandAsync($"{ModuleId}.listener.start", new JsonObject
+            await ModuleCommandAsync($"{ModuleId}.listener.start", new JsonObject
             {
                 ["address"] = Address,
                 ["port"] = ParsePort()
@@ -429,7 +441,7 @@ public sealed class ControlSurfaceViewModel : MptObservableViewModel
     {
         await RunAsync(async () =>
         {
-            await _host.ExecuteModuleCommandAsync($"{ModuleId}.listener.stop", new JsonObject(), cancellationToken);
+            await ModuleCommandAsync($"{ModuleId}.listener.stop", new JsonObject(), cancellationToken);
             await LoadAsync(cancellationToken);
         }, cancellationToken);
     }
@@ -439,7 +451,7 @@ public sealed class ControlSurfaceViewModel : MptObservableViewModel
         var revealGeneration = _codeRevealGeneration;
         await RunAsync(async () =>
         {
-            var payload = await _host.ExecuteModuleCommandAsync($"{ModuleId}.grant.create", new JsonObject
+            var payload = await ModuleCommandAsync($"{ModuleId}.grant.create", new JsonObject
             {
                 ["deviceName"] = NewDeviceName,
                 ["allowElevated"] = NewAllowElevated,
@@ -457,7 +469,7 @@ public sealed class ControlSurfaceViewModel : MptObservableViewModel
         var revealGeneration = _codeRevealGeneration;
         await RunAsync(async () =>
         {
-            var payload = await _host.ExecuteModuleCommandAsync($"{ModuleId}.grant.code", new JsonObject { ["grantId"] = grantId }, cancellationToken);
+            var payload = await ModuleCommandAsync($"{ModuleId}.grant.code", new JsonObject { ["grantId"] = grantId }, cancellationToken);
             if (revealGeneration == _codeRevealGeneration) ShowCode(payload);
         }, cancellationToken);
     }
@@ -466,7 +478,7 @@ public sealed class ControlSurfaceViewModel : MptObservableViewModel
     {
         await RunAsync(async () =>
         {
-            await _host.ExecuteModuleCommandAsync($"{ModuleId}.grant.revoke", new JsonObject { ["grantId"] = grantId }, cancellationToken);
+            await ModuleCommandAsync($"{ModuleId}.grant.revoke", new JsonObject { ["grantId"] = grantId }, cancellationToken);
             // A revoked code is dead: it must not stay on screen (or in a scannable QR) after this.
             if (string.Equals(_createdCodeGrantId, grantId, StringComparison.Ordinal)) ClearCreatedCode();
             await LoadAsync(cancellationToken);
@@ -501,7 +513,7 @@ public sealed class ControlSurfaceViewModel : MptObservableViewModel
         await RunAsync(async () =>
         {
             var existing = Grants.FirstOrDefault(row => row.GrantId == grantId);
-            await _host.ExecuteModuleCommandAsync($"{ModuleId}.grant.update", new JsonObject
+            await ModuleCommandAsync($"{ModuleId}.grant.update", new JsonObject
             {
                 ["grantId"] = grantId,
                 ["deviceName"] = existing?.DeviceName ?? "",
@@ -532,18 +544,22 @@ public sealed class ControlSurfaceViewModel : MptObservableViewModel
                 return;
             }
 
-            var claim = await _host.ExecuteModuleCommandAsync($"{ModuleId}.confirmation.claim",
+            var claim = await ModuleCommandAsync($"{ModuleId}.confirmation.claim",
                 new JsonObject { ["invocationId"] = row.InvocationId }, cancellationToken);
             var commandId = ReadString(claim, "commandId");
             var args = claim["args"] as JsonObject ?? new JsonObject();
-            var outcome = await _host.ExecuteRuntimeCommandAsync(row.InvocationId, commandId, args, cancellationToken);
+            SurfaceCommandOutcome outcome;
+            try { outcome = await _host.ExecuteRuntimeCommandAsync(row.InvocationId, commandId, args, cancellationToken); }
+            catch (OperationCanceledException) { outcome = new("cancelled", false, "", "cancelled", "执行已取消。", false); }
+            catch (Exception) { outcome = new("failed", false, "", "runtime.unavailable", "未收到运行时的执行结果。", false); }
+            using var settlement = new CancellationTokenSource(TimeSpan.FromSeconds(30));
             await ResolveAsync(row.InvocationId, accepted: true,
                 state: outcome.State,
                 summary: outcome.Output,
                 errorCode: outcome.ErrorCode,
                 errorMessage: outcome.ErrorMessage,
                 retryable: outcome.Retryable,
-                cancellationToken: cancellationToken);
+                cancellationToken: settlement.Token);
             await LoadAsync(cancellationToken);
         }, cancellationToken);
     }
@@ -557,6 +573,14 @@ public sealed class ControlSurfaceViewModel : MptObservableViewModel
         }, cancellationToken);
     }
 
+    private async Task<JsonObject> ModuleCommandAsync(string command, JsonObject args, CancellationToken token)
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+        deadline.CancelAfter(TimeSpan.FromSeconds(30));
+        try { return await _host.ExecuteModuleCommandAsync(command, args, deadline.Token).WaitAsync(deadline.Token); }
+        catch (OperationCanceledException) when (!token.IsCancellationRequested) { throw new TimeoutException("网关命令超时。"); }
+    }
+
     private Task<JsonObject> ResolveAsync(
         string invocationId,
         bool accepted,
@@ -566,7 +590,7 @@ public sealed class ControlSurfaceViewModel : MptObservableViewModel
         string errorMessage = "",
         bool retryable = false,
         CancellationToken cancellationToken = default) =>
-        _host.ExecuteModuleCommandAsync($"{ModuleId}.confirmation.resolve", new JsonObject
+        ModuleCommandAsync($"{ModuleId}.confirmation.resolve", new JsonObject
         {
             ["invocationId"] = invocationId,
             ["accepted"] = accepted,

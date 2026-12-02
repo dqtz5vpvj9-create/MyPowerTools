@@ -114,7 +114,9 @@ public sealed class PublicRelayClient : IDisposable
             if (response.StatusCode == HttpStatusCode.NoContent) return since ?? 0;
             if (!response.IsSuccessStatusCode)
                 throw new IOException($"文件助手服务器返回 HTTP {(int)response.StatusCode}。");
-            var payload = await response.Content.ReadFromJsonAsync<Changes>(DirectTransfer.Json, token);
+            Changes? payload;
+            try { payload = await response.Content.ReadFromJsonAsync<Changes>(DirectTransfer.Json, budget.Token); }
+            catch (OperationCanceledException) when (!token.IsCancellationRequested) { throw new IOException("等待文件助手事件超时。"); }
             if (payload is null) throw new InvalidDataException("文件助手服务器没有返回 revision。");
             return payload.Revision;
         }

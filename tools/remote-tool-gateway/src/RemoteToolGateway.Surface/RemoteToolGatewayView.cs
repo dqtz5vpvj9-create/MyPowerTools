@@ -44,6 +44,7 @@ public sealed class RemoteToolGatewayView : UserControl
     private readonly Button _primaryGrantButton;
     private string _editingGrantId = "";
     private bool _endpointEdited;
+    private bool _renderingEndpoint;
     private bool _attached;
 
     public RemoteToolGatewayView(MptAvaloniaSurfaceContext context)
@@ -58,7 +59,9 @@ public sealed class RemoteToolGatewayView : UserControl
         {
             if (_attached) return;
             _attached = true;
-            _vm.Attach(_context.SubscribeEvents);
+            _vm.Attach(_context.SubscribeEvents is { } subscribe
+                ? callback => subscribe(evt => Avalonia.Threading.Dispatcher.UIThread.Post(() => callback(evt)))
+                : null);
             await GuardAsync(RefreshAsync);
         };
         DetachedFromVisualTree += (_, _) =>
@@ -76,21 +79,14 @@ public sealed class RemoteToolGatewayView : UserControl
     private async Task RefreshAsync()
     {
         await _vm.LoadAsync();
-        _address.Text = _vm.Address;
-        _port.Text = _vm.Port;
-        if (!_endpointEdited)
-        {
-            _address.Text = _vm.Address;
-            _port.Text = _vm.Port;
-        }
-
+        if (!_attached) return;
         Render();
     }
 
     private void Build()
     {
-        _address.TextChanged += (_, _) => _endpointEdited = true;
-        _port.TextChanged += (_, _) => _endpointEdited = true;
+        _address.TextChanged += (_, _) => { if (!_renderingEndpoint) _endpointEdited = true; };
+        _port.TextChanged += (_, _) => { if (!_renderingEndpoint) _endpointEdited = true; };
 
         var listenerCard = Card("监听", [
             _endpoint,
@@ -153,8 +149,16 @@ public sealed class RemoteToolGatewayView : UserControl
             : "";
         _primaryGrantButton.Content = _editingGrantId.Length > 0 ? "保存授权修改" : "创建授权";
 
-        if (_address.Text != _vm.Address && !_address.IsFocused) _address.Text = _vm.Address;
-        if (_port.Text != _vm.Port && !_port.IsFocused) _port.Text = _vm.Port;
+        if (!_endpointEdited)
+        {
+            _renderingEndpoint = true;
+            try
+            {
+                if (_address.Text != _vm.Address) _address.Text = _vm.Address;
+                if (_port.Text != _vm.Port) _port.Text = _vm.Port;
+            }
+            finally { _renderingEndpoint = false; }
+        }
 
         _pendingPanel.Children.Clear();
         if (_vm.Pending.Count == 0)
@@ -294,6 +298,7 @@ public sealed class RemoteToolGatewayView : UserControl
         _vm.Address = _address.Text ?? "";
         _vm.Port = _port.Text ?? "";
         await _vm.StartListenerAsync();
+        if (_vm.ListenerRunning && _address.Text == _vm.Address && _port.Text == _vm.Port) _endpointEdited = false;
     });
 
     private async Task StopAsync() => await GuardAsync(async () =>

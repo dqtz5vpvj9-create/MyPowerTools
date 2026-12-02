@@ -1,5 +1,8 @@
 using MyPowerTools.Shell.Avalonia.Services;
 using MyPowerTools.Shell.Avalonia.ViewModels;
+using MyPowerTools.Shell.Avalonia;
+using MyPowerTools.AvaloniaSdk;
+using HostProto = MyPowerTools.Protocol.HostControl.V1;
 
 namespace MyPowerTools.Tests;
 
@@ -7,6 +10,101 @@ namespace MyPowerTools.Tests;
 public sealed class ShellRecoveryTests
 {
     private static readonly string Root = FindRepositoryRoot();
+
+    [Theory]
+    [InlineData("offline")]
+    [InlineData("restarting")]
+    [InlineData("stream-lost")]
+    public async Task Runner_reconnect_revives_failed_cached_surface_without_a_click(string interruption)
+    {
+        var probe = new RecoveryProbe();
+        var monitor = new HostControlConnectionMonitor(probe);
+        await using var events = new ShellRunnerEventService(monitor,
+            new HostControlEventStreamMonitor(new UnusedStream()));
+        using var tool = NewWebTool();
+        var session = new TestSession();
+        tool.SetWebSurfaceSession(session);
+        events.RunnerRecovered += tool.ReviveFailedWebSurface;
+
+        await monitor.CheckOnceAsync();
+        if (interruption == "stream-lost")
+            monitor.RequestCheckAfterStreamLoss();
+        else
+        {
+            probe.State = interruption;
+            await monitor.CheckOnceAsync();
+        }
+        Assert.True(tool.IsSurfaceFailed);
+        Assert.Equal(0, session.Reloads);
+        probe.State = "running";
+        await monitor.CheckOnceAsync();
+        await monitor.CheckOnceAsync();
+
+        Assert.Equal(1, session.Reloads);
+        Assert.True(tool.IsSurfaceReady);
+        Assert.False(tool.HasRecoveryAttemptText);
+    }
+
+    [Fact]
+    public void Persistent_surface_failure_spends_one_automatic_attempt_per_open()
+    {
+        var attempt = new ToolOpenRecoveryAttempt();
+        using var tool = NewWebTool();
+        var session = new TestSession { ReloadState = MptWebSurfaceState.Failed };
+        var scheduled = 0;
+        tool.TryRecoverOpeningSurface = () =>
+        {
+            if (!attempt.TryBegin(1)) return false;
+            scheduled++;
+            return true;
+        };
+        tool.SetWebSurfaceSession(session);
+        Assert.True(tool.IsSurfaceLoading);
+        tool.ReloadWebSurface();
+        tool.ReportSurface("failed", "still offline");
+
+        Assert.True(tool.IsSurfaceFailed);
+        Assert.Equal(1, scheduled);
+        Assert.Equal(1, session.Reloads);
+        Assert.Equal("Reload tool", tool.RecoveryActionLabel);
+        Assert.False(tool.HasRecoveryAttemptText);
+        Assert.True(attempt.TryBegin(2));
+        Assert.False(attempt.TryBegin(1));
+    }
+
+    private static ExternalSdkToolViewModel NewWebTool() =>
+        new("sample", "Sample", "", "web-surface", "", null, false, [], null,
+            _ => Task.FromResult(""), () => Task.CompletedTask, () => Task.CompletedTask);
+
+    private sealed class TestSession : IMptWebSurfaceSession
+    {
+        public Avalonia.Controls.Control View => throw new NotSupportedException();
+        public MptWebSurfaceState State { get; private set; } = MptWebSurfaceState.Failed;
+        public MptWebSurfaceState ReloadState { get; init; } = MptWebSurfaceState.Ready;
+        public int Reloads { get; private set; }
+        public event EventHandler<MptWebSurfaceStateChangedEventArgs>? StateChanged;
+        public void Reload()
+        {
+            Reloads++;
+            State = ReloadState;
+            StateChanged?.Invoke(this, new MptWebSurfaceStateChangedEventArgs(State, ""));
+        }
+        public void Dispose() { }
+    }
+
+    private sealed class RecoveryProbe : IHostControlConnectionProbe
+    {
+        public string State { get; set; } = "running";
+        public Task<HostControlConnectionProbeResult> PingAsync(CancellationToken token) =>
+            State == "offline" ? throw new IOException("offline") :
+                Task.FromResult(new HostControlConnectionProbeResult("1", State));
+    }
+
+    private sealed class UnusedStream : IHostControlEventSource
+    {
+        public IAsyncEnumerable<HostProto.HostEvent> SubscribeAsync(ulong lastEventSeq, CancellationToken token) =>
+            throw new NotSupportedException();
+    }
 
     [Theory]
     [InlineData("runner-unavailable", "ServiceUnavailable")]

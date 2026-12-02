@@ -200,6 +200,9 @@ internal sealed class TransferCore : IDisposable
     private TransferBatchSummary? _lastBatch;
     private JsonObject[] _lastRecords = [];
     private IDisposable? _events;
+    private long _revision;
+    private int _attachment;
+    private CancellationTokenSource? _pageWork;
     private bool _busyQueued;
     private bool? _peerCheckSupported;
     private TransferSnapshot _snapshot = Empty;
@@ -232,7 +235,31 @@ internal sealed class TransferCore : IDisposable
     /// one file at a time, so the busy flag right after a file finishes may still belong to the next
     /// file.
     /// </summary>
-    internal TimeSpan BusyConfirmDelay { get; set; } = TimeSpan.FromMilliseconds(500);
+    internal TimeSpan BusyConfirmDelay { get; set; }
+
+    public async Task<string> StageAsync(string name, Func<Task<Stream>> open, CancellationToken token)
+    {
+        var directory = Path.Combine(OutboxRoot, Guid.NewGuid().ToString("N"));
+        name = Path.GetFileName(name);
+        if (string.IsNullOrWhiteSpace(name) || name is "." or "..") name = Guid.NewGuid().ToString("N");
+        var path = Path.Combine(directory, name);
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(token, _pageWork?.Token ?? _lifetime.Token);
+        Directory.CreateDirectory(directory);
+        try
+        {
+            await using var source = await open();
+            stop.Token.ThrowIfCancellationRequested();
+            await using var target = File.Create(path);
+            await source.CopyToAsync(target, stop.Token);
+            return path;
+        }
+        catch
+        {
+            File.Delete(path);
+            Directory.Delete(directory);
+            throw;
+        }
+    }
 
     public string OutboxRoot => Path.Combine(_context.DataDirectory, "outbox");
 
@@ -242,16 +269,31 @@ internal sealed class TransferCore : IDisposable
     // ---- lifetime ---------------------------------------------------------------------------
 
     /// <summary>Starts the module event subscription. Safe to call more than once.</summary>
-    public void Attach() => _events ??= _context.SubscribeEvents?.Invoke(OnEvent);
+    public void Attach()
+    {
+        _pageWork ??= new CancellationTokenSource();
+        var attachment = _attachment;
+        _events ??= _context.SubscribeEvents?.Invoke(e => OnEvent(e, attachment));
+    }
 
     /// <summary>Drops the subscription and reclaims staged copies this page created. Never deletes user
     /// files, and never deletes a copy while a transfer can still be reading it.</summary>
     public void Detach()
     {
+        _attachment++;
+        _pageWork?.Cancel();
+        _pageWork?.Dispose();
+        _pageWork = null;
+        _revision++;
         _events?.Dispose();
         _events = null;
         if (_snapshot.Busy || _batch is not null) return;
-        foreach (var file in _files.Where(file => file.Staged).ToArray()) DiscardStaged(file.Path);
+        foreach (var file in _files.Where(file => file.Staged).ToArray())
+        {
+            DiscardStaged(file.Path);
+            if (!File.Exists(file.Path)) _files.Remove(file);
+        }
+        PublishFiles();
     }
 
     public void Dispose()
@@ -280,12 +322,14 @@ internal sealed class TransferCore : IDisposable
     /// <summary>Runs one module read and republishes the snapshot. A failure becomes the visible status.</summary>
     public async Task RefreshAsync()
     {
+        var revision = ++_revision;
         try
         {
-            ApplyInspect(await CallAsync("inspect"));
+            var state = await CallAsync("inspect");
+            if (revision == _revision) ApplyInspect(state);
         }
         catch (OperationCanceledException) when (_lifetime.IsCancellationRequested) { }
-        catch (Exception) { Publish(_snapshot with { Status = "无法读取传输状态，请刷新重试。" }); }
+        catch (Exception) { if (revision == _revision) Publish(_snapshot with { Status = "无法读取传输状态，请刷新重试。" }); }
     }
 
     // ---- inspection -------------------------------------------------------------------------
@@ -351,6 +395,37 @@ internal sealed class TransferCore : IDisposable
 
         var active = state["progress"] is JsonObject progress && IsActive(Str(progress, "state") ?? "");
 
+        if (!busy && _batch is not null && _pending is not null && state["batchResult"] is JsonObject result
+            && Str(result, "id") == Str(_pending.Args, "batchId") && result["outcomes"] is JsonArray rows)
+        {
+            _outcomes.Clear();
+            _confirmedStaged.Clear();
+            foreach (var row in rows.OfType<JsonObject>())
+            {
+                var outcome = new TransferOutcome(Str(row, "name") ?? "", Str(row, "state") ?? "failed",
+                    Str(row, "delivery") ?? "", Str(row, "peer") ?? "", Str(row, "message") ?? "");
+                _outcomes.Add(outcome);
+                if (!outcome.Failed && Str(row, "path") is { } path && _files.Any(file => file.Staged && file.Path == path))
+                    _confirmedStaged.Add(path);
+            }
+            if (_outcomes.Any(outcome => outcome.State == "failed")) _lastFailure = _pending;
+            Publish(next);
+            SettleBatch(exactPaths: true);
+            return;
+        }
+        if (!busy && _batch is not null && state.AsObject().ContainsKey("batchResult"))
+        {
+            if (_awaitingAdmission) return;
+            // A different batch may have finished while this view was off screen.
+            // Do not attribute its deliveries or delete files without a matching receipt.
+            _confirmedStaged.Clear();
+            _outcomes.Clear();
+            foreach (var name in _batch.Paths.Select(Path.GetFileName).DefaultIfEmpty(_pending?.Label))
+                _outcomes.Add(new(name ?? "文件", "failed", "", "", "未取得此次传输的回执。"));
+            Publish(next);
+            SettleBatch(exactPaths: true);
+            return;
+        }
         if (!busy && _batch is not null && !active)
         {
             // The module is idle while this page still has a queued batch. Either every file has
@@ -591,6 +666,7 @@ internal sealed class TransferCore : IDisposable
         // Register the request and show the pending state *before* the call. A small file can report
         // its terminal transfer.changed event while the command response is still in flight; a late
         // response must never overwrite that result with "正在传输" again.
+        args["batchId"] = Guid.NewGuid().ToString("N");
         var request = new PendingRequest(command, args.DeepClone().AsObject(), label, route);
         _confirmedStaged.Clear();
         _outcomes.Clear();
@@ -599,6 +675,7 @@ internal sealed class TransferCore : IDisposable
         _statusBeforeStart = _snapshot.Status;
         // The retry target is the request being attempted now, so a failure reported while the
         // command response is still in flight already knows what to retry.
+        _revision++;
         _pending = request;
         _batch = new ActiveBatch(command, ArgsPaths(args).ToArray(), route);
         Publish(_snapshot with
@@ -613,6 +690,7 @@ internal sealed class TransferCore : IDisposable
             Failure = null,
             Status = route == TransferRoute.Relay ? $"正在存入网盘 {label}…" : $"正在发送 {label}…"
         });
+        _awaitingAdmission = true;
         try
         {
             await CallAsync(command, args);
@@ -622,16 +700,20 @@ internal sealed class TransferCore : IDisposable
             // A rejected command must never leave a phantom transfer behind; re-derive the module's
             // real state, then still surface the rejection to the user.
             _pending = null;
-            await RollbackStartAsync();
+            try { await RollbackStartAsync(); } catch (Exception) { /* keep the command error */ }
             throw;
         }
+        finally { _awaitingAdmission = false; }
     }
 
     private PendingRequest? _pending;
+    private bool _awaitingAdmission;
 
     /// <summary>Re-derives the module's real state after a rejected command instead of assuming idle.</summary>
     private async Task RollbackStartAsync()
     {
+        _batch = null;
+        Publish(_snapshot with { Busy = false, Phase = TransferPhase.SelectDevice, Status = _statusBeforeStart });
         var state = await CallAsync("inspect");
         var busy = Flag(state, "busy");
         if (!busy) _batch = null;
@@ -693,28 +775,37 @@ internal sealed class TransferCore : IDisposable
     /// </summary>
     private void ScheduleBusyRefresh()
     {
+        _settleRequested = true;
         if (_busyQueued) return;
+        PendingSettle = ReadWhilePendingAsync();
+    }
+
+    private bool _settleRequested;
+
+    private async Task ReadWhilePendingAsync()
+    {
         _busyQueued = true;
-        var delay = BusyConfirmDelay;
-        PendingSettle = Task.Run(async () =>
+        try
         {
-            try
+            while (_settleRequested)
             {
-                if (delay > TimeSpan.Zero) await Task.Delay(delay);
-                var state = await CallAsync("inspect");
-                await Dispatcher.UIThread.InvokeAsync(() =>
+                _settleRequested = false;
+                var revision = _revision;
+                try
                 {
+                    if (BusyConfirmDelay > TimeSpan.Zero) await Task.Delay(BusyConfirmDelay, _lifetime.Token);
+                    var state = await CallAsync("inspect");
+                    if (revision != _revision) continue;
+                    if (state.AsObject().ContainsKey("batchResult")) { ApplyInspect(state); continue; }
                     var busy = Flag(state, "busy");
                     Publish(_snapshot with { Busy = busy });
-                    // A batch that has not reported every file yet is still running even if the module
-                    // briefly looked idle between two files.
                     if (!busy && BatchReported()) SettleBatch();
-                });
+                }
+                catch (OperationCanceledException) when (_lifetime.IsCancellationRequested) { return; }
+                catch (Exception) { /* manual refresh and future events can inspect again */ }
             }
-            catch (OperationCanceledException) when (_lifetime.IsCancellationRequested) { }
-            catch (Exception) { /* the module is unreachable; the next event or refresh retries */ }
-            finally { _busyQueued = false; }
-        });
+        }
+        finally { _busyQueued = false; }
     }
 
     /// <summary>True once every file in the queued batch has reported a terminal state.</summary>
@@ -724,7 +815,7 @@ internal sealed class TransferCore : IDisposable
     /// Turns the collected per-file reports into the batch verdict. Success requires the module to be
     /// idle and every file accounted for, so a partly-sent batch is never presented as done.
     /// </summary>
-    private void SettleBatch()
+    private void SettleBatch(bool exactPaths = false)
     {
         if (_batch is null) return;
         var outcomes = _outcomes.ToList();
@@ -737,7 +828,7 @@ internal sealed class TransferCore : IDisposable
         var cancelled = failed.Count > 0 && failed.All(outcome => outcome.Cancelled);
         var phase = failed.Count == 0 ? TransferPhase.Succeeded : TransferPhase.Failed;
 
-        RetireStagedCopies(outcomes);
+        RetireStagedCopies(exactPaths ? [] : outcomes);
         _batch = null;
         Publish(_snapshot with
         {
@@ -769,11 +860,17 @@ internal sealed class TransferCore : IDisposable
 
     // ---- events -----------------------------------------------------------------------------
 
-    private void OnEvent(MptSurfaceEvent e)
+    private void OnEvent(MptSurfaceEvent e, int attachment)
     {
-        if (e.SourceId != "file-transfer" || e.Type != "transfer.changed") return;
+        if (e.SourceId != "file-transfer") return;
+        if (e.Type == "transfer.idle")
+        {
+            Dispatcher.UIThread.Post(async () => { if (attachment == _attachment) await RefreshAsync(); });
+            return;
+        }
+        if (e.Type != "transfer.changed") return;
         var payload = (JsonObject)e.Payload.DeepClone();
-        Dispatcher.UIThread.Post(() => ApplyEvent(payload));
+        Dispatcher.UIThread.Post(() => { if (_attachment == attachment) ApplyEvent(payload); });
     }
 
     /// <summary>
@@ -789,6 +886,7 @@ internal sealed class TransferCore : IDisposable
     {
         if (TransferEventReport.From(item) is not { } report) return;
 
+        _revision++;
         if (IsActive(report.State))
         {
             Publish(ApplyProgress(_snapshot, report));
@@ -822,7 +920,7 @@ internal sealed class TransferCore : IDisposable
             History = _history.ToArray()
         });
 
-        if (belongsToBatch && report.IsTerminal) ScheduleBusyRefresh();
+        if (report.IsTerminal) ScheduleBusyRefresh();
     }
 
     /// <summary>One parsed <c>transfer.changed</c> payload, with the module's own delivery evidence.</summary>

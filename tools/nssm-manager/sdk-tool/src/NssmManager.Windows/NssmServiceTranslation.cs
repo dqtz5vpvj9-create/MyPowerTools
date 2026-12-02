@@ -114,11 +114,20 @@ public static class NssmServiceTranslation
     [NssmUpstreamFunction("src/service.cpp", 86, "static inline int await_service_control_response(unsigned long control, SC_HANDLE service_handle, SERVICE_STATUS *service_status, unsigned long initial_status, unsigned long cutoff)", "NssmServiceTranslationTests.core_service_helpers_match_upstream")]
     public static int await_service_control_response(uint control, IntPtr serviceHandle, ref NssmServiceStatus serviceStatus, uint initialStatus, uint cutoff)
     {
+        return WaitForServiceControl(control, initialStatus, cutoff, ref serviceStatus,
+            () => NativeMethods.QueryServiceStatus(serviceHandle, out var value) ? FromNative(value) : null);
+    }
+
+    internal static int WaitForServiceControl(uint control, uint initialStatus, uint cutoff,
+        ref NssmServiceStatus serviceStatus, Func<NssmServiceStatus?> readStatus)
+    {
         var tries = 0;
-        uint checkpoint = 0, waitHint = 0, waited = 0;
-        while (NativeMethods.QueryServiceStatus(serviceHandle, out var status))
+        uint checkpoint = 0, waitHint = 0;
+        var timer = System.Diagnostics.Stopwatch.StartNew();
+        var deadline = cutoff == 0 ? ServiceStatusDeadline : cutoff;
+        while (readStatus() is { } status)
         {
-            serviceStatus = FromNative(status);
+            serviceStatus = status;
             var response = service_control_response(control, status.CurrentState);
             if (response == 0) return 0;
             if (response > 0 || status.CurrentState == initialStatus)
@@ -128,12 +137,9 @@ public static class NssmServiceTranslation
                 waitHint = status.WaitHint;
                 if (++tries > 10) tries = 10;
                 var wait = checked((uint)(50 * tries));
-                if (cutoff != 0)
-                {
-                    if (waited > cutoff) return response;
-                    waited = unchecked(waited + wait);
-                }
-                Thread.Sleep(checked((int)wait));
+                var remaining = deadline - timer.ElapsedMilliseconds;
+                if (remaining <= 0) return response;
+                Thread.Sleep((int)Math.Min(wait, remaining));
             }
             else return response;
         }

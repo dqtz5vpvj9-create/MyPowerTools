@@ -33,6 +33,22 @@ public sealed class QuarkShareClientTests
     }
 
     [Fact]
+    public async Task PendingProviderTaskEndsWhenShareExpires()
+    {
+        using var handler = new ReplyHandler(request => Task.FromResult(request.RequestUri!.AbsolutePath.Split('/')[^1] switch
+        {
+            "sort" => Json(new { list = new[] { new { fid = "file", file_name = "a" } } }),
+            "share" => Json(new { task_id = "task" }),
+            "task" => Json(new { status = 1 }),
+            _ => throw new InvalidOperationException()
+        }));
+        using var client = new QuarkShareClient(handler);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            client.CreateAsync("test-cookie", "/a", DateTimeOffset.UtcNow.AddMilliseconds(200), default)
+                .WaitAsync(TimeSpan.FromSeconds(3)));
+    }
+
+    [Fact]
     public async Task Receiver_refreshes_the_share_capability_without_any_owner_credential()
     {
         var tokenCalls = 0;

@@ -30,6 +30,9 @@ public sealed class RemoteToolGatewayModule : IMptModule
     private string _data = "";
     private string _lastListenerError = "";
     private long _seq;
+    private readonly SemaphoreSlim _networkSignal = new(0, 1);
+    private Task? _networkWorker;
+    private bool _watchingNetwork;
     private ulong _revision = 1;
     private JsonObject _settings = Defaults();
 
@@ -85,8 +88,10 @@ public sealed class RemoteToolGatewayModule : IMptModule
         await _service.InitializeAsync(cancellationToken);
         await WriteSettingsAtomicallyAsync(path, initialJson, cancellationToken);
 
+        _networkWorker = RecoverListenerAsync(_lifetime!.Token);
         if (SettingBool("listenerEnabled"))
         {
+            WatchNetwork(true);
             // The user enabled the listener earlier; resume it, but never fail the whole module
             // when Tailscale is not connected yet.
             try
@@ -100,6 +105,49 @@ public sealed class RemoteToolGatewayModule : IMptModule
         }
 
         return new InitializeResult(true, context.ProtocolVersion, ["status", "commands", "settings", "logs", "detailPage"]);
+    }
+
+    private void WatchNetwork(bool enabled)
+    {
+        if (_watchingNetwork == enabled) return;
+        if (enabled) System.Net.NetworkInformation.NetworkChange.NetworkAddressChanged += OnNetworkChanged;
+        else System.Net.NetworkInformation.NetworkChange.NetworkAddressChanged -= OnNetworkChanged;
+        _watchingNetwork = enabled;
+    }
+
+    private void OnNetworkChanged(object? sender, EventArgs args) => SignalNetworkChange();
+
+    internal void SignalNetworkChange()
+    {
+        try { _networkSignal.Release(); }
+        catch (SemaphoreFullException) { }
+        catch (ObjectDisposedException) { }
+    }
+
+    private async Task RecoverListenerAsync(CancellationToken token)
+    {
+        try
+        {
+            while (true)
+            {
+                await _networkSignal.WaitAsync(token);
+                await _operations.WaitAsync(token);
+                try
+                {
+                    if (!SettingBool("listenerEnabled")) continue;
+                    var address = Setting("listenAddress");
+                    if (address.Length == 0) address = TailnetBinding.LocalAddresses().FirstOrDefault()?.ToString() ?? "";
+                    await _service.StartListenerAsync(address, SettingInt("port"), token);
+                    SetLastListenerError("");
+                }
+                catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
+                {
+                    SetLastListenerError(MptLogRedactor.Redact(ex.Message));
+                }
+                finally { _operations.Release(); }
+            }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
     }
 
     private static string PlatformName() =>
@@ -271,6 +319,7 @@ public sealed class RemoteToolGatewayModule : IMptModule
             await _service.StopListenerAsync();
             lock (_stateLock)
             {
+                WatchNetwork(false);
                 _settings["listenerEnabled"] = false;
                 _lastListenerError = "";
             }
@@ -297,6 +346,7 @@ public sealed class RemoteToolGatewayModule : IMptModule
             {
                 _settings["listenAddress"] = resolved;
                 _settings["port"] = _service.ListenerPort;
+                WatchNetwork(true);
                 _settings["listenerEnabled"] = true;
                 _lastListenerError = "";
             }
@@ -410,7 +460,6 @@ public sealed class RemoteToolGatewayModule : IMptModule
                 if (enabled)
                 {
                     // Restarting on a changed address/port keeps the listener on the configured endpoint.
-                    await _service.StopListenerAsync();
                     if (address.Length == 0)
                     {
                         address = TailnetBinding.LocalAddresses().FirstOrDefault()?.ToString() ?? "";
@@ -432,6 +481,7 @@ public sealed class RemoteToolGatewayModule : IMptModule
 
             lock (_stateLock)
             {
+                WatchNetwork(enabled);
                 _settings = merged;
                 _lastListenerError = "";
             }
@@ -517,6 +567,9 @@ public sealed class RemoteToolGatewayModule : IMptModule
     public async ValueTask DisposeAsync(CancellationToken cancellationToken)
     {
         try { await (_lifetime?.CancelAsync() ?? Task.CompletedTask); } catch (ObjectDisposedException) { }
+        if (_networkWorker is not null) await _networkWorker;
+        WatchNetwork(false);
+        _networkSignal.Dispose();
         if (_service is not null)
         {
             _service.Changed -= OnServiceChanged;

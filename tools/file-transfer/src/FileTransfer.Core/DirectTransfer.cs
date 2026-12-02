@@ -173,7 +173,7 @@ public sealed class DirectReceiver : IAsyncDisposable
     private readonly Func<ReceivedItem, CancellationToken, Task>? _onItem;
     private readonly SemaphoreSlim _transfers = new(1, 1);
     private readonly Task _loop;
-    private int _active;
+    private readonly SemaphoreSlim _connections = new(MaxConcurrentConnections, MaxConcurrentConnections);
     private int _disposed;
     private Exception? _fault;
     public int Port => ((IPEndPoint)_listener.LocalEndpoint).Port;
@@ -241,18 +241,16 @@ public sealed class DirectReceiver : IAsyncDisposable
                 catch (Exception ex) { Volatile.Write(ref _fault, ex); return; }
                 // A first contact can hold its connection while the user decides, so connections are
                 // handled concurrently under a small cap instead of one at a time.
-                var remote = ((IPEndPoint)client.Client.RemoteEndPoint!).Address;
-                if (!TransferFiles.IsPrivateDirectAddress(remote))
+                IPAddress? remote;
+                try { remote = (client.Client.RemoteEndPoint as IPEndPoint)?.Address; }
+                catch (SocketException) { client.Dispose(); continue; }
+                if (remote is null || !TransferFiles.IsPrivateDirectAddress(remote))
                 {
                     client.Dispose();
                     continue;
                 }
-                while (Volatile.Read(ref _active) >= MaxConcurrentConnections)
-                {
-                    try { await Task.Delay(25, _lifetime.Token); }
-                    catch (OperationCanceledException) { client.Dispose(); return; }
-                }
-                Interlocked.Increment(ref _active);
+                try { await _connections.WaitAsync(_lifetime.Token); }
+                catch (OperationCanceledException) { client.Dispose(); return; }
                 _ = HandleAsync(client);
             }
         }
@@ -270,7 +268,7 @@ public sealed class DirectReceiver : IAsyncDisposable
             {
                 // One broken connection must never stop the listener.
             }
-            finally { Interlocked.Decrement(ref _active); }
+            finally { _connections.Release(); }
         }
     }
 
@@ -371,8 +369,8 @@ public sealed class DirectReceiver : IAsyncDisposable
         }
         finally
         {
-            if (temporary is not null) File.Delete(temporary);
-            if (holdsTransfer) _transfers.Release();
+            try { if (temporary is not null) File.Delete(temporary); }
+            finally { if (holdsTransfer) _transfers.Release(); }
         }
     }
 
@@ -508,8 +506,8 @@ public sealed class DirectReceiver : IAsyncDisposable
         }
         finally
         {
-            if (temporary is not null) File.Delete(temporary);
-            if (holdsTransfer) _transfers.Release();
+            try { if (temporary is not null) File.Delete(temporary); }
+            finally { if (holdsTransfer) _transfers.Release(); }
         }
     }
 
@@ -561,11 +559,17 @@ public sealed class DirectReceiver : IAsyncDisposable
         await _loop;
         // Connections are handled concurrently, so a shutdown also waits for the ones already accepted:
         // their cancellation path deletes the partial file before this returns.
-        for (var i = 0; i < 200 && Volatile.Read(ref _active) > 0; i++)
-        {
-            await Task.Delay(25);
-        }
+        // Host publication callbacks can outlast cancellation. The last handler still owns
+        // its gates, even if the module has exhausted its shutdown window.
+        var drain = DrainConnectionsAsync();
+        try { await drain.WaitAsync(TimeSpan.FromSeconds(5)); }
+        catch (TimeoutException) { }
+    }
 
+    private async Task DrainConnectionsAsync()
+    {
+        for (var i = 0; i < MaxConcurrentConnections; i++) await _connections.WaitAsync();
+        _connections.Dispose();
         _transfers.Dispose();
         _lifetime.Dispose();
     }

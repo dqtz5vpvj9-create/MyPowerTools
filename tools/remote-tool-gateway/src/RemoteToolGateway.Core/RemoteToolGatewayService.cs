@@ -10,6 +10,7 @@ public sealed record RemoteToolGatewayOptions
     public string ModuleId { get; init; } = "remote-tool-gateway";
     public string DeviceName { get; init; } = "";
     public string Platform { get; init; } = "";
+    public TimeSpan InspectionTimeout { get; init; } = TimeSpan.FromSeconds(8);
     public int DefaultPort { get; init; } = 49541;
 
     /// <summary>
@@ -99,7 +100,7 @@ public sealed class RemoteToolGatewayService : IAsyncDisposable
         if (ListenerRunning && ip.Equals(ParseCurrentAddress()) && port != 0 && port == _listenerPort)
             return TailnetBinding.FormatEndpoint(ip, _listenerPort);
 
-        await StopListenerAsync();
+        if (!ListenerRunning) await StopListenerAsync();
         var listener = new ControlHttpListener(ip, port, _options.AllowLoopbackTransport, HandleAsync);
         try
         {
@@ -108,8 +109,9 @@ public sealed class RemoteToolGatewayService : IAsyncDisposable
         catch (Exception ex) when (ex is System.Net.Sockets.SocketException or InvalidOperationException)
         {
             await listener.DisposeAsync();
-            _listenerMessage = MptRedact(ex.Message);
-            throw new InvalidOperationException($"无法在 {TailnetBinding.FormatEndpoint(ip, port)} 上监听：{_listenerMessage}", ex);
+            var message = MptRedact(ex.Message);
+            if (!ListenerRunning) _listenerMessage = message;
+            throw new InvalidOperationException($"无法在 {TailnetBinding.FormatEndpoint(ip, port)} 上监听：{message}", ex);
         }
         catch
         {
@@ -117,6 +119,7 @@ public sealed class RemoteToolGatewayService : IAsyncDisposable
             throw;
         }
 
+        await StopListenerAsync();
         _listener = listener;
         _listenerAddress = ip.ToString();
         _listenerPort = listener.LocalEndpoint?.Port ?? port;
@@ -124,7 +127,16 @@ public sealed class RemoteToolGatewayService : IAsyncDisposable
         _listenerMessage = $"正在 {endpoint} 上等待已授权的手机。";
         Audit.Record("listener-start", "", "", "", "", "running", _listenerMessage);
         Publish("listener.changed", new JsonObject { ["running"] = true, ["address"] = _listenerAddress, ["port"] = _listenerPort });
+        _ = ReportListenerExitAsync(listener);
         return endpoint;
+    }
+
+    private async Task ReportListenerExitAsync(ControlHttpListener listener)
+    {
+        await listener.Completion;
+        if (listener.Fault is not { } fault || !ReferenceEquals(listener, Volatile.Read(ref _listener))) return;
+        _listenerMessage = MptRedact(fault.Message);
+        Publish("listener.changed", new JsonObject { ["running"] = false, ["message"] = _listenerMessage });
     }
 
     public async Task StopListenerAsync()
@@ -978,7 +990,13 @@ public sealed class RemoteToolGatewayService : IAsyncDisposable
         HostCatalog catalog;
         try
         {
-            catalog = await _bridge.GetCatalogAsync(cancellationToken);
+            using var probe = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _lifetime.Token);
+            probe.CancelAfter(_options.InspectionTimeout);
+            try { catalog = await _bridge.GetCatalogAsync(probe.Token).WaitAsync(probe.Token); }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && !_lifetime.IsCancellationRequested)
+            {
+                throw new TimeoutException("工具目录读取超时。");
+            }
         }
         catch (OperationCanceledException) { throw; }
         catch (Exception ex)
@@ -1136,7 +1154,10 @@ public sealed class RemoteToolGatewayService : IAsyncDisposable
 
     public async Task<bool> PingHostAsync(CancellationToken cancellationToken)
     {
-        try { return await _bridge.PingAsync(cancellationToken); }
+        using var probe = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _lifetime.Token);
+        probe.CancelAfter(_options.InspectionTimeout);
+        try { return await _bridge.PingAsync(probe.Token).WaitAsync(probe.Token); }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
         catch (Exception) { return false; }
     }
 

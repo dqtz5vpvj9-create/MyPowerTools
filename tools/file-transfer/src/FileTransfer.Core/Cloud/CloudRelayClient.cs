@@ -104,16 +104,17 @@ public sealed class CloudRelayClient : IDisposable
     {
         // Request id is an opaque server-issued path segment, never a destination URL.
         if (request.RequestId.Length is < 1 or > 128 || !request.RequestId.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_')) throw new IOException("附件领取请求无效。");
-        using var message = new HttpRequestMessage(HttpMethod.Put, "/mpt/relay/v1/cloud/requests/" + request.RequestId + "/body") { Content = new PayloadContent(content, request.Size) };
+        using var message = new HttpRequestMessage(HttpMethod.Put, "/mpt/relay/v1/cloud/requests/" + request.RequestId + "/body") { Content = new TransferUploadContent(content, request.Size, leaveOpen: true) };
         message.Headers.Add("X-MPT-Cloud-Capability", request.Capability);
         message.Content.Headers.ContentLength = request.Size;
-        using var response = await _http.SendAsync(message, token);
+        using var response = await TransferUploadContent.SendAsync(_http, message, TimeSpan.FromSeconds(60), token);
         if (!response.IsSuccessStatusCode) throw new IOException("接收方尚未完成附件领取，请稍后重试。");
     }
     private async Task SendAsync(HttpMethod method, string path, HttpContent? content, CancellationToken token, bool allowExisting = false, bool allowCloudSizeLimit = false)
     {
         using var request = new HttpRequestMessage(method, path) { Content = content };
-        using var response = await _http.SendAsync(request, token);
+        using var deadline = TransferFiles.Deadline(token);
+        using var response = await _http.SendAsync(request, deadline.Token);
         // A provider share downloads directly from the provider. The legacy streaming
         // relay's payload limit still applies to that relay, not to this share.
         if (allowCloudSizeLimit && response.StatusCode == HttpStatusCode.RequestEntityTooLarge)
@@ -124,14 +125,6 @@ public sealed class CloudRelayClient : IDisposable
         }
         if (!response.IsSuccessStatusCode && !(allowExisting && response.StatusCode == HttpStatusCode.MethodNotAllowed))
             throw new IOException($"网盘附件消息发布失败（HTTP {(int)response.StatusCode}），待发记录已保留。");
-    }
-    private sealed class PayloadContent(Stream source, long size) : HttpContent
-    {
-        protected override bool TryComputeLength(out long length) { length = size; return true; }
-        protected override Task SerializeToStreamAsync(Stream output, TransportContext? context) =>
-            TransferFiles.CopyAsync(source, output, size, null, CancellationToken.None);
-        protected override Task SerializeToStreamAsync(Stream output, TransportContext? context, CancellationToken token) =>
-            TransferFiles.CopyAsync(source, output, size, null, token);
     }
     public void Dispose() => _http.Dispose();
 }

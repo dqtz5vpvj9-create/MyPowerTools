@@ -48,7 +48,7 @@ public sealed class DiscoveryBeacon : IAsyncDisposable
         _channel = channel ?? new LanDiscoveryChannel(_options);
     }
 
-    public bool IsRunning { get; private set; }
+    public bool IsRunning => _lifetime is not null && _channel.IsListening;
 
     /// <summary>What this device advertises; null while stopped.</summary>
     public DiscoveredDevice? LocalDevice => _local;
@@ -104,7 +104,7 @@ public sealed class DiscoveryBeacon : IAsyncDisposable
         try
         {
             if (IsRunning && _local == local) return true;
-            if (IsRunning) await StopCoreAsync();
+            if (_lifetime is not null) await StopCoreAsync();
             var lifetime = new CancellationTokenSource();
             var started = false;
             try
@@ -125,8 +125,14 @@ public sealed class DiscoveryBeacon : IAsyncDisposable
                     lifetime.Dispose();
                     return false;
                 }
-                IsRunning = true;
                 _lifetime = lifetime;
+            }
+            catch (OperationCanceledException)
+            {
+                _channel.Received -= OnReceived;
+                _local = null;
+                lifetime.Dispose();
+                throw;
             }
             catch (Exception ex) when (ex is InvalidOperationException or SocketException or ObjectDisposedException)
             {
@@ -156,21 +162,19 @@ public sealed class DiscoveryBeacon : IAsyncDisposable
 
     private async Task StopCoreAsync()
     {
-        if (!IsRunning) return;
-        IsRunning = false;
+        if (_lifetime is null) return;
         var lifetime = _lifetime;
         var loop = _announceLoop;
         _lifetime = null;
         _announceLoop = null;
         _channel.Received -= OnReceived;
-        // The token source is intentionally not disposed: an in-flight best-effort reply may still hold
-        // its token, and it owns no timer or handle of its own.
-        if (lifetime is not null) await lifetime.CancelAsync();
+        await lifetime.CancelAsync();
         await _channel.StopAsync();
         if (loop is not null)
         {
             try { await loop; } catch (Exception) { /* the loop only ends on cancellation */ }
         }
+        lifetime.Dispose();
         _local = null;
         _announced.Clear();
     }

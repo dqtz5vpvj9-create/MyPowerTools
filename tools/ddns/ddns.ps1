@@ -48,6 +48,38 @@ function Resolve-DataRoot {
     return (Join-Path $env:LOCALAPPDATA 'MyPowerTools\ddns')
 }
 
+function Invoke-DdnsHttp {
+    param(
+        [Parameter(Mandatory)][uri]$Uri,
+        [Parameter(Mandatory)][int]$TimeoutSec,
+        [hashtable]$Body
+    )
+    if ($null -eq $script:ddnsHttpClient) {
+        $script:ddnsHttpClient = [Net.Http.HttpClient]::new()
+    }
+    $deadline = [Threading.CancellationTokenSource]::new([TimeSpan]::FromSeconds($TimeoutSec))
+    $content = $null
+    $response = $null
+    try {
+        if ($null -eq $Body) {
+            $response = $script:ddnsHttpClient.GetAsync($Uri, $deadline.Token).GetAwaiter().GetResult()
+        }
+        else {
+            $fields = [Collections.Generic.Dictionary[string,string]]::new()
+            foreach ($key in $Body.Keys) { $fields.Add($key, [string]$Body[$key]) }
+            $content = [Net.Http.FormUrlEncodedContent]::new($fields)
+            $response = $script:ddnsHttpClient.PostAsync($Uri, $content, $deadline.Token).GetAwaiter().GetResult()
+        }
+        $response.EnsureSuccessStatusCode() | Out-Null
+        return $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+    }
+    finally {
+        if ($null -ne $response) { $response.Dispose() }
+        if ($null -ne $content) { $content.Dispose() }
+        $deadline.Dispose()
+    }
+}
+
 function Get-WanIp {
     param([Parameter(Mandatory = $true)][pscustomobject]$Config)
 
@@ -59,7 +91,12 @@ function Get-WanIp {
     if ($source -in @('internet', 'wan')) {
         foreach ($endpoint in @('https://api.ipify.org', 'https://ifconfig.me/ip')) {
             try {
-                return ([string](Invoke-RestMethod -Uri $endpoint -TimeoutSec 15)).Trim()
+                $candidate = ([string](Invoke-DdnsHttp -Uri $endpoint -TimeoutSec 15)).Trim()
+                $parsed = $null
+                if ($candidate -match '^\d{1,3}(\.\d{1,3}){3}$' -and
+                    [Net.IPAddress]::TryParse($candidate, [ref]$parsed)) {
+                    return $candidate
+                }
             }
             catch {
                 # try the next endpoint
@@ -112,7 +149,10 @@ function Invoke-DnspodApi {
         $body[$key] = $Params[$key]
     }
 
-    $response = Invoke-RestMethod -Uri "https://dnsapi.cn/$Action" -Method Post -Body $body -TimeoutSec 20
+    $response = Invoke-DdnsHttp -Uri "https://dnsapi.cn/$Action" -Body $body -TimeoutSec 20 | ConvertFrom-Json
+    if ($Action -eq 'Record.List' -and [string]$response.status.code -eq '10') {
+        return [pscustomobject]@{ records = @() }
+    }
     if ([string]$response.status.code -ne '1') {
         throw "DNSPod $Action failed: $($response.status.message) (code $($response.status.code))"
     }
@@ -280,7 +320,6 @@ function Read-Configuration {
 $configuration = Read-Configuration
 $config = $configuration.Config
 $dataRoot = $configuration.DataRoot
-$idleLogPath = Join-Path $dataRoot 'ddns.log'
 
 switch ($Command) {
     'update' {
@@ -288,25 +327,27 @@ switch ($Command) {
         $state | ConvertTo-Json
     }
     'watch' {
-        $intervalSeconds = if ($null -eq $config) { 60 } else { [Math]::Max(1, [int]$config.checkIntervalMinutes) * 60 }
         while ($true) {
-            if ($null -eq $config) {
-                Write-Log -Path $idleLogPath -Line "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') CONFIG-MISSING: $($configuration.Message)"
-                Start-Sleep -Seconds $intervalSeconds
-                $configuration = Read-Configuration
-                $config = $configuration.Config
-                $dataRoot = $configuration.DataRoot
-                $idleLogPath = Join-Path $dataRoot 'ddns.log'
-                $intervalSeconds = if ($null -eq $config) { 60 } else { [Math]::Max(1, [int]$config.checkIntervalMinutes) * 60 }
-                continue
-            }
+            $intervalSeconds = 60
             try {
-                Invoke-Update -Config $config -DataRoot $dataRoot | Out-Null
+                if ($null -eq $configuration.Config) {
+                    throw "CONFIG-MISSING: $($configuration.Message)"
+                }
+                $minutes = [Math]::Max(1, [int]$configuration.Config.checkIntervalMinutes)
+                $intervalSeconds = [int]($minutes * 60L)
+                Invoke-Update -Config $configuration.Config -DataRoot $configuration.DataRoot | Out-Null
             }
             catch {
-                Write-Log -Path (Join-Path $dataRoot 'ddns.log') -Line "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') ERROR: $($_.Exception.Message)"
+                $failure = $_.Exception.Message
+                try {
+                    Write-Log -Path (Join-Path $configuration.DataRoot 'ddns.log') -Line "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') ERROR: $failure"
+                }
+                catch {
+                    [Console]::Error.WriteLine("DDNS: $failure. Log unavailable: $($_.Exception.Message)")
+                }
             }
             Start-Sleep -Seconds $intervalSeconds
+            $configuration = Read-Configuration
         }
     }
     'status' {

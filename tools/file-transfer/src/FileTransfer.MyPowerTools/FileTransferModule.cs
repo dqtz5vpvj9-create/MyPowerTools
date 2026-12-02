@@ -29,7 +29,11 @@ public sealed partial class FileTransferModule : IMptModule
     // Deliberately in memory only: a restarted module must report "尚未检查" instead of a stale "在线".
     private readonly Dictionary<string, PeerCheckState> _peerChecks = new(StringComparer.Ordinal);
     private CancellationTokenSource? _transfer;
+    private bool _automaticListenAddress;
     private Task? _work;
+    private sealed record FileResult(string Path, string Name, string State, string Delivery, string Peer, string Message);
+    private sealed record BatchResult(string Id, IReadOnlyList<FileResult> Outcomes);
+    private volatile BatchResult? _finishedBatch;
     private Task _save = Task.CompletedTask;
     private ReceiveSession? _session;
     private TransferStore _store = null!;
@@ -77,6 +81,7 @@ public sealed partial class FileTransferModule : IMptModule
         if (OperatingSystem.IsAndroid()) _settings["receiveDirectory"] = Path.Combine(_data, "incoming");
         var path = Path.Combine(_data, "preferences.json");
         if (File.Exists(path)) _settings = SettingsJson.Merge(Defaults(), await ReadSettingsAsync(path, token));
+        _automaticListenAddress = Setting("listenAddress").Length == 0;
         if (Setting("listenAddress").Length == 0) _settings["listenAddress"] = TransferFiles.LocalAddresses().FirstOrDefault() ?? "";
         // Load every state file before writing anything, so a damaged file aborts without any rewrite.
         _store = new TransferStore(_data);
@@ -97,12 +102,14 @@ public sealed partial class FileTransferModule : IMptModule
         SweepOutbox();
         await RetryPublishesAsync(token);
         await InitializeAssistantAsync(token);
-        if (context.TryGetCapability<IObservable<bool>>("network.recovery", out var networkRecovery))
-            _networkRecoverySubscription = networkRecovery.Subscribe(new NetworkRecoveryObserver(RecoverNetwork));
         // The receiver belongs to the tool being enabled: it starts with the module and waits on the
         // socket, and only an explicit stop or disabling the tool ends it.
         // No tailnet address yet is a normal first-run state, not a failed initialization.
         await TryStartReceiveAsync(token);
+        if (context.TryGetCapability<IObservable<bool>>("network.recovery", out var networkRecovery))
+            _networkRecoverySubscription = networkRecovery.Subscribe(new NetworkRecoveryObserver(RecoverNetwork));
+        else if (OperatingSystem.IsWindows() || OperatingSystem.IsMacOS() || OperatingSystem.IsLinux())
+            System.Net.NetworkInformation.NetworkChange.NetworkAddressChanged += OnNetworkAddressChanged;
         return new InitializeResult(true, context.ProtocolVersion, ["status", "commands", "settings", "logs"]);
     }
 
@@ -229,7 +236,7 @@ public sealed partial class FileTransferModule : IMptModule
                         // (relay queue included), while tailnetListener tells whether the socket is up.
                         receiving = _receivingEnabled, tailnetListener = Volatile.Read(ref _session) is not null,
                         openListRunning = _openList.Running, adminUrl = _openList.AdminUrl,
-                        busy = _work is { IsCompleted: false }, progress = _progress, history = History(),
+                        busy = _work is { IsCompleted: false }, batchResult = _finishedBatch, progress = _progress, history = History(),
                         localDeviceId = Setting("deviceId"), localName = DeviceName(), peers = PeerStates(),
                         cloud = CloudSummary(), assistantRelay = RelayJson(), inbox = InboxJson() }; break;
                 case "file-transfer.pairing":
@@ -333,10 +340,10 @@ public sealed partial class FileTransferModule : IMptModule
                         if (_work is { IsCompleted: false }) throw new InvalidOperationException("请等待当前传输结束，再保存设置。");
                         // The receiver belongs to the tool and restarts around a settings change instead
                         // of blocking it; only an in-flight transfer is a reason to wait.
-                        await WithReceiveRestartedAsync(() => ApplyValuesAsync(request.Args.DeepClone().AsObject(), true, token), token);
+                        await WithReceiveRestartedAsync(() => ApplyValuesAsync(request.Args.DeepClone().AsObject(), true, token));
                     }
                     finally { _operations.Release(); }
-                    result = new { saved = true, receiving = Volatile.Read(ref _session) is not null, note = _receiveNote }; break;
+                    result = new { saved = true, receiving = _receivingEnabled, tailnetListener = Volatile.Read(ref _session) is not null, note = _receiveNote }; break;
                 case "file-transfer.receive.start":
                     await _operations.WaitAsync(token);
                     try { await TryStartReceiveAsync(token); }
@@ -725,12 +732,12 @@ public sealed partial class FileTransferModule : IMptModule
         await SecretAsync("password", token) ?? throw new InvalidOperationException("请先保存 OpenList 密码。"));
 
     /// <summary>Stops the receiver for a configuration change and starts it again with the new values.</summary>
-    private async Task WithReceiveRestartedAsync(Func<Task> change, CancellationToken token)
+    private async Task WithReceiveRestartedAsync(Func<Task> change)
     {
-        var receiving = Volatile.Read(ref _session) is not null;
+        var receiving = _receivingEnabled;
         if (receiving) await StopReceiveAsync();
         try { await change(); }
-        finally { if (receiving) await TryStartReceiveAsync(token); }
+        finally { if (receiving && !_lifetime.IsCancellationRequested) await TryStartReceiveAsync(_lifetime.Token); }
     }
 
     /// <summary>
@@ -863,13 +870,28 @@ public sealed partial class FileTransferModule : IMptModule
             var activity = _background is null ? null : await _background.BeginAsync(Id, "文件互传进行中", false, token);
             var name = item?.Name ?? (paths.Count > 1 ? $"{paths.Count} 个文件" : BatchSend.Name(paths[0]));
             _work = RunTransferAsync(request.CommandId, args, paths, item, activity, name, transfer.Token);
+            _ = PublishTransferIdleAsync(_work);
         }
         finally { _operations.Release(); }
+    }
+
+    private async Task PublishTransferIdleAsync(Task work)
+    {
+        try { await work; }
+        finally
+        {
+            _events.Writer.TryWrite(new(Id, (ulong)Interlocked.Increment(ref _seq), "transfer.idle",
+                DateTimeOffset.UtcNow, new JsonObject()));
+        }
     }
 
     private async Task RunTransferAsync(string commandId, JsonObject args, IReadOnlyList<string> paths, CloudFile? item,
         IDisposable? activity, string name, CancellationToken token)
     {
+        var outcomes = new List<FileResult>();
+        var batchId = args["batchId"]?.ToString() ?? "";
+        var fallbackState = "failed";
+        var fallbackMessage = "";
         try
         {
             if (item is not null)
@@ -884,6 +906,7 @@ public sealed partial class FileTransferModule : IMptModule
                         try { await PublishAsync(saved, token); }
                         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or NotSupportedException or OperationCanceledException)
                         {
+                            fallbackMessage = MptLogRedactor.Redact(ex.Message);
                             ClearActive();
                             // The relay answered, only the local publish failed; relay state stays reachable.
                             NoteRelayReachable();
@@ -896,6 +919,7 @@ public sealed partial class FileTransferModule : IMptModule
                 ClearActive();
                 NoteRelayReachable();
                 // The file is on this device now, so this side can honestly report it as received.
+                outcomes.Add(new("", name, "completed", "relay-downloaded", PeerLabel(item.Sender ?? ""), ""));
                 Changed(name, item.Size, item.Size, "completed", "", "receive", PeerLabel(item.Sender ?? ""), "relay-downloaded");
                 return;
             }
@@ -931,26 +955,42 @@ public sealed partial class FileTransferModule : IMptModule
                 Changed(itemName, lastDone, lastTotal, "completed", "", direction, target, delivery);
             }, token);
             ClearActive();
+            foreach (var result in results)
+                outcomes.Add(new(result.Path, result.Name, result.Ok ? "completed" : result.Cancelled ? "cancelled" : "failed",
+                    result.Ok ? delivery : "", target, result.Message));
             var failed = BatchSend.Failed(results);
             // A file the receiver acknowledged is proof the peer is up; a failure can also be a local
             // file error, so it never overwrites a peer's state with "offline". Same rule for the relay.
             if (direct && results.Any(entry => entry.Ok)) NotePeerAnswered(peerId ?? "");
             if (!direct && results.Any(entry => entry.Ok)) NoteRelayReachable();
-            if (failed.Count > 0)
-                Changed(failed[0].Name, 0, 0, failed.Any(entry => !entry.Cancelled) ? "failed" : "cancelled",
-                    BatchSend.Summary(results), direction, target, "");
+            foreach (var failure in failed)
+                Changed(failure.Name, 0, 0, failure.Cancelled ? "cancelled" : "failed",
+                    failure.Message, direction, target, "");
         }
         catch (OperationCanceledException)
         {
             ClearActive();
-            Changed(name, 0, 0, "cancelled", "传输已取消。");
+            fallbackState = "cancelled";
+            fallbackMessage = "传输已取消。";
+            Changed(name, 0, 0, fallbackState, fallbackMessage);
         }
         catch (Exception ex)
         {
             ClearActive();
-            Changed(name, 0, 0, "failed", MptLogRedactor.Redact(ex.Message));
+            fallbackMessage = MptLogRedactor.Redact(ex.Message);
+            Changed(name, 0, 0, fallbackState, fallbackMessage);
         }
-        finally { activity?.Dispose(); }
+        finally
+        {
+            if (outcomes.Count == 0)
+            {
+                foreach (var path in paths)
+                    outcomes.Add(new(path, BatchSend.Name(path), fallbackState, "", "", fallbackMessage));
+                if (item is not null) outcomes.Add(new("", name, fallbackState, "", "", fallbackMessage));
+            }
+            _finishedBatch = new(batchId, outcomes);
+            activity?.Dispose();
+        }
     }
 
     /// <summary>An acknowledged direct send is proof the peer's receiver is up right now.</summary>
@@ -1049,9 +1089,13 @@ public sealed partial class FileTransferModule : IMptModule
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException) { }
     }
 
+    private void OnNetworkAddressChanged(object? sender, EventArgs args) => RecoverNetwork();
+
     private async Task PersistSettingsAsync(CancellationToken token)
     {
-        await File.WriteAllTextAsync(Path.Combine(_data, "preferences.json"), _settings.ToJsonString(), token);
+        var preferences = (JsonObject)_settings.DeepClone();
+        if (_automaticListenAddress) preferences["listenAddress"] = "";
+        await File.WriteAllTextAsync(Path.Combine(_data, "preferences.json"), preferences.ToJsonString(), token);
         _revision++;
     }
 
@@ -1092,6 +1136,7 @@ public sealed partial class FileTransferModule : IMptModule
 
         // Compared before the new values are published, so a changed address or account is detected.
         var previousRelay = (WebDav: Text(_settings, "webDavUrl"), User: Text(_settings, "username"));
+        if (candidateValues.ContainsKey("listenAddress")) _automaticListenAddress = Text(merged, "listenAddress").Length == 0;
         _settings = merged;
 
         // A saved relay address or account invalidates the reachability answer for the previous one.
@@ -1232,7 +1277,7 @@ public sealed partial class FileTransferModule : IMptModule
 
             Validate(SettingsJson.Merge(_settings, values));
 
-            await WithReceiveRestartedAsync(() => ApplyValuesAsync(values, false, token), token);
+            await WithReceiveRestartedAsync(() => ApplyValuesAsync(values, false, token));
         }
         finally
         {
@@ -1251,6 +1296,8 @@ public sealed partial class FileTransferModule : IMptModule
             return;
         }
 
+        if (_networkRecoverySubscription is null && (OperatingSystem.IsWindows() || OperatingSystem.IsMacOS() || OperatingSystem.IsLinux()))
+            System.Net.NetworkInformation.NetworkChange.NetworkAddressChanged -= OnNetworkAddressChanged;
         Interlocked.Exchange(ref _networkRecoverySubscription, null)?.Dispose();
         await _lifetime.CancelAsync();
 

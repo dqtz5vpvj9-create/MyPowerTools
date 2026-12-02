@@ -40,7 +40,9 @@ public sealed class InputMethodCatalog
 
     public InputMethodApplyResult Apply(
         InputMethodPlan plan,
-        InputMethodReadOptions? options = null)
+        InputMethodReadOptions? options = null,
+        InputMethodPlan? expected = null,
+        Action? persistSettings = null)
     {
         if (!_platform.IsSupported)
         {
@@ -57,16 +59,23 @@ public sealed class InputMethodCatalog
 
         InputMethodPlanner.Validate(plan, catalog);
         var currentPlan = InputMethodPlanner.FromSnapshot(currentSnapshot);
+        if (expected is not null && InputMethodPlanner.Diff(expected, currentPlan).HasChanges)
+        {
+            throw new InvalidOperationException("Windows 输入法列表已更改，请刷新后重新应用。");
+        }
         var diff = InputMethodPlanner.Diff(currentPlan, plan);
         if (!diff.HasChanges)
         {
+            persistSettings?.Invoke();
             return new InputMethodApplyResult(currentSnapshot, diff);
         }
 
+        var attemptedAdditions = new List<string>();
         try
         {
             foreach (var tip in diff.Added)
             {
+                attemptedAdditions.Add(tip);
                 _platform.Enable(tip);
             }
 
@@ -93,12 +102,13 @@ public sealed class InputMethodCatalog
             }
 
             _platform.NotifyChanged();
+            persistSettings?.Invoke();
         }
         catch (Exception exception) when (diff.HasChanges)
         {
             try
             {
-                Restore(currentPlan);
+                Restore(currentPlan, attemptedAdditions);
             }
             catch (Exception restoreException)
             {
@@ -115,16 +125,26 @@ public sealed class InputMethodCatalog
         return new InputMethodApplyResult(_platform.ReadSnapshot(readOptions), diff);
     }
 
-    private void Restore(InputMethodPlan original)
+    private void Restore(InputMethodPlan original, IEnumerable<string> additions)
     {
-        foreach (var tip in original.EnabledTipStrings)
+        var failures = new List<Exception>();
+        void Attempt(Action restore)
         {
-            _platform.Enable(tip);
+            try { restore(); }
+            catch (Exception exception) { failures.Add(exception); }
         }
 
-        _platform.WriteEnabledOrder(original.EnabledTipStrings);
-        _platform.SetDefault(original.DefaultTipString);
-        _platform.SetHotkeys(original.Hotkeys);
-        _platform.NotifyChanged();
+        foreach (var tip in original.EnabledTipStrings)
+            Attempt(() => _platform.Enable(tip));
+
+        // Restore the old default before asking Windows to remove a newly selected default.
+        Attempt(() => _platform.SetDefault(original.DefaultTipString));
+        foreach (var tip in additions)
+            Attempt(() => _platform.Disable(tip));
+
+        Attempt(() => _platform.WriteEnabledOrder(original.EnabledTipStrings));
+        Attempt(() => _platform.SetHotkeys(original.Hotkeys));
+        Attempt(_platform.NotifyChanged);
+        if (failures.Count > 0) throw new AggregateException(failures);
     }
 }

@@ -107,6 +107,38 @@ public sealed class FileTransferModuleTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task FailedMembershipSaveCanBeRetriedForTheSamePeer()
+    {
+        var module = await StartAsync();
+        var code = LinkCode.Encode(new LinkCode.Payload(1, "conversation-own", new string('a', 64),
+            "other-device", "Other", "", TransferFiles.Port, "windows"));
+        Task<CommandExecutionResult> Import() => module.ExecuteCommandAsync(new(Guid.NewGuid().ToString("N"),
+            "file-transfer.assistant.link.import", new JsonObject { ["code"] = code }), default).AsTask();
+        var blocked = Directory.CreateDirectory(Path.Combine(_root, "own-devices.json.tmp"));
+        Assert.False((await Import()).Success);
+        blocked.Delete();
+        Read(await Import());
+        Assert.Contains("other-device", await File.ReadAllTextAsync(Path.Combine(_root, "own-devices.json")));
+    }
+
+    [Fact]
+    public async Task RelayOnlyReceiverRestartsAndReportsReceivingAfterConfiguration()
+    {
+        await File.WriteAllTextAsync(Path.Combine(_root, "preferences.json"), new JsonObject
+        {
+            ["deviceId"] = "relay-only", ["listenAddress"] = "100.127.255.254",
+            ["receiveDirectory"] = Path.Combine(_root, "inbox")
+        }.ToJsonString());
+        var module = await StartAsync();
+        var result = Read(await module.ExecuteCommandAsync(new("configure", "file-transfer.configure",
+            new JsonObject { ["listenAddress"] = "100.127.255.253" }), default));
+        Assert.True(result["receiving"]!.GetValue<bool>());
+        Assert.False(result["tailnetListener"]!.GetValue<bool>());
+        Assert.Equal(2, _background.Begins);
+        Assert.Equal(1, _background.Disposes);
+    }
+
+    [Fact]
     public async Task NetworkRecoveryCannotUndoUserStopOrRetainADisposedModule()
     {
         var module = await StartAsync();

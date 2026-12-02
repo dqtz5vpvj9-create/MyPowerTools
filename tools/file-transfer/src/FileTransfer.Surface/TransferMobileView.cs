@@ -752,14 +752,7 @@ internal sealed partial class TransferMobileView : UserControl, IMptAvaloniaSurf
     {
         try
         {
-            var name = string.IsNullOrWhiteSpace(item.Name) ? Guid.NewGuid().ToString("N") : Path.GetFileName(item.Name);
-            var staging = Path.Combine(_core.OutboxRoot, Guid.NewGuid().ToString("N"));
-            Directory.CreateDirectory(staging);
-            var local = Path.Combine(staging, name);
-            await using var input = await item.OpenReadAsync();
-            await using var output = File.Create(local);
-            await input.CopyToAsync(output);
-            return local;
+            return await _core.StageAsync(item.Name, () => item.OpenReadAsync(), default);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
         {

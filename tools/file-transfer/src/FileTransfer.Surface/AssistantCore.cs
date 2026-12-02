@@ -25,6 +25,8 @@ internal sealed class AssistantCore : IDisposable
     private IDisposable? _events;
     private AssistantSnapshot _snapshot = AssistantSnapshot.Empty;
     private bool _syncQueued;
+    private long _revision;
+    private int _attachment;
     private bool _capabilityMissing;
     private CancellationTokenSource? _discovery;
 
@@ -61,7 +63,8 @@ internal sealed class AssistantCore : IDisposable
 
     public void Attach()
     {
-        _events ??= _context.SubscribeEvents?.Invoke(OnEvent);
+        var attachment = _attachment;
+        _events ??= _context.SubscribeEvents?.Invoke(e => OnEvent(e, attachment));
     }
 
     /// <summary>
@@ -70,6 +73,9 @@ internal sealed class AssistantCore : IDisposable
     /// </summary>
     public void Detach()
     {
+        _attachment++;
+        _revision++;
+        _syncQueued = false;
         _events?.Dispose();
         _events = null;
         CancelDiscovery();
@@ -126,13 +132,16 @@ internal sealed class AssistantCore : IDisposable
     /// <summary>Reads the cached session. It must not make the module go online.</summary>
     public async Task RefreshAsync()
     {
+        var revision = ++_revision;
         try
         {
             var answer = await CallAsync("inspect");
+            if (_revision != revision) return;
             _capabilityMissing = false;
             ApplyInspect(answer);
         }
         catch (OperationCanceledException) when (_lifetime.IsCancellationRequested) { }
+        catch (Exception) when (revision != _revision) { }
         catch (Exception ex)
         {
             if (IsMissingCapability(ex))
@@ -151,14 +160,17 @@ internal sealed class AssistantCore : IDisposable
     /// </summary>
     public async Task SyncAsync()
     {
+        var revision = ++_revision;
         try
         {
             var answer = await CallAsync("sync");
+            if (_revision != revision) return;
             _capabilityMissing = false;
             // Sync answers with the same shape as inspect plus a status, so one parser covers both.
             ApplyInspect(answer);
         }
         catch (OperationCanceledException) when (_lifetime.IsCancellationRequested) { }
+        catch (Exception) when (revision != _revision) { }
         catch (Exception ex) when (IsMissingCapability(ex))
         {
             _capabilityMissing = true;
@@ -530,17 +542,21 @@ internal sealed class AssistantCore : IDisposable
 
     // ---- events -----------------------------------------------------------------------------
 
-    private void OnEvent(MptSurfaceEvent e)
+    private void OnEvent(MptSurfaceEvent e, int attachment)
     {
         if (e.SourceId != "file-transfer" || e.Type != "file-transfer.assistant.changed") return;
         // One coalesced read per burst: an event is a signal that the session changed, not a payload
         // to merge, so the page re-reads the module's own copy instead of patching a local one.
-        if (_syncQueued) return;
-        _syncQueued = true;
-        Dispatcher.UIThread.Post(async () =>
+        Dispatcher.UIThread.Post(() =>
         {
-            _syncQueued = false;
-            await RefreshAsync();
+            if (attachment != _attachment || _syncQueued) return;
+            _syncQueued = true;
+            Dispatcher.UIThread.Post(async () =>
+            {
+                if (attachment != _attachment) return;
+                _syncQueued = false;
+                await RefreshAsync();
+            });
         });
     }
 

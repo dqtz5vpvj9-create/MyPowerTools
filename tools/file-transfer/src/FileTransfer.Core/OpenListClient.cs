@@ -49,13 +49,7 @@ public sealed partial class OpenListClient : IDisposable
         using var request = new HttpRequestMessage(method, uri) { Content = content };
         request.Headers.Authorization = _authorization;
         if (depth is not null) request.Headers.Add("Depth", depth);
-        using var headers = CancellationTokenSource.CreateLinkedTokenSource(token);
-        // Payload uploads use their progress timeout. All metadata and GET requests must
-        // also stop waiting when a server never starts its response body.
-        if (content is not UploadContent) headers.CancelAfter(ResponseHeadersTimeout);
-        try { return await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, headers.Token); }
-        catch (OperationCanceledException) when (!token.IsCancellationRequested)
-        { throw new IOException("服务器尚未响应此请求，稍后自动重试。"); }
+        return await TransferUploadContent.SendAsync(_http, request, ResponseHeadersTimeout, token);
     }
 
     private static void Check(HttpResponseMessage response)
@@ -94,7 +88,7 @@ public sealed partial class OpenListClient : IDisposable
         await using var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 131072, true);
         var item = new CloudFile(1, id, name, input.Length, sender, DateTimeOffset.UtcNow);
         using (var response = await RequestAsync(HttpMethod.Put, Url(recipient, id, "payload"),
-            new UploadContent(input, input.Length, progress), token)) Check(response);
+            new TransferUploadContent(input, input.Length, progress), token)) Check(response);
         // Publish only after the storage driver completed the payload. Incomplete uploads have no ready.json.
         using (var response = await RequestAsync(HttpMethod.Put, Url(recipient, id, "ready.json"),
             new ByteArrayContent(JsonSerializer.SerializeToUtf8Bytes(item, DirectTransfer.Json)), token)) Check(response);
@@ -107,7 +101,8 @@ public sealed partial class OpenListClient : IDisposable
         using var response = await RequestAsync(new HttpMethod("PROPFIND"), Url(recipient) , null, token, "1");
         if (response.StatusCode == HttpStatusCode.NotFound) return [];
         Check(response);
-        var xml = XDocument.Parse(await response.Content.ReadAsStringAsync(token));
+        using var bodyDeadline = TransferFiles.Deadline(token, ResponseHeadersTimeout);
+        var xml = XDocument.Parse(await response.Content.ReadAsStringAsync(bodyDeadline.Token));
         XNamespace dav = "DAV:";
         var result = new List<CloudFile>();
         foreach (var row in xml.Descendants(dav + "response"))
@@ -121,7 +116,8 @@ public sealed partial class OpenListClient : IDisposable
             using var redirected = await FollowDownloadAsync(initial, token);
             var manifest = redirected ?? initial;
             Check(manifest);
-            var item = await manifest.Content.ReadFromJsonAsync<CloudFile>(DirectTransfer.Json, token);
+            using var itemDeadline = TransferFiles.Deadline(token, ResponseHeadersTimeout);
+            var item = await manifest.Content.ReadFromJsonAsync<CloudFile>(DirectTransfer.Json, itemDeadline.Token);
             if (item is null || item.Version != 1 || item.Id != id) throw new InvalidDataException("网盘收件记录无效。");
             ValidateManifest(item);
             result.Add(item);
@@ -147,7 +143,7 @@ public sealed partial class OpenListClient : IDisposable
             await using (var output = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None, 131072, true))
             {
                 await TransferFiles.CopyAsync(input, output, file.Size, progress, token);
-                if (await input.ReadAsync(new byte[1], token) != 0) throw new InvalidDataException("网盘文件长度与收件记录不符。");
+                if (!await TransferFiles.AtEndAsync(input, token)) throw new InvalidDataException("网盘文件长度与收件记录不符。");
             }
             return TransferFiles.Commit(temporary, directory, file.Name);
         }
@@ -193,14 +189,6 @@ public sealed partial class OpenListClient : IDisposable
 
     public void Dispose() => _http.Dispose();
 
-    private sealed class UploadContent(Stream input, long size, Action<long, long>? progress) : HttpContent
-    {
-        protected override bool TryComputeLength(out long length) { length = size; return true; }
-        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context) =>
-            TransferFiles.CopyAsync(input, stream, size, progress, CancellationToken.None);
-        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context, CancellationToken token) =>
-            TransferFiles.CopyAsync(input, stream, size, progress, token);
-    }
 }
 
 internal sealed class RelayUnavailableException(string message, HttpStatusCode statusCode) : IOException(message)

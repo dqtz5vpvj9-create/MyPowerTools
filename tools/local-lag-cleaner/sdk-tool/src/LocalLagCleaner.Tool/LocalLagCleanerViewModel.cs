@@ -75,7 +75,7 @@ public sealed class LocalLagCleanerViewModel : MptObservableViewModel, IDisposab
         PlanWindowsSearchCommand = Command(
             () => RunActionAsync("local-lag-cleaner.plan.windows-search"),
             "plan-windows-search");
-        CancelScanCommand = new MptAsyncRelayCommand(CancelScanAsync, () => IsBusy, "local-lag-cleaner.cancel-scan");
+        CancelScanCommand = new MptAsyncRelayCommand(CancelScanAsync, () => _operationCts is not null, "local-lag-cleaner.cancel-scan");
     }
 
     public ObservableCollection<LagFindingRow> Findings { get; }
@@ -259,7 +259,6 @@ public sealed class LocalLagCleanerViewModel : MptObservableViewModel, IDisposab
         }
 
         IsBusy = true;
-        CancelScanCommand.NotifyCanExecuteChanged();
         StatusText = deep
             ? "正在执行 15 秒深度扫描：调度、分页、存储、GPU、进程 I/O 与稳定性事件…"
             : "正在执行 5 秒快速扫描：资源、调度、分页、磁盘与进程树…";
@@ -269,6 +268,7 @@ public sealed class LocalLagCleanerViewModel : MptObservableViewModel, IDisposab
             cts = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
             cts.CancelAfter(TimeSpan.FromSeconds(deep ? 60 : 30));
             Interlocked.Exchange(ref _operationCts, cts)?.Dispose();
+            CancelScanCommand.NotifyCanExecuteChanged();
 
             var commandId = deep
                 ? "local-lag-cleaner.scan.deep"
@@ -323,6 +323,7 @@ public sealed class LocalLagCleanerViewModel : MptObservableViewModel, IDisposab
     private Task CancelScanAsync()
     {
         var cts = Interlocked.Exchange(ref _operationCts, null);
+        CancelScanCommand.NotifyCanExecuteChanged();
         if (cts is not null)
         {
             try { cts.Cancel(); }

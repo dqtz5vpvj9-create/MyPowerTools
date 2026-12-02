@@ -220,6 +220,21 @@ public static class TransferFiles
         return removed;
     }
 
+    internal static CancellationTokenSource Deadline(CancellationToken token, TimeSpan? timeout = null)
+    {
+        var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+        deadline.CancelAfter(timeout ?? TimeSpan.FromSeconds(30));
+        return deadline;
+    }
+
+    internal static async Task<bool> AtEndAsync(Stream stream, CancellationToken token, TimeSpan? timeout = null)
+    {
+        using var deadline = Deadline(token, timeout);
+        try { return await stream.ReadAsync(new byte[1], deadline.Token) == 0; }
+        catch (OperationCanceledException ex) when (!token.IsCancellationRequested)
+        { throw new IOException("等待文件结束标记超时。", ex); }
+    }
+
     public static Task CopyAsync(Stream source, Stream destination, long size,
         Action<long, long>? progress, CancellationToken token) =>
         CopyWithIdleTimeoutAsync(source, destination, size, progress, TimeSpan.FromSeconds(60), token);

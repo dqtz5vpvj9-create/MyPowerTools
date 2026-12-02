@@ -107,6 +107,32 @@ public sealed class GatewayHttpTests
     }
 
     [Fact]
+    public async Task ConflictingRebindPreservesWorkingEndpoint()
+    {
+        await using var harness = await GatewayHarness.StartAsync();
+        var port = harness.Port;
+        using var occupied = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
+        occupied.Start();
+        var conflict = ((IPEndPoint)occupied.LocalEndpoint).Port;
+        await Assert.ThrowsAsync<InvalidOperationException>(() => harness.Service.StartListenerAsync("127.0.0.1", conflict, default));
+        Assert.Equal(port, harness.Port);
+        using var client = harness.Client("");
+        using var response = await client.GetAsync(ControlWire.CatalogPath);
+        Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
+    }
+
+    [Fact]
+    public async Task StalledCatalogHasAFiniteDeadlineAndCanBeInspectedAgain()
+    {
+        var bridge = new FakeHostControlBridge { CatalogGate = new() };
+        await using var service = new RemoteToolGatewayService(TestPaths.NewDirectory("probe"), new InMemorySecretStore(),
+            bridge, new RemoteToolGatewayOptions { InspectionTimeout = TimeSpan.FromMilliseconds(100) });
+        await Assert.ThrowsAsync<GatewayHostUnavailableException>(() => service.BuildCatalogAsync(default).WaitAsync(TimeSpan.FromSeconds(2)));
+        bridge.CatalogGate.SetResult();
+        Assert.NotNull(await service.BuildCatalogAsync(default));
+    }
+
+    [Fact]
     public async Task Listener_RefusesLanWildcardAndFileTransferPort()
     {
         await using var harness = await GatewayHarness.StartAsync(startListener: false);

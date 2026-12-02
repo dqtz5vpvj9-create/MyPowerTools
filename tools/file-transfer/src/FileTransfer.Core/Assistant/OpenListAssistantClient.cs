@@ -77,7 +77,7 @@ public sealed partial class OpenListClient
             if (input.Length != manifest.Size) throw new InvalidDataException("待发副本长度与条目记录不符。");
             using var uploaded = await RequestAsync(HttpMethod.Put,
                 AssistantFileUrl(AssistantRoot, conversationId, manifest.Id, AssistantPayloadName),
-                new UploadContent(input, manifest.Size, progress), token);
+                new TransferUploadContent(input, manifest.Size, progress), token);
             Check(uploaded);
         }
 
@@ -104,7 +104,8 @@ public sealed partial class OpenListClient
         // A missing collection is an empty conversation; some drivers answer 409 for a missing parent.
         if (response.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.Conflict) return new([], [], false, 0, null);
         Check(response);
-        var xml = XDocument.Parse(await response.Content.ReadAsStringAsync(token));
+        using var bodyDeadline = TransferFiles.Deadline(token, ResponseHeadersTimeout);
+        var xml = XDocument.Parse(await response.Content.ReadAsStringAsync(bodyDeadline.Token));
         XNamespace dav = "DAV:";
         var self = collection.AbsolutePath.TrimEnd('/');
         var candidates = new List<(string Id, DateTimeOffset Modified)>();
@@ -175,7 +176,7 @@ public sealed partial class OpenListClient
             await using (var output = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None, 131072, true))
             {
                 await TransferFiles.CopyAsync(input, output, manifest.Size, progress, token);
-                if (await input.ReadAsync(new byte[1], token) != 0) throw new InvalidDataException("网盘文件长度与助手条目记录不符。");
+                if (!await TransferFiles.AtEndAsync(input, token)) throw new InvalidDataException("网盘文件长度与助手条目记录不符。");
             }
             return TransferFiles.Commit(temporary, directory, manifest.Name!);
         }
@@ -212,7 +213,8 @@ public sealed partial class OpenListClient
             AssistantCollectionUrl(AssistantRoot, conversationId, itemId, AssistantReceiptsName), null, token, "1");
         if (response.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.Conflict) return [];
         Check(response);
-        var xml = XDocument.Parse(await response.Content.ReadAsStringAsync(token));
+        using var bodyDeadline = TransferFiles.Deadline(token, ResponseHeadersTimeout);
+        var xml = XDocument.Parse(await response.Content.ReadAsStringAsync(bodyDeadline.Token));
         XNamespace dav = "DAV:";
         var names = new List<string>();
         foreach (var row in xml.Descendants(dav + "response"))
@@ -237,7 +239,8 @@ public sealed partial class OpenListClient
             var file = redirected ?? initial;
             Check(file);
             AssistantReceipt? receipt;
-            try { receipt = await file.Content.ReadFromJsonAsync<AssistantReceipt>(AssistantJson.Options, token); }
+            using var itemDeadline = TransferFiles.Deadline(token, ResponseHeadersTimeout);
+            try { receipt = await file.Content.ReadFromJsonAsync<AssistantReceipt>(AssistantJson.Options, itemDeadline.Token); }
             catch (Exception ex) when (ex is JsonException or NotSupportedException) { continue; }
             if (receipt is null) continue;
             try { AssistantValidation.Receipt(receipt, itemId); }
@@ -284,7 +287,8 @@ public sealed partial class OpenListClient
         using var redirected = await FollowDownloadAsync(initial, token);
         var response = redirected ?? initial;
         Check(response);
-        var manifest = await response.Content.ReadFromJsonAsync<AssistantManifest>(AssistantJson.Options, token);
+        using var deadline = TransferFiles.Deadline(token, ResponseHeadersTimeout);
+        var manifest = await response.Content.ReadFromJsonAsync<AssistantManifest>(AssistantJson.Options, deadline.Token);
         if (manifest is null) throw new InvalidDataException("助手条目记录为空。");
         if (!string.Equals(manifest.Id, itemId, StringComparison.Ordinal)) throw new InvalidDataException("助手条目记录与目录不一致。");
         return AssistantValidation.Manifest(manifest);

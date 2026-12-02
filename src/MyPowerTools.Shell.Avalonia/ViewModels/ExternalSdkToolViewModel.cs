@@ -147,8 +147,22 @@ public sealed partial class ExternalSdkToolViewModel : ShellPageViewModel, IDisp
     }
 
     public void ReportSurface(string state, string message = "")
+        => ReportSurface(state, message, allowAutomaticRecovery: true);
+
+    internal void ReportSurface(string state, string message, bool allowAutomaticRecovery)
     {
         var failed = state is "failed" or "unavailable";
+        if (failed && allowAutomaticRecovery && TryRecoverOpeningSurface?.Invoke() == true)
+        {
+            SurfaceMessage = "Reconnecting to the tool…";
+            SurfaceState = "loading";
+            return;
+        }
+        if (state == "ready")
+        {
+            ResetRecoveryPresentation();
+            SurfaceReady?.Invoke();
+        }
         SurfaceDetails = failed ? message : "";
         SurfaceMessage = state switch
         {

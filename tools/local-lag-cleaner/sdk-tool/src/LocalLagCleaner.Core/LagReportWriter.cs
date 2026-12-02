@@ -18,22 +18,19 @@ public static class LagReportWriter
         Directory.CreateDirectory(historyDirectory);
         var historyPath = Path.Combine(
             historyDirectory,
-            $"{snapshot.CapturedAtUtc:yyyyMMdd-HHmmss-fff}.json");
+            $"{snapshot.CapturedAtUtc:yyyyMMdd-HHmmss-fff}-{Guid.NewGuid():N}.json");
         var json = JsonSerializer.Serialize(snapshot, LagCleanerJson.Indented);
-        await File.WriteAllTextAsync(
+        await WriteAtomicallyAsync(
             jsonPath,
             json,
-            new UTF8Encoding(false),
             cancellationToken).ConfigureAwait(false);
-        await File.WriteAllTextAsync(
+        await WriteAtomicallyAsync(
             historyPath,
             json,
-            new UTF8Encoding(false),
             cancellationToken).ConfigureAwait(false);
-        await File.WriteAllTextAsync(
+        await WriteAtomicallyAsync(
             markdownPath,
             ToMarkdown(snapshot),
-            new UTF8Encoding(false),
             cancellationToken).ConfigureAwait(false);
         TrimHistory(historyDirectory, 96);
         return new LagReportPaths(jsonPath, markdownPath)
@@ -348,6 +345,20 @@ public static class LagReportWriter
         MeasurementStatus.Partial => "部分",
         _ => "不可用"
     };
+
+    internal static async Task WriteAtomicallyAsync(string path, string text, CancellationToken cancellationToken)
+    {
+        var temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            await File.WriteAllTextAsync(temporary, text, new UTF8Encoding(false), cancellationToken).ConfigureAwait(false);
+            File.Move(temporary, path, overwrite: true);
+        }
+        finally
+        {
+            File.Delete(temporary);
+        }
+    }
 
     private static void TrimHistory(string historyDirectory, int keep)
     {

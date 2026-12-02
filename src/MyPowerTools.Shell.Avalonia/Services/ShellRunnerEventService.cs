@@ -7,11 +7,13 @@ namespace MyPowerTools.Shell.Avalonia.Services;
 public sealed class ShellRunnerEventService : IAsyncDisposable
 {
     private readonly HostControlConnectionMonitor _connectionMonitor;
+    private readonly ShellStartupOptions _startupOptions;
     private readonly HostControlEventStreamMonitor _eventStream;
     private readonly EventHandler<HostControlConnectionSnapshot> _connectionStateChangedHandler;
     private readonly EventHandler<HostProto.HostEvent> _eventReceivedHandler;
     private readonly EventHandler<Exception> _streamFaultedHandler;
     private int _disposed;
+    private int _streamFaultReported;
 
     public ShellRunnerEventService()
         : this(ShellStartupOptions.Default)
@@ -38,12 +40,12 @@ public sealed class ShellRunnerEventService : IAsyncDisposable
         _eventReceivedHandler = OnEventReceived;
         _streamFaultedHandler = OnStreamFaulted;
         _connectionMonitor.StateChanged += _connectionStateChangedHandler;
-        var effectiveOptions = startupOptions ?? ShellStartupOptions.Default;
+        _startupOptions = startupOptions ?? ShellStartupOptions.Default;
         restartRunner ??= options => ShellRunnerBootstrapper.EnsureStartedAsync(options);
         // Reconnection must honor the same bootstrap policy and module/data roots as
         // initial startup, including an explicit --no-runner-bootstrap request.
-        _connectionMonitor.RestartRunner = effectiveOptions.RunnerBootstrap
-            ? () => restartRunner(effectiveOptions)
+        _connectionMonitor.RestartRunner = _startupOptions.RunnerBootstrap
+            ? () => restartRunner(_startupOptions)
             : null;
         _eventStream.EventReceived += _eventReceivedHandler;
         _eventStream.StreamFaulted += _streamFaultedHandler;
@@ -53,6 +55,9 @@ public sealed class ShellRunnerEventService : IAsyncDisposable
     public event Action<string>? RunnerStatusChanged;
     public event Action? RunnerRecovered;
     public event Action<HostProto.HostEvent>? HostEventReceived;
+
+    internal Task EnsureRunnerAsync(CancellationToken cancellationToken) =>
+        ShellRunnerBootstrapper.EnsureStartedAsync(_startupOptions, cancellationToken);
 
     public void Start()
     {
@@ -65,7 +70,7 @@ public sealed class ShellRunnerEventService : IAsyncDisposable
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         var snapshot = await _connectionMonitor.CheckOnceAsync(notify: false, cancellationToken);
-        ApplyConnectionSnapshot(snapshot, refreshOnRecovery: false);
+        ApplyConnectionSnapshot(snapshot);
     }
 
     public async ValueTask DisposeAsync()
@@ -99,11 +104,12 @@ public sealed class ShellRunnerEventService : IAsyncDisposable
 
     private void OnConnectionStateChanged(object? sender, HostControlConnectionSnapshot snapshot)
     {
-        ApplyConnectionSnapshot(snapshot, refreshOnRecovery: true);
+        ApplyConnectionSnapshot(snapshot);
     }
 
     private void OnEventReceived(object? sender, HostProto.HostEvent evt)
     {
+        Interlocked.Exchange(ref _streamFaultReported, 0);
         ApplyHostEvent(evt);
     }
 
@@ -111,7 +117,12 @@ public sealed class ShellRunnerEventService : IAsyncDisposable
     {
         if (Volatile.Read(ref _disposed) == 0)
         {
-            _connectionMonitor.RequestCheck();
+            // The new Runner may already answer the first probe. Treat a lost stream as an
+            // interruption once, even when repeated subscription attempts keep failing.
+            if (Interlocked.Exchange(ref _streamFaultReported, 1) == 0)
+                _connectionMonitor.RequestCheckAfterStreamLoss();
+            else
+                _connectionMonitor.RequestCheck();
             Publish(
                 StatusChanged,
                 $"Host event stream reconnecting: {SafeMessage(exception)}",
@@ -119,7 +130,7 @@ public sealed class ShellRunnerEventService : IAsyncDisposable
         }
     }
 
-    private void ApplyConnectionSnapshot(HostControlConnectionSnapshot snapshot, bool refreshOnRecovery)
+    private void ApplyConnectionSnapshot(HostControlConnectionSnapshot snapshot)
     {
         if (Volatile.Read(ref _disposed) != 0)
         {
@@ -136,7 +147,7 @@ public sealed class ShellRunnerEventService : IAsyncDisposable
             return;
         }
 
-        if (snapshot.Recovered && refreshOnRecovery)
+        if (snapshot.Recovered)
         {
             Publish(StatusChanged, "Runner connection restored.", "Runner recovery status subscriber");
             Publish(RunnerRecovered, "Runner recovery subscriber");

@@ -14,7 +14,7 @@ public sealed class WindowsInputMethodPlatform : IInputMethodPlatform
     private const uint LoadLibrarySearchSystem32 = 0x00000800;
     private const uint SpiSetLangToggle = 0x005B;
     private const uint SpiUpdateIniFile = 0x0001;
-    private const uint SpiSendChange = 0x0002;
+    private const uint SmtoAbortIfHung = 0x0002;
     private const int MaxPathChars = 260;
     private static readonly Guid KeyboardCategory = new("337B5AB2-EFBB-4C8A-9D35-62104D90C267");
     private static readonly Guid SpeechCategory = new("337B5AB4-EFBB-4C8A-9D35-62104D90C267");
@@ -148,16 +148,15 @@ public sealed class WindowsInputMethodPlatform : IInputMethodPlatform
     public void NotifyChanged()
     {
         EnsureWindows();
-        _ = NativeMethods.SystemParametersInfo(
-            SpiSetLangToggle,
-            0,
-            IntPtr.Zero,
-            SpiUpdateIniFile | SpiSendChange);
-        NativeMethods.SendNotifyMessage(
+        if (!NativeMethods.SystemParametersInfo(SpiSetLangToggle, 0, IntPtr.Zero, SpiUpdateIniFile))
+            throw new Win32Exception(Marshal.GetLastWin32Error(), "无法重新加载 Windows 输入法切换设置。");
+        // WM_SETTINGCHANGE carries a string pointer. USER32 marshals it for this bounded send.
+        // A hung recipient cannot veto the settings already applied to Windows.
+        _ = NativeMethods.SendMessageTimeout(
             NativeMethods.HwndBroadcast,
             NativeMethods.WmSettingChange,
             IntPtr.Zero,
-            "intl");
+            "intl", SmtoAbortIfHung, 100, out _);
     }
 
     private static bool IsNonKeyboardService(string displayName) =>
@@ -871,11 +870,11 @@ public sealed class WindowsInputMethodPlatform : IInputMethodPlatform
             uint fWinIni);
 
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-        public static extern bool SendNotifyMessage(
+        public static extern IntPtr SendMessageTimeout(
             IntPtr hWnd,
             uint msg,
             IntPtr wParam,
-            string lParam);
+            string lParam, uint flags, uint timeoutMilliseconds, out UIntPtr result);
     }
 
     private sealed class SafeLibraryHandle : IDisposable

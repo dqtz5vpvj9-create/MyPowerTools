@@ -37,9 +37,48 @@ public sealed partial class ShellWorkspaceController
         var source = ResolveExternalSurfaceUri(descriptor, route);
         var isWebSurface = descriptor.ToolType == "web-surface" || route.SurfaceKind == "web";
         var effectiveToolType = isWebSurface ? "web-surface" : descriptor.ToolType;
+        var recoveryKey = CurrentRecoveryKey;
+        if (descriptor.State is "quarantined" or "circuit-open" or "stopped" or "failed" or "degraded" &&
+            TryBeginAutomaticRecovery(identity))
+        {
+            await HealToolBackendAsync(descriptor, identity);
+            if (IsDisposed || !_workspaceIdentity.IsCurrent(identity)) return;
+        }
+
+        void ConfigureRecovery(ExternalSdkToolViewModel model)
+        {
+            model.SurfaceReady = () =>
+            {
+                if (_workspaceIdentity.IsCurrent(identity)) _recovery.Clear(recoveryKey);
+            };
+            model.TryRecoverOpeningSurface = () =>
+            {
+                if (descriptor.State is "unsupported" or "disabled" ||
+                    model.IsRecovering || !TryBeginAutomaticRecovery(identity)) return false;
+                PostUiEvent(async () =>
+                {
+                    await HealToolBackendAsync(descriptor, identity);
+                    if (IsDisposed || !_workspaceIdentity.IsCurrent(identity) || model.IsSurfaceReady) return;
+                    try
+                    {
+                        if (!model.ReloadWebSurface())
+                            await LoadExternalSdkToolAsync(descriptor, routeId);
+                    }
+                    catch (Exception ex)
+                    {
+                        model.ReportSurface("failed", ex.GetBaseException().Message, allowAutomaticRecovery: false);
+                    }
+                }, "Recover tool surface");
+                return true;
+            };
+        }
+
         if (isWebSurface && TryGetCachedWebTool(descriptor.ToolId, route.RouteId, out var cachedWebTool))
         {
+            ConfigureRecovery(cachedWebTool.ViewModel);
             ShowCachedWebTool(cachedWebTool);
+            if (cachedWebTool.ViewModel.IsSurfaceReady) _recovery.Clear(recoveryKey);
+            cachedWebTool.ViewModel.ReviveFailedWebSurface();
             return;
         }
         Func<Task>? launch = route.SurfaceKind == "native" && !string.IsNullOrWhiteSpace(route.Source)
@@ -78,6 +117,7 @@ public sealed partial class ShellWorkspaceController
             },
             titleChanged: title => _chromeViewModel.RenameOpenTool(descriptor.ToolId, title));
         surfaceViewModel = viewModel;
+        ConfigureRecovery(viewModel);
         ApplyToolRecoveryPresentation(viewModel);
         var view = new ExternalSdkToolView { DataContext = viewModel };
         if (isWebSurface)
@@ -95,7 +135,7 @@ public sealed partial class ShellWorkspaceController
                 }
                 if (_webSurfaceService is null)
                 {
-                    viewModel.ReportSurface("unavailable", "This Shell does not provide the Web Surface host capability.");
+                    viewModel.ReportSurface("unavailable", "This Shell does not provide the Web Surface host capability.", false);
                 }
                 else
                 {
@@ -120,7 +160,8 @@ public sealed partial class ShellWorkspaceController
             {
                 webSurfaceSession?.Dispose();
                 webSurfaceSession = null;
-                viewModel.ReportSurface("failed", ex.GetBaseException().Message);
+                viewModel.ReportSurface("failed", ex.GetBaseException().Message,
+                    ex.GetBaseException() is not (InvalidDataException or FileNotFoundException));
             }
         }
         else if (descriptor.ToolType == "dotnet-surface")
@@ -133,7 +174,8 @@ public sealed partial class ShellWorkspaceController
             }
             catch (Exception ex)
             {
-                viewModel.ReportSurface("failed", ex.GetBaseException().Message);
+                viewModel.ReportSurface("failed", ex.GetBaseException().Message,
+                    ex.GetBaseException() is not (InvalidDataException or FileNotFoundException));
             }
         }
         else if (descriptor.ToolType is "native-tool" or "headless-tool")

@@ -45,6 +45,29 @@ public sealed class LanDiscoveryTests
         public void Dispose() => Socket.Dispose();
     }
 
+    [Fact]
+    public async Task BeaconOutlivesStartCommandAndCanRebindAStoppedChannel()
+    {
+        var port = DiscoveryTestSupport.FreeUdpPort();
+        var local = new DiscoveredDevice("pc-beacon", "Beacon PC", "100.64.0.8", TransferFiles.Port, "windows");
+        var options = DiscoveryTestSupport.Options(local: local, lanPort: port);
+        await using var channel = new LanDiscoveryChannel(options);
+        await using var beacon = new DiscoveryBeacon(options, channel);
+        using var command = new CancellationTokenSource();
+        Assert.True(await beacon.StartAsync(local, command.Token));
+        command.Cancel();
+        using var peer = new RawClient();
+        await peer.SendAsync(ValidWhoIs(), port);
+        Assert.NotNull(await peer.ReceiveAsync(2000));
+        await channel.StopAsync();
+        Assert.False(beacon.IsRunning);
+        Assert.True(await beacon.StartAsync(local, default));
+        var observed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        beacon.PeerObserved += (_, _) => observed.TrySetResult();
+        await peer.SendAsync(ValidWhoIs(nonce: "1111222233334444"), port);
+        await observed.Task.WaitAsync(TimeSpan.FromSeconds(2));
+    }
+
     private static byte[] Encode(string json) => Encoding.UTF8.GetBytes(json);
 
     private static byte[] ValidWhoIs(string deviceId = "phone-raw", string name = "Raw Phone",

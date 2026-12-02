@@ -6,6 +6,17 @@ namespace NssmManager.Tests;
 public sealed class NssmServiceTranslationTests
 {
     [Fact]
+    public void Changing_checkpoints_cannot_extend_a_service_control_deadline()
+    {
+        var status = new NssmServiceStatus();
+        uint checkpoint = 0;
+        var result = NssmServiceTranslation.WaitForServiceControl(1, 4, 30, ref status, () =>
+            new NssmServiceStatus { CurrentState = 3, CheckPoint = ++checkpoint, WaitHint = 1000 });
+        Assert.Equal(1, result);
+        Assert.True(checkpoint >= 2);
+    }
+
+    [Fact]
     public void start_service_preserves_upstream_service_name_argument()
     {
         Assert.Equal(["sample", "one", "two"], WindowsServiceManager.service_start_arguments("sample", ["one", "two"]));

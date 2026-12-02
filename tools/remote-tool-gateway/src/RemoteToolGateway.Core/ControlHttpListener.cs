@@ -143,6 +143,7 @@ public sealed class ControlHttpListener : IAsyncDisposable
                 if (request is null) return;
                 var response = request.Error ?? await InvokeAsync(request.Request!, token);
                 await TryWriteAsync(stream, response, token);
+                if (request.Error is not null) await FinishRejectionAsync(client, stream, token);
             }
             catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException or OperationCanceledException or InvalidDataException)
             {
@@ -331,8 +332,21 @@ public sealed class ControlHttpListener : IAsyncDisposable
         {
             using var stream = client.GetStream();
             await TryWriteAsync(stream, response, token);
+            if (response.StatusCode == 503) client.Client.Shutdown(SocketShutdown.Send);
+            else await FinishRejectionAsync(client, stream, token);
         }
         catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException or OperationCanceledException) { }
+    }
+
+    private static async Task FinishRejectionAsync(TcpClient client, NetworkStream stream, CancellationToken token)
+    {
+        // Windows resets a connection closed with unread input. Send FIN after the error body
+        // and give the peer a bounded opportunity to finish its outstanding write.
+        client.Client.Shutdown(SocketShutdown.Send);
+        using var finish = CancellationTokenSource.CreateLinkedTokenSource(token);
+        finish.CancelAfter(TimeSpan.FromSeconds(1));
+        var buffer = new byte[4096];
+        while (await stream.ReadAsync(buffer, finish.Token) != 0) { }
     }
 
     private static async Task TryWriteAsync(NetworkStream stream, ControlResponse response, CancellationToken token)

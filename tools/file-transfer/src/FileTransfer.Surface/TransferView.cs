@@ -121,10 +121,13 @@ public sealed partial class TransferView : UserControl, IMptAvaloniaSurfaceActiv
         return _desktopScroller;
     }
 
+    private int _attachment;
+
     private void Attach()
     {
         if (_activated) { _mobile?.Attach(); _assistant.Attach(); return; }
         _activated = true;
+        var attachment = ++_attachment;
         _core.Changed += SyncFromCore;
         _core.Attach();
         // The conversation reads both cores: the assistant contract for the session, and the legacy
@@ -135,7 +138,9 @@ public sealed partial class TransferView : UserControl, IMptAvaloniaSurfaceActiv
         _ = GuardAsync(async () =>
         {
             await _core.RefreshAsync();
+            if (attachment != _attachment) return;
             await _assistantCore.RefreshAsync();
+            if (attachment != _attachment) return;
             // Entering the page is a real event, so this is where the session is pulled once. There
             // is no polling: further updates arrive on file-transfer.assistant.changed.
             await _assistantCore.SyncAsync();
@@ -146,6 +151,7 @@ public sealed partial class TransferView : UserControl, IMptAvaloniaSurfaceActiv
     {
         if (!_activated) return;
         _activated = false;
+        _attachment++;
         _core.Changed -= SyncFromCore;
         _core.Detach();
         _assistantCore.Detach();
@@ -399,14 +405,7 @@ public sealed partial class TransferView : UserControl, IMptAvaloniaSurfaceActiv
     {
         try
         {
-            var name = string.IsNullOrWhiteSpace(item.Name) ? Guid.NewGuid().ToString("N") : Path.GetFileName(item.Name);
-            var staging = Path.Combine(_core.OutboxRoot, Guid.NewGuid().ToString("N"));
-            Directory.CreateDirectory(staging);
-            var local = Path.Combine(staging, name);
-            await using var input = await item.OpenReadAsync();
-            await using var output = File.Create(local);
-            await input.CopyToAsync(output);
-            return local;
+            return await _core.StageAsync(item.Name, () => item.OpenReadAsync(), default);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
         {

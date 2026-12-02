@@ -17,7 +17,7 @@ internal sealed class AssistantWebDavServer : IAsyncDisposable
     public const string UserName = "mpt-relay";
     public const string Password = "relay-password";
 
-    private readonly HttpListener _listener = new();
+    private readonly HttpListener _listener;
     private readonly CancellationTokenSource _lifetime = new();
     private readonly List<WebDavRequest> _requests = [];
     private readonly Task _loop;
@@ -29,10 +29,11 @@ internal sealed class AssistantWebDavServer : IAsyncDisposable
         for (var attempt = 0; ; attempt++)
         {
             Port = port ?? ReservePort();
-            _listener.Prefixes.Clear();
+            _listener = new HttpListener();
             _listener.Prefixes.Add($"http://127.0.0.1:{Port}/");
             try { _listener.Start(); break; }
-            catch (HttpListenerException) when (attempt < 5 && port is null) { }
+            catch (HttpListenerException ex) when (attempt < 5 && port is null && ex.ErrorCode is 32 or 183 or 10048)
+            { _listener.Close(); }
         }
         _loop = Task.Run(LoopAsync);
     }
@@ -67,6 +68,7 @@ internal sealed class AssistantWebDavServer : IAsyncDisposable
     {
         try { _lifetime.Cancel(); } catch (ObjectDisposedException) { }
         Stop();
+        _listener.Close();
         try { await _loop; } catch (Exception) { }
         try { _lifetime.Dispose(); } catch (ObjectDisposedException) { }
     }

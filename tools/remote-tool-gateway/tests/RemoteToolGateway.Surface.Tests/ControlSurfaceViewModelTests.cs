@@ -348,7 +348,7 @@ public sealed class ControlSurfaceViewModelTests
             captured!(new MptSurfaceEvent((ulong)index + 1, "remote-tool-gateway", "remote-tool-gateway.confirmation.changed", DateTimeOffset.UtcNow, new JsonObject()));
         }
 
-        await WaitAsync(() => host.ModuleCommands.Count > afterLoad);
+        await WaitAsync(() => viewModel.RefreshCount >= 2);
         // A burst of five events collapses into one extra inspect call, not five.
         Assert.Equal(afterLoad + 1, host.ModuleCommands.Count);
         Assert.Equal(2, viewModel.RefreshCount);
@@ -367,6 +367,84 @@ public sealed class ControlSurfaceViewModelTests
         await Task.Delay(100);
         Assert.Equal(afterLoad + 1, host.ModuleCommands.Count);
         Assert.Equal(2, viewModel.RefreshCount);
+    }
+
+    [Fact]
+    public async Task LateInspectionCannotReplaceNewerState()
+    {
+        var pending = new TaskCompletionSource<JsonObject>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var host = new FakeSurfaceHost { ModuleExecutor = (_, _) => pending.Task };
+        var vm = new ControlSurfaceViewModel(host);
+        var first = vm.LoadAsync();
+        host.ModuleExecutor = null;
+        await vm.LoadAsync();
+        pending.SetResult(new JsonObject());
+        await first;
+        Assert.True(vm.ListenerRunning);
+        Assert.Equal(1, vm.RefreshCount);
+    }
+
+    [Fact]
+    public async Task CancelledManagementCommandReleasesBusyEvenWhenTransportIgnoresCancellation()
+    {
+        var pending = new TaskCompletionSource<JsonObject>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var vm = new ControlSurfaceViewModel(new FakeSurfaceHost { ModuleExecutor = (_, _) => pending.Task });
+        using var cancel = new CancellationTokenSource();
+        var action = vm.ShowCodeAsync("grant", cancel.Token);
+        Assert.True(vm.IsBusy);
+        cancel.Cancel();
+        await action.WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.False(vm.IsBusy);
+        pending.SetResult(new JsonObject { ["code"] = "late" });
+        Assert.False(vm.HasCreatedCode);
+    }
+
+    [Fact]
+    public async Task EventDuringFailedInspectStillReloads()
+    {
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var first = new TaskCompletionSource<JsonObject>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var host = new FakeSurfaceHost { ModuleExecutor = (_, _) => { entered.TrySetResult(); return first.Task; } };
+        var vm = new ControlSurfaceViewModel(host);
+        Action<MptSurfaceEvent>? callback = null;
+        vm.Attach(handler => { callback = handler; return new Disposable(() => { }); });
+        var evt = new MptSurfaceEvent(1, "remote-tool-gateway", "remote-tool-gateway.listener.changed", DateTimeOffset.UtcNow, new JsonObject());
+        callback!(evt);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        callback(evt);
+        host.ModuleExecutor = null;
+        first.SetException(new IOException());
+        await WaitAsync(() => vm.RefreshCount == 1);
+        Assert.True(vm.ListenerRunning);
+        vm.Detach();
+    }
+
+    [Fact]
+    public async Task DetachCancelsEvenAnUnresponsiveInspection()
+    {
+        var pending = new TaskCompletionSource<JsonObject>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var vm = new ControlSurfaceViewModel(new FakeSurfaceHost { ModuleExecutor = (_, _) => pending.Task });
+        vm.Attach(null);
+        var load = vm.LoadAsync();
+        vm.Detach();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => load.WaitAsync(TimeSpan.FromSeconds(2)));
+        pending.SetResult(new JsonObject());
+        Assert.Equal(0, vm.RefreshCount);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RuntimeExceptionAfterClaimSettlesThePhoneRequest(bool cancel)
+    {
+        var host = new FakeSurfaceHost { RuntimeExecutor = (_, _, _) => throw
+            (cancel ? new OperationCanceledException() : new IOException()) };
+        var vm = new ControlSurfaceViewModel(host);
+        await vm.LoadAsync();
+        await vm.ConfirmAsync(vm.Pending.Single());
+        var resolve = Assert.Single(host.ModuleCommands.Where(call => call.CommandId.EndsWith(".resolve")));
+        Assert.Equal(cancel ? "cancelled" : "failed", resolve.Args["state"]!.GetValue<string>());
+        Assert.False(vm.IsBusy);
     }
 
     [Fact]

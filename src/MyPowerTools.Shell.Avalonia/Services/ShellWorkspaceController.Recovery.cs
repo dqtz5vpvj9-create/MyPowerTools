@@ -4,6 +4,10 @@ using MyPowerTools.WebSurface.Avalonia;
 using MyPowerTools.Shell.Avalonia.ViewModels;
 using MyPowerTools.Shell.Avalonia.Views;
 using MyPowerTools.UI.Controls;
+using MyPowerTools.HostControl;
+using MyPowerTools.Abstractions;
+using MyPowerTools.ServiceManager.Client;
+using HostProto = MyPowerTools.Protocol.HostControl.V1;
 
 namespace MyPowerTools.Shell.Avalonia.Services;
 
@@ -15,6 +19,16 @@ public sealed partial class ShellWorkspaceController
 {
     private static readonly TimeSpan SurfaceSettleTimeout = TimeSpan.FromSeconds(15);
     private readonly ShellRecoveryTracker _recovery = new();
+    private readonly ToolOpenRecoveryAttempt _automaticRecovery = new();
+
+    // Retries enter the loader with the original navigation identity, including across
+    // replacement views. Only a new navigation can authorize another automatic attempt.
+    private bool TryBeginAutomaticRecovery(ShellCommandFaultContext identity)
+    {
+        return !IsDisposed && _workspaceIdentity.IsCurrent(identity) &&
+            _recovery.Find(CurrentRecoveryKey)?.Running != true &&
+            _automaticRecovery.TryBegin(identity.NavigationGeneration);
+    }
 
     private string CurrentRecoveryKey => string.IsNullOrWhiteSpace(_currentToolId)
         ? $"page:{_currentPage}"
@@ -28,6 +42,26 @@ public sealed partial class ShellWorkspaceController
     {
         var key = CurrentRecoveryKey;
         var kind = ShellRecoveryPlan.KindOf(failure.Code);
+        var identity = _workspaceIdentity.Capture();
+        if (title == "Tool" && _currentToolId.Length > 0 &&
+            kind is ShellFailureKind.ServiceUnavailable or ShellFailureKind.ServiceTimeout &&
+            TryBeginAutomaticRecovery(identity))
+        {
+            var toolId = _currentToolId;
+            var routeId = _currentToolRouteId;
+            PostUiEvent(async () =>
+            {
+                await HealToolBackendAsync(null, identity);
+                if (IsDisposed || !_workspaceIdentity.IsCurrent(identity)) return;
+                var descriptor = await TryLoadToolDescriptorAsync(toolId, identity);
+                if (descriptor is null || IsDisposed || !_workspaceIdentity.IsCurrent(identity)) return;
+                await ShowToolPageCoreAsync(descriptor,
+                    string.IsNullOrEmpty(routeId) ? descriptor.PrimaryRouteId : routeId, identity);
+                if (_workspaceIdentity.IsCurrent(identity) && CurrentSurfaceViewModel()?.IsSurfaceReady == true)
+                    _recovery.Clear(key);
+            }, "Reconnect tool to Runner");
+            return BuildPageMessage("Reconnecting to the background service…");
+        }
         var entry = _recovery.RecordFailure(key);
         var step = ShellRecoveryPlan.StepFor(kind, entry.Attempt);
         UnavailablePageViewModel? viewModel = null;
@@ -39,6 +73,46 @@ public sealed partial class ShellWorkspaceController
             () => ShowPageAsync(HomePage),
             failure.Details);
         return new UnavailablePageView { DataContext = viewModel };
+    }
+
+    private async Task HealToolBackendAsync(HostProto.ToolDescriptor? descriptor, ShellCommandFaultContext identity)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(6));
+        var token = timeout.Token;
+        bool current() => !IsDisposed && _workspaceIdentity.IsCurrent(identity) && !token.IsCancellationRequested;
+        try
+        {
+            await _runnerEvents.EnsureRunnerAsync(token);
+            if (descriptor is null || !current()) return;
+            await Task.WhenAll(RecoverModuleAsync(), RecoverUnitsAsync());
+        }
+        catch (Exception ex)
+        {
+            ShellCommandFaultLog.Write("Automatic tool recovery", ex, "recovery");
+        }
+
+        async Task RecoverModuleAsync()
+        {
+            if (string.IsNullOrEmpty(descriptor!.OwnerModuleId)) return;
+            using var client = HostControlClient.ForDefaultEndpoint();
+            var diagnostics = await client.GetRuntimeDiagnosticsAsync(token);
+            var process = diagnostics.Processes.FirstOrDefault(p =>
+                p.State == "circuit-open" && p.RestartPolicy == "manual-module-restart" &&
+                p.ModuleIds.Count == 1 && p.ModuleIds[0] == descriptor.OwnerModuleId);
+            if (process is not null && current())
+                await client.RestartRuntimeProcessAsync(process.TransportKind, process.PoolKey, token);
+        }
+
+        async Task RecoverUnitsAsync()
+        {
+            var units = new ScopedServiceUnitClient(_serviceManagerAdmin, descriptor!.ToolId);
+            foreach (var unit in await units.ListAsync(token))
+            {
+                if (!current()) return;
+                if (unit.State is ServiceUnitState.Inactive or ServiceUnitState.Failed)
+                    await units.StartAsync(unit.Id, token);
+            }
+        }
     }
 
     private async Task RunRecoveryAsync(
@@ -173,4 +247,16 @@ public sealed partial class ShellWorkspaceController
         ShellRecoveryPlan.CanRestartApp
             ? new MptErrorState(message, "Restart MyPowerTools", ShellRecoveryActions.RestartApplication)
             : new MptErrorState(message, "Go to Home", () => RunUiEvent(() => ShowPageAsync(HomePage), "Recover to Home"));
+}
+
+internal sealed class ToolOpenRecoveryAttempt
+{
+    private long _lastGeneration = -1;
+
+    public bool TryBegin(long generation)
+    {
+        if (generation <= _lastGeneration) return false;
+        _lastGeneration = generation;
+        return true;
+    }
 }

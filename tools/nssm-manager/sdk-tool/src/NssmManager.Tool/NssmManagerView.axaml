@@ -97,6 +97,7 @@
           <TextBox Grid.Row="1" Text="{Binding ServiceSearchText}" PlaceholderText="搜索名称、显示名或应用路径" />
           <ListBox Grid.Row="2"
                    Classes="service-list"
+                     IsEnabled="{Binding !Busy}"
                    ItemsSource="{Binding FilteredServices}"
                    SelectedItem="{Binding SelectedService}">
             <ListBox.ItemTemplate>

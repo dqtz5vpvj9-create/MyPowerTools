@@ -19,10 +19,10 @@ public sealed class QuarkShareClient : IDisposable
     internal QuarkShareClient(HttpMessageHandler handler) : this(handler, handler) { }
     private QuarkShareClient(HttpMessageHandler ownerHandler, HttpMessageHandler anonymousHandler)
     {
-        _http = new(ownerHandler) { Timeout = Timeout.InfiniteTimeSpan };
+        _http = new(ownerHandler) { Timeout = TimeSpan.FromSeconds(30) };
         // The provider issues anonymous visitor cookies for its CDN. This jar must never
         // see owner requests or owner Set-Cookie responses, even if this instance is reused.
-        _anonymousHttp = new(anonymousHandler) { Timeout = Timeout.InfiniteTimeSpan };
+        _anonymousHttp = new(anonymousHandler) { Timeout = TimeSpan.FromSeconds(30) };
         foreach (var client in new[] { _http, _anonymousHttp })
         {
             client.DefaultRequestHeaders.Referrer = new Uri("https://pan.quark.cn/");
@@ -35,6 +35,10 @@ public sealed class QuarkShareClient : IDisposable
         if (string.IsNullOrWhiteSpace(cookie)) throw new ArgumentException("请先登录夸克网盘。");
         if (expiresAt <= DateTimeOffset.UtcNow || expiresAt > DateTimeOffset.UtcNow.AddDays(7))
             throw new ArgumentOutOfRangeException(nameof(expiresAt), "附件分享有效期应在未来七天内。");
+        using var creation = CancellationTokenSource.CreateLinkedTokenSource(token);
+        var remaining = expiresAt - DateTimeOffset.UtcNow;
+        creation.CancelAfter(TimeSpan.FromTicks(Math.Clamp(remaining.Ticks, 0, TimeSpan.FromMinutes(5).Ticks)));
+        token = creation.Token;
         var parts = providerPath.Split('/', StringSplitOptions.RemoveEmptyEntries);
         if (parts.Length == 0 || parts.Any(p => p is "." or ".." || p.Contains('\\'))) throw new ArgumentException("网盘文件路径无效。");
         var parent = "0";

@@ -41,7 +41,7 @@ $stageDdnsUnit = [scriptblock]::Create(
     $ddnsSourceStatement[0].Extent.Text + "`n" + $ddnsCopyStatement[0].Extent.Text)
 $script:passed = 0
 $script:failed = 0
-function Invoke-RestMethod { throw 'Network access is forbidden in DDNS tests.' }
+function Invoke-DdnsHttp { throw 'Network access is forbidden in DDNS tests.' }
 
 function Assert-Equal($Expected, $Actual) {
     if ($Expected -cne $Actual) { throw "Expected '$Expected'; actual '$Actual'." }
@@ -111,8 +111,83 @@ Invoke-Test 'Override IP does not query adapters or network services' {
     $OverrideIp = ' 192.0.2.50 '
     function Get-CimInstance { throw 'Unexpected CIM call.' }
     function Get-NetAdapter { throw 'Unexpected adapter call.' }
-    function Invoke-RestMethod { throw 'Unexpected network call.' }
+    function Invoke-DdnsHttp { throw 'Unexpected network call.' }
     Assert-Equal '192.0.2.50' (Get-WanIp -Config ([pscustomobject]@{ ipSource = 'internet' }))
+}
+
+Invoke-Test 'DNSPod empty-list status permits initial record creation' {
+    $definition = $ast.Find({ param($node)
+        $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Invoke-DnspodApi'
+    }, $true)
+    . ([scriptblock]::Create($definition.Extent.Text))
+    function Invoke-DdnsHttp { '{"status":{"code":"10","message":"empty"}}' }
+    $config = [pscustomobject]@{ secretId = 'test'; secretToken = 'test' }
+    Assert-Equal 0 (Invoke-DnspodApi -Action 'Record.List' -Params @{} -Config $config).records.Count
+    $rejected = $false
+    try { Invoke-DnspodApi -Action 'Record.Modify' -Params @{} -Config $config } catch { $rejected = $true }
+    Assert-Equal $true $rejected
+}
+
+Invoke-Test 'Both public-IP and provider HTTP requests have an absolute deadline' {
+    $definition = $ast.Find({ param($node)
+        $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Invoke-DdnsHttp'
+    }, $true)
+    . ([scriptblock]::Create($definition.Extent.Text))
+    Add-Type -TypeDefinition @"
+using System;
+using System.Net.Http;
+using System.Threading;
+using System.Threading.Tasks;
+public sealed class DdnsStalledHandler : HttpMessageHandler {
+    public int Cancelled;
+    protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token) {
+        try { await Task.Delay(Timeout.Infinite, token); }
+        catch (OperationCanceledException) { Interlocked.Increment(ref Cancelled); throw; }
+        return new HttpResponseMessage();
+    }
+}
+"@ -ReferencedAssemblies 'System.Net.Http', 'System.Threading', 'System.Runtime'
+    $handler = [DdnsStalledHandler]::new()
+    $script:ddnsHttpClient = [Net.Http.HttpClient]::new($handler)
+    try {
+        foreach ($body in @($null, @{ test = 'value' })) {
+            try { Invoke-DdnsHttp -Uri 'https://example.test' -TimeoutSec 1 -Body $body }
+            catch { if ($_.Exception.GetBaseException() -isnot [OperationCanceledException]) { throw } }
+        }
+        Assert-Equal 2 $handler.Cancelled
+    }
+    finally { $script:ddnsHttpClient.Dispose(); $script:ddnsHttpClient = $null }
+}
+
+Invoke-Test 'Malformed successful HTTP response falls through to the second endpoint' {
+    . $wanIpFunction
+    $OverrideIp = ''
+    function Invoke-DdnsHttp { param($Uri, $TimeoutSec)
+        if ($Uri -like '*ipify*') { return '<html>login</html>' }
+        return '192.0.2.50'
+    }
+    Assert-Equal '192.0.2.50' (Get-WanIp -Config ([pscustomobject]@{ ipSource = 'internet' }))
+}
+
+Invoke-Test 'Watch survives update and log failure and reloads the edited configuration' {
+    $watch = $ast.Find({ param($node)
+        $node -is [System.Management.Automation.Language.WhileStatementAst]
+    }, $true)
+    $observed = [Collections.Generic.List[string]]::new()
+    $configuration = @{ Config = @{ mainDomain = 'old'; checkIntervalMinutes = 1 }; DataRoot = $env:TEMP }
+    function Invoke-Update { param($Config, $DataRoot)
+        $observed.Add($Config.mainDomain)
+        throw 'network unavailable'
+    }
+    function Write-Log { throw 'log directory denied' }
+    function Read-Configuration { @{ Config = @{ mainDomain = 'new'; checkIntervalMinutes = 2 }; DataRoot = $env:TEMP } }
+    function Start-Sleep { param($Seconds)
+        if ($observed.Count -eq 2) { Assert-Equal 120 $Seconds; throw 'finished' }
+        Assert-Equal 60 $Seconds
+    }
+    try { & ([scriptblock]::Create($watch.Extent.Text)) }
+    catch { Assert-Equal 'finished' $_.Exception.Message }
+    Assert-Equal 'old,new' ($observed -join ',')
 }
 
 Invoke-Test 'Scheduled task preserves a custom config path with spaces' {

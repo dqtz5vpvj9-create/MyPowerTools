@@ -36,7 +36,7 @@ public sealed class LanDiscoveryChannel : IAsyncDisposable
     /// <summary>Raised on the receive loop for every validated datagram, in arrival order.</summary>
     public event Action<LanDiscoveryProtocol.Announcement>? Received;
 
-    public bool IsListening => _listening;
+    public bool IsListening => _listening && !_receive.IsCompleted;
 
     /// <summary>The interface used for sending; the group is joined on every usable interface.</summary>
     public IPAddress? Interface { get; private set; }
@@ -64,7 +64,8 @@ public sealed class LanDiscoveryChannel : IAsyncDisposable
         await _gate.WaitAsync(token);
         try
         {
-            if (_listening) throw new InvalidOperationException("局域网发现通道已经启动；请先停止再重新启动。");
+            if (IsListening) throw new InvalidOperationException("局域网发现通道已经启动；请先停止再重新启动。");
+            if (_listening) await StopCoreAsync();
             var joins = new List<IPAddress>(UsableInterfaces());
             if (joins.Count == 0)
             {
@@ -75,7 +76,7 @@ public sealed class LanDiscoveryChannel : IAsyncDisposable
             // of it would never be looped back or answered on this socket.
             var send = _options.LanInterface ?? joins[0];
             if (!joins.Contains(send)) joins.Insert(0, send);
-            Socket socket;
+            Socket? socket = null;
             try
             {
                 socket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
@@ -86,34 +87,37 @@ public sealed class LanDiscoveryChannel : IAsyncDisposable
             }
             catch (Exception ex) when (ex is SocketException or ObjectDisposedException or PlatformNotSupportedException)
             {
+                socket?.Dispose();
                 _fault = $"无法绑定局域网发现端口（UDP {BindPort}）：{ex.Message}";
                 return false;
             }
-            var joined = 0;
+            IPAddress? joinedInterface = null;
             foreach (var address in joins)
             {
                 try
                 {
                     socket.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.AddMembership,
                         new MulticastOption(LanDiscoveryProtocol.Group, address));
-                    joined++;
+                    if (joinedInterface is null || address.Equals(send)) joinedInterface = address;
                 }
                 catch (SocketException) { /* one interface without multicast must not disable the rest */ }
             }
-            if (joined == 0)
+            if (joinedInterface is null)
             {
                 socket.Dispose();
                 _fault = $"无法在任何网络接口上加入局域网发现组（UDP {BindPort}）。";
                 return false;
             }
+            send = joinedInterface;
             try { socket.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.MulticastInterface, send.GetAddressBytes()); }
             catch (SocketException) { /* sending falls back to the default route interface */ }
             _socket = socket;
             Interface = send;
             _fault = "";
-            _lifetime = CancellationTokenSource.CreateLinkedTokenSource(token);
+            _lifetime = new CancellationTokenSource();
+            var receiveToken = _lifetime.Token;
             _listening = true;
-            _receive = Task.Run(() => ReceiveLoopAsync(socket, _lifetime.Token), CancellationToken.None);
+            _receive = Task.Run(() => ReceiveLoopAsync(socket, receiveToken));
             return true;
         }
         finally { _gate.Release(); }
@@ -123,21 +127,23 @@ public sealed class LanDiscoveryChannel : IAsyncDisposable
     public async Task StopAsync()
     {
         await _gate.WaitAsync();
-        try
-        {
-            if (!_listening) return;
-            _listening = false;
-            var socket = _socket;
-            var lifetime = _lifetime;
-            _socket = null;
-            _lifetime = null;
-            if (lifetime is not null) await lifetime.CancelAsync();
-            socket?.Dispose();
-            try { await _receive; } catch (Exception) { /* the loop reports faults through Fault */ }
-            if (lifetime is not null) lifetime.Dispose();
-            _receive = Task.CompletedTask;
-        }
+        try { await StopCoreAsync(); }
         finally { _gate.Release(); }
+    }
+
+    private async Task StopCoreAsync()
+    {
+        if (!_listening) return;
+        _listening = false;
+        var socket = _socket;
+        var lifetime = _lifetime;
+        _socket = null;
+        _lifetime = null;
+        if (lifetime is not null) await lifetime.CancelAsync();
+        socket?.Dispose();
+        try { await _receive; } catch (Exception) { /* the loop reports faults through Fault */ }
+        if (lifetime is not null) lifetime.Dispose();
+        _receive = Task.CompletedTask;
     }
 
     /// <summary>
@@ -263,7 +269,7 @@ public sealed class LanDiscoveryChannel : IAsyncDisposable
     public string Describe()
     {
         var text = new StringBuilder();
-        text.Append(_listening ? $"正在监听 UDP {BindPort}" : "未监听");
+        text.Append(IsListening ? $"正在监听 UDP {BindPort}" : "未监听");
         if (Interface is not null) text.Append($"，接口 {Interface}");
         if (DroppedDatagrams > 0) text.Append($"，忽略无效报文 {DroppedDatagrams} 条");
         if (RejectedSources > 0) text.Append($"，拒绝非局域网来源 {RejectedSources} 条");

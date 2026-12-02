@@ -3,7 +3,11 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using ImeManager.MyPowerTools;
 
-return await ImeManagerRuntime.RunAsync();
+internal static class Program
+{
+    [STAThread]
+    private static int Main() => ImeManagerRuntime.Run();
+}
 
 internal static class ImeManagerRuntime
 {
@@ -23,6 +27,8 @@ internal static class ImeManagerRuntime
     private static readonly HashSet<string> ApplyProperties =
     [
         "enabledTipStrings",
+        "expectedPlan",
+        "expectedWinSpaceMapsToShift",
         "defaultTipString",
         "languageHotkey",
         "layoutHotkey",
@@ -30,7 +36,7 @@ internal static class ImeManagerRuntime
         "includeAllKeyboardLayouts"
     ];
 
-    public static Task<int> RunAsync()
+    public static int Run()
     {
         var requestId = "invalid";
         var commandId = "";
@@ -50,7 +56,7 @@ internal static class ImeManagerRuntime
             WriteResponse(requestId, "failed", null, error.Code, error.Message);
         }
 
-        return Task.FromResult(0);
+        return 0;
     }
 
     private static string ReadBoundedRequest(TextReader reader)
@@ -340,7 +346,7 @@ internal static class ImeManagerRuntime
             }
 
             #pragma warning disable CA1416
-            return RunSta(() => Snapshot(arguments));
+            return Snapshot(arguments);
             #pragma warning restore CA1416
         }
 
@@ -352,7 +358,7 @@ internal static class ImeManagerRuntime
             }
 
             #pragma warning disable CA1416
-            return RunSta(() => Apply(arguments));
+            return Apply(arguments);
             #pragma warning restore CA1416
         }
 
@@ -365,7 +371,7 @@ internal static class ImeManagerRuntime
         var catalog = new InputMethodCatalog(new WindowsInputMethodPlatform());
         var snapshot = catalog.Read(ReadOptions(arguments)) with
         {
-            WinSpaceMapsToShift = ReadWinSpaceMapsToShift()
+            WinSpaceMapsToShift = ReadWinSpaceMapsToShift() ?? false
         };
         return new JsonObject
         {
@@ -386,11 +392,31 @@ internal static class ImeManagerRuntime
                 ReadHotkey(arguments, "languageHotkey"),
                 ReadHotkey(arguments, "layoutHotkey")));
         var catalog = new InputMethodCatalog(new WindowsInputMethodPlatform());
-        var result = catalog.Apply(plan, ReadOptions(arguments));
+        using var mutex = new Mutex(false, @"Local\MyPowerTools.ImeManager.Apply");
+        try
+        {
+            if (!mutex.WaitOne(0)) throw new InvalidOperationException("另一个输入法设置操作正在运行。");
+        }
+        catch (AbandonedMutexException) { }
+        try
+        {
+            return ApplyWithLock(arguments, plan, catalog);
+        }
+        finally { mutex.ReleaseMutex(); }
+    }
+
+    private static JsonNode ApplyWithLock(JsonObject arguments, InputMethodPlan plan, InputMethodCatalog catalog)
+    {
+        var previousMapping = ReadWinSpaceMapsToShift();
+        if (arguments["expectedWinSpaceMapsToShift"] is JsonValue expectedMapping &&
+            previousMapping.HasValue && expectedMapping.GetValue<bool>() != previousMapping)
+            throw new InvalidOperationException("Win+Space 设置已更改，请刷新后重新应用。");
+        var expected = arguments["expectedPlan"]?.Deserialize<InputMethodPlan>(ImeManagerJson.Compact);
         var winSpaceMapsToShift = arguments["winSpaceMapsToShift"] is JsonValue value
             ? value.TryGetValue<bool>(out var requested) && requested
-            : ReadWinSpaceMapsToShift();
-        WriteWinSpaceMapsToShift(winSpaceMapsToShift);
+            : previousMapping ?? false;
+        var result = catalog.Apply(plan, ReadOptions(arguments), expected,
+            winSpaceMapsToShift == previousMapping ? null : () => WriteWinSpaceMapsToShift(winSpaceMapsToShift));
         result = result with
         {
             Snapshot = result.Snapshot with
@@ -401,24 +427,26 @@ internal static class ImeManagerRuntime
         return JsonSerializer.SerializeToNode(result, ImeManagerJson.Compact)!;
     }
 
-    private static bool ReadWinSpaceMapsToShift()
+    private static bool? ReadWinSpaceMapsToShift()
     {
         try
         {
             var path = WinSpaceShiftConfigPath();
-            if (!File.Exists(path))
-            {
-                return false;
-            }
-
-            using var document = JsonDocument.Parse(File.ReadAllText(path));
-            return document.RootElement.ValueKind == JsonValueKind.Object &&
-                   document.RootElement.TryGetProperty("enabled", out var enabled) &&
-                   enabled.ValueKind == JsonValueKind.True;
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+            using var document = JsonDocument.Parse(stream);
+            if (document.RootElement.ValueKind == JsonValueKind.Object &&
+                document.RootElement.TryGetProperty("enabled", out var enabled) &&
+                enabled.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                return enabled.GetBoolean();
+            return null;
         }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or JsonException)
+        catch (Exception exception) when (exception is FileNotFoundException or DirectoryNotFoundException)
         {
             return false;
+        }
+        catch (Exception exception) when (exception is JsonException or UnauthorizedAccessException or IOException)
+        {
+            return null;
         }
     }
 
@@ -455,43 +483,6 @@ internal static class ImeManagerRuntime
                          value.TryGetValue<bool>(out var flag) &&
                          flag;
         return new InputMethodReadOptions(includeAll);
-    }
-
-    private static T RunSta<T>(Func<T> func)
-    {
-        if (!OperatingSystem.IsWindows() ||
-            Thread.CurrentThread.GetApartmentState() == ApartmentState.STA)
-        {
-            return func();
-        }
-
-        T? result = default;
-        Exception? error = null;
-        var thread = new Thread(() =>
-        {
-            try
-            {
-                result = func();
-            }
-            catch (Exception exception)
-            {
-                error = exception;
-            }
-        });
-        if (OperatingSystem.IsWindows())
-        {
-            thread.SetApartmentState(ApartmentState.STA);
-        }
-
-        thread.IsBackground = true;
-        thread.Start();
-        thread.Join();
-        if (error is not null)
-        {
-            throw error;
-        }
-
-        return result!;
     }
 
     private static RuntimeError MapError(Exception exception, string commandId)

@@ -40,7 +40,8 @@ public sealed partial class FileTransferModule
     private bool _assistantRelayReachable;
     private DateTimeOffset? _assistantRelayCheckedAt;
     private string _assistantRelayMessage = "";
-    private bool _receivingEnabled = true;
+    private volatile bool _receivingEnabled = true;
+    private int _rebindDiscovery;
     private IDisposable? _receivingActivity;
     private IDisposable? _networkRecoverySubscription;
     private CancellationTokenSource? _relayRecoveryCts;
@@ -54,6 +55,7 @@ public sealed partial class FileTransferModule
     private readonly SemaphoreSlim _relaySignal = new(0, 1);
     private readonly SemaphoreSlim _assistantSignal = new(0, int.MaxValue);
     private readonly ReceiveAuthorization _receiveAuthorization = new();
+    private readonly SemaphoreSlim _membershipWrite = new(1, 1);
     private readonly Dictionary<string, OwnDevice> _ownDevices = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, CancellationTokenSource> _itemCancellation = new(StringComparer.Ordinal);
     private readonly Dictionary<string, AssistantItemState> _userIntents = new(StringComparer.Ordinal);
@@ -140,13 +142,6 @@ public sealed partial class FileTransferModule
         }
     }
 
-    private async Task SaveOwnDevicesAsync(CancellationToken token)
-    {
-        var temporary = OwnDevicesPath + ".tmp";
-        await File.WriteAllTextAsync(temporary, JsonSerializer.Serialize(_ownDevices.Values.ToArray(), DirectTransfer.Json), token);
-        File.Move(temporary, OwnDevicesPath, true);
-    }
-
     /// <summary>
     /// Records a device that proved it belongs to this conversation: a device that joined through the
     /// link code, one that authenticated an incoming item with the conversation key, or one whose
@@ -155,20 +150,31 @@ public sealed partial class FileTransferModule
     /// </summary>
     private async Task ConfirmOwnDeviceAsync(string deviceId, string name, string address, CancellationToken token)
     {
-        if (PublicRoom || PublicPending || deviceId.Length == 0 || deviceId == Setting("deviceId")) return;
-        lock (_stateLock)
+        await _membershipWrite.WaitAsync(token);
+        try
         {
-            var existing = _ownDevices.GetValueOrDefault(deviceId);
-            var resolvedName = name.Length > 0 ? name : existing?.Name ?? deviceId;
-            // A paired address is the most reliable one; the address the device advertised comes next,
-            // and the observed endpoint is only a fallback (it can be a router or loopback address).
-            var peerAddress = FindPeer(deviceId) is { } peer ? PeerText(peer, "address") : "";
-            var resolvedAddress = peerAddress.Length > 0 ? peerAddress
-                : address.Length > 0 ? address : existing?.Address ?? "";
-            if (existing is not null && existing.Name == resolvedName && existing.Address == resolvedAddress) return;
-            _ownDevices[deviceId] = new OwnDevice(deviceId, resolvedName, resolvedAddress, DateTimeOffset.UtcNow);
+            if (PublicRoom || PublicPending || deviceId.Length == 0 || deviceId == Setting("deviceId")) return;
+            OwnDevice device;
+            OwnDevice[] snapshot;
+            lock (_stateLock)
+            {
+                var existing = _ownDevices.GetValueOrDefault(deviceId);
+                var resolvedName = name.Length > 0 ? name : existing?.Name ?? deviceId;
+                // A paired address is the most reliable one; the address the device advertised comes next,
+                // and the observed endpoint is only a fallback (it can be a router or loopback address).
+                var peerAddress = FindPeer(deviceId) is { } peer ? PeerText(peer, "address") : "";
+                var resolvedAddress = peerAddress.Length > 0 ? peerAddress
+                    : address.Length > 0 ? address : existing?.Address ?? "";
+                if (existing is not null && existing.Name == resolvedName && existing.Address == resolvedAddress) return;
+                device = new OwnDevice(deviceId, resolvedName, resolvedAddress, DateTimeOffset.UtcNow);
+                snapshot = _ownDevices.Values.Where(row => row.DeviceId != deviceId).Append(device).ToArray();
+            }
+            var temporary = OwnDevicesPath + ".tmp";
+            await File.WriteAllTextAsync(temporary, JsonSerializer.Serialize(snapshot, DirectTransfer.Json), token);
+            File.Move(temporary, OwnDevicesPath, true);
+            lock (_stateLock) _ownDevices[deviceId] = device;
         }
-        await SaveOwnDevicesAsync(token);
+        finally { _membershipWrite.Release(); }
         EmitAssistantChanged("own-device");
     }
 
@@ -202,7 +208,8 @@ public sealed partial class FileTransferModule
     /// <summary>Starts the passive discovery service next to a running receiver.</summary>
     private async Task StartBeaconAsync(CancellationToken token)
     {
-        if (_beacon is not null) return;
+        if (_beacon?.IsRunning == true) return;
+        if (_beacon is not null) await StopBeaconAsync();
         var address = Setting("listenAddress");
         if (address.Length == 0)
         {
@@ -273,6 +280,7 @@ public sealed partial class FileTransferModule
             _receiveCts = poll;
             try
             {
+                if (!_receivingEnabled || CustomRelayConfigured) continue;
                 var relay = await PublicRelayAsync(poll.Token);
                 if (relay is null)
                 {
@@ -355,6 +363,7 @@ public sealed partial class FileTransferModule
         {
             try { pending?.Cancel(); } catch (ObjectDisposedException) { }
         }
+        Interlocked.Exchange(ref _rebindDiscovery, 1);
         SignalAssistant();
         WakeInbox();
         WakeCloudPayloads();
@@ -393,6 +402,29 @@ public sealed partial class FileTransferModule
             var more = false;
             try
             {
+                if (Interlocked.Exchange(ref _rebindDiscovery, 0) != 0)
+                {
+                    await _operations.WaitAsync(_lifetime.Token);
+                    try
+                    {
+                        if (_receivingEnabled)
+                        {
+                            if (_automaticListenAddress)
+                            {
+                                var address = TransferFiles.LocalAddresses().FirstOrDefault() ?? "";
+                                if (address != Setting("listenAddress"))
+                                {
+                                    var session = Interlocked.Exchange(ref _session, null);
+                                    if (session is not null) await CloseAsync(session);
+                                    _settings["listenAddress"] = address;
+                                }
+                            }
+                            await StopBeaconAsync();
+                            await TryStartReceiveAsync(_lifetime.Token);
+                        }
+                    }
+                    finally { _operations.Release(); }
+                }
                 var direct = await RunDirectLegAsync(Identity(), _lifetime.Token);
                 more = direct.HasMore;
             }
@@ -460,11 +492,14 @@ public sealed partial class FileTransferModule
         try { return await DeliverDirectAsync(identity, token); }
         finally
         {
-            try { await ApplyUserIntentsAsync(CancellationToken.None); }
-            catch (Exception ex) when (ex is IOException or InvalidOperationException or JsonException) { }
-            try { PruneItemScopes(await _assistantStore!.LoadAsync(CancellationToken.None)); }
-            catch (Exception ex) when (ex is IOException or JsonException or InvalidOperationException) { }
-            _directGate.Release();
+            try
+            {
+                try { await ApplyUserIntentsAsync(CancellationToken.None); }
+                catch (Exception ex) when (ex is IOException or InvalidOperationException or JsonException) { }
+                try { PruneItemScopes(await _assistantStore!.LoadAsync(CancellationToken.None)); }
+                catch (Exception ex) when (ex is IOException or JsonException or InvalidOperationException) { }
+            }
+            finally { _directGate.Release(); }
         }
     }
 

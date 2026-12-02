@@ -24,6 +24,11 @@ public sealed partial class NssmManagerViewModel : MptObservableViewModel, IDisp
     private readonly MptAvaloniaSurfaceContext _context;
     private readonly CancellationTokenSource _lifetime = new();
     private int _disposed;
+    private readonly Dictionary<string, ServiceStatusSubscription> _subscriptions = new(StringComparer.OrdinalIgnoreCase);
+    private int _statusQueued;
+    private bool _readingStatus;
+    private bool _statusDirty;
+    private int _listGeneration;
     private NssmServiceSnapshot? _selectedService;
     private NssmServiceConfiguration? _loaded;
     private bool _busy;
@@ -116,6 +121,7 @@ public sealed partial class NssmManagerViewModel : MptObservableViewModel, IDisp
             return;
         }
 
+        ClearSubscriptions();
         _lifetime.Cancel();
         _lifetime.Dispose();
     }
@@ -156,8 +162,21 @@ public sealed partial class NssmManagerViewModel : MptObservableViewModel, IDisp
             var selectedName = preferredServiceName ?? SelectedService?.Name;
             var node = await ExecuteAsync("nssm-manager.list").ConfigureAwait(true);
             var items = node?.Deserialize<NssmServiceSnapshot[]>(JsonOptions) ?? [];
+            ClearSubscriptions();
             Services.Clear();
-            foreach (var item in items) Services.Add(item);
+            foreach (var item in items)
+            {
+                Services.Add(item);
+                var generation = _listGeneration;
+                if (ServiceStatusSubscription.Open(item.Name, mask =>
+                    {
+                        if ((mask & 0x200) != 0) // SERVICE_NOTIFY_DELETE_PENDING
+                            Avalonia.Threading.Dispatcher.UIThread.Post(() => ReleaseSubscription(item.Name, generation));
+                        QueueStatusRead();
+                    }) is { } subscription)
+                    _subscriptions.Add(item.Name, subscription);
+            }
+            if (_subscriptions.Count > 0) QueueStatusRead();
             OnPropertyChanged(nameof(FilteredServices));
             OnPropertyChanged(nameof(ServiceCountText));
             serviceToLoad = Services.FirstOrDefault(item => item.Name.Equals(selectedName, StringComparison.OrdinalIgnoreCase)) ?? Services.FirstOrDefault();
@@ -179,6 +198,81 @@ public sealed partial class NssmManagerViewModel : MptObservableViewModel, IDisp
         catch (Exception exception) { Status = "无法读取服务列表，请刷新重试。"; Log("error", exception.Message); }
         finally { Busy = false; }
         if (serviceToLoad is not null) await LoadAsync(serviceToLoad.Name).ConfigureAwait(true);
+    }
+
+    private void ClearSubscriptions()
+    {
+        ++_listGeneration;
+        foreach (var subscription in _subscriptions.Values) subscription.Dispose();
+        _subscriptions.Clear();
+    }
+
+    private void ReleaseSubscription(string name, int generation)
+    {
+        if (_listGeneration == generation && _subscriptions.Remove(name, out var subscription))
+            subscription.Dispose();
+    }
+
+    private void QueueStatusRead()
+    {
+        if (Interlocked.Exchange(ref _statusQueued, 1) != 0) return;
+        Avalonia.Threading.Dispatcher.UIThread.Post(() =>
+        {
+            Interlocked.Exchange(ref _statusQueued, 0);
+            _ = StatusChangedAsync();
+        });
+    }
+
+    internal Task StatusChangedAsync()
+    {
+        _statusDirty = true;
+        return ReadChangedStatusAsync();
+    }
+
+    private async Task ReadChangedStatusAsync()
+    {
+        if (_readingStatus || Busy || !_statusDirty || Volatile.Read(ref _disposed) != 0) return;
+        _readingStatus = true;
+        try
+        {
+            while (_statusDirty && !Busy && Volatile.Read(ref _disposed) == 0)
+            {
+                _statusDirty = false;
+                var generation = _listGeneration;
+                var node = await ExecuteAsync("nssm-manager.list");
+                if (generation != _listGeneration || Volatile.Read(ref _disposed) != 0) continue;
+                if (Busy) { _statusDirty = true; break; }
+                var latest = node?.Deserialize<NssmServiceSnapshot[]>(JsonOptions) ?? [];
+                for (var i = Services.Count - 1; i >= 0; i--)
+                {
+                    var old = Services[i];
+                    var current = Array.Find(latest, item => item.Name.Equals(old.Name, StringComparison.OrdinalIgnoreCase));
+                    if (current is null)
+                    {
+                        ReleaseSubscription(old.Name, generation);
+                        if (_selectedService == old)
+                        {
+                            _selectedService = null;
+                            _loaded = null;
+                            ClearImpact();
+                            OnPropertyChanged(nameof(CanEdit));
+                        }
+                        Services.RemoveAt(i);
+                        OnPropertyChanged(nameof(ServiceCountText));
+                        continue;
+                    }
+                    if (old == current) continue;
+                    if (_selectedService == old) _selectedService = current;
+                    Services[i] = current;
+                }
+                OnPropertyChanged(nameof(FilteredServices));
+                OnPropertyChanged(nameof(SelectedService));
+                NotifySelectedServiceState();
+                NotifyCommands();
+            }
+        }
+        catch (Exception exception) { Log("warning", exception.Message); }
+        finally { _readingStatus = false; }
     }
 
     private Task NewAsync()
@@ -219,7 +313,16 @@ public sealed partial class NssmManagerViewModel : MptObservableViewModel, IDisp
             Status = $"已读取 {name}。";
             ClearImpact();
         }
-        catch (Exception exception) { Status = $"无法读取 {name} 的配置，请刷新服务列表。"; Log("error", exception.Message); }
+        catch (Exception exception)
+        {
+            _loaded = null;
+            ClearImpact();
+            OnPropertyChanged(nameof(HasSelection));
+            OnPropertyChanged(nameof(IsExisting));
+            OnPropertyChanged(nameof(IsNew));
+            Status = $"无法读取 {name} 的配置，请刷新服务列表。";
+            Log("error", exception.Message);
+        }
         finally { Busy = false; }
     }
 
@@ -310,6 +413,7 @@ public sealed partial class NssmManagerViewModel : MptObservableViewModel, IDisp
         }
         var serviceName = _loaded.Name;
         string finalStatus;
+        ClearSubscriptions();
         BeginPrivilegedOperation("删除服务");
         await Task.Yield();
         try

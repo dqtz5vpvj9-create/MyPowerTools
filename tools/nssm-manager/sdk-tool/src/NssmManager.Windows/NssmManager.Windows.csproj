@@ -11,6 +11,7 @@
     <ProjectReference Include="..\NssmManager.Compatibility\NssmManager.Compatibility.csproj" />
   </ItemGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="NssmManager.Tests" />
     <EmbeddedResource Include="..\..\..\original-source\src\messages.mc"
                       LogicalName="NssmManager.Windows.messages.mc" />
   </ItemGroup>

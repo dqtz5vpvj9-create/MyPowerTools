@@ -71,7 +71,9 @@ public sealed class OpenListCloudAccountClient : IDisposable
         try
         {
             using var read = await OpenReadAsync(mount, path, token);
-            if (!(await read.Content.ReadAsByteArrayAsync(token)).SequenceEqual(content))
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+            deadline.CancelAfter(_controlTimeout);
+            if (!(await read.Content.ReadAsByteArrayAsync(deadline.Token)).SequenceEqual(content))
                 throw new IOException("网盘目录读写确认失败，请重试。");
         }
         finally
@@ -82,12 +84,12 @@ public sealed class OpenListCloudAccountClient : IDisposable
     public async Task UploadAsync(string mount, string path, Stream content, long length, CancellationToken token)
     {
         ValidatePath(mount, path);
-        using var request = new HttpRequestMessage(HttpMethod.Put, "/api/fs/put") { Content = new UploadContent(content, length) };
+        using var request = new HttpRequestMessage(HttpMethod.Put, "/api/fs/put") { Content = new TransferUploadContent(content, length) };
         request.Content.Headers.ContentLength = length;
         request.Headers.Add("File-Path", Uri.EscapeDataString(path));
         request.Headers.Add("As-Task", "false");
         request.Headers.Add("Overwrite", "false");
-        using var response = await _http.SendAsync(request, token);
+        using var response = await TransferUploadContent.SendAsync(_http, request, TimeSpan.FromSeconds(60), token, HttpCompletionOption.ResponseContentRead);
         if (!response.IsSuccessStatusCode) throw new IOException($"网盘目录无法写入（HTTP {(int)response.StatusCode}），请检查登录与空间。");
         using var result = JsonDocument.Parse(await response.Content.ReadAsStringAsync(token));
         if (result.RootElement.GetProperty("code").GetInt32() != 200) throw new IOException("网盘上传失败，请检查账号权限与剩余空间。");
@@ -136,14 +138,5 @@ public sealed class OpenListCloudAccountClient : IDisposable
     }
     public void Dispose() => _http.Dispose();
 
-    private sealed class UploadContent(Stream input, long size) : HttpContent
-    {
-        protected override bool TryComputeLength(out long length) { length = size; return true; }
-        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context) =>
-            SerializeToStreamAsync(stream, context, CancellationToken.None);
-        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context, CancellationToken token) =>
-            TransferFiles.CopyAsync(input, stream, size, null, token);
-        protected override void Dispose(bool disposing) { if (disposing) input.Dispose(); base.Dispose(disposing); }
-    }
 }
 public sealed record CloudFolder(string Id, string Name, string? ParentId);

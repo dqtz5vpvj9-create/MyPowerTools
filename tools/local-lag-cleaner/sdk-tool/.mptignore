@@ -7,3 +7,4 @@ src/*/bin/Release/*/*.pdb
 src/LocalLagCleaner.Core/bin/Release/*/*
 NuGet.config
 *.mptpkg
+tests/*

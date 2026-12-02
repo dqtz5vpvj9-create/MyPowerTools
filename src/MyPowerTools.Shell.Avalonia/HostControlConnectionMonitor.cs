@@ -50,6 +50,7 @@ public sealed class HostControlConnectionMonitor : IAsyncDisposable
     private Task? _loop;
     private int _consecutiveFailures;
     private bool _wasOnline;
+    private bool _streamInterrupted;
     private bool _hasReportedState;
     private DateTimeOffset _lastRestartAttempt;
     private int _disposed;
@@ -91,6 +92,15 @@ public sealed class HostControlConnectionMonitor : IAsyncDisposable
     // The persistent host event stream detects a lost Runner without a parallel
     // heartbeat. Coalesce faults so a burst cannot queue unbounded probes.
     public void RequestCheck() => _checkRequests.Writer.TryWrite(0);
+
+    internal void RequestCheckAfterStreamLoss()
+    {
+        lock (_stateGate)
+        {
+            _streamInterrupted = _wasOnline;
+        }
+        RequestCheck();
+    }
 
     public void Start()
     {
@@ -137,14 +147,18 @@ public sealed class HostControlConnectionMonitor : IAsyncDisposable
                 lock (_stateGate)
                 {
                     var previous = LastSnapshot;
-                    var recovered = !_wasOnline && _consecutiveFailures > 0;
+                    var restarting = string.Equals(result.State, "restarting", StringComparison.OrdinalIgnoreCase);
+                    var recovered = !restarting && (_streamInterrupted || (!_wasOnline && _consecutiveFailures > 0) ||
+                        string.Equals(previous.State, "restarting", StringComparison.OrdinalIgnoreCase));
+                    _streamInterrupted = false;
                     _consecutiveFailures = 0;
-                    _wasOnline = true;
+                    _wasOnline = !restarting;
                     snapshot = new HostControlConnectionSnapshot(
-                        true,
+                        _wasOnline,
                         string.IsNullOrWhiteSpace(result.State) ? "running" : result.State,
                         result.RunnerVersion,
-                        recovered ? "Runner HostControl connection restored." : "Runner HostControl connection healthy.",
+                        restarting ? "Runner is restarting." :
+                            recovered ? "Runner HostControl connection restored." : "Runner HostControl connection healthy.",
                         0,
                         recovered,
                         DateTimeOffset.UtcNow);

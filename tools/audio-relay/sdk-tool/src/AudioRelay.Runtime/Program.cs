@@ -92,12 +92,13 @@ internal static class AudioRelayRuntime
     {
         var isWindows = OperatingSystem.IsWindows();
         var installation = OperatingSystem.IsWindows() ? FindInstallation() : null;
-        var running = isWindows && IsProcessRunning("AudioRelay");
+        var processIds = isWindows ? RunningProcessIds("AudioRelay") : [];
         return new JsonObject
         {
             ["platform"] = isWindows ? "windows" : "unsupported",
             ["installed"] = installation is not null,
-            ["running"] = running,
+            ["running"] = processIds.Length > 0,
+            ["processIds"] = JsonSerializer.SerializeToNode(processIds),
             ["version"] = installation?.Version,
             ["executablePath"] = installation?.ExecutablePath,
             ["downloadsUrl"] = DownloadsUrl,
@@ -118,12 +119,12 @@ internal static class AudioRelayRuntime
             path => FileVersionInfo.GetVersionInfo(path).ProductVersion);
     }
 
-    private static bool IsProcessRunning(string processName)
+    private static int[] RunningProcessIds(string processName)
     {
         var processes = Process.GetProcessesByName(processName);
         try
         {
-            return processes.Length > 0;
+            return processes.Select(process => process.Id).ToArray();
         }
         finally
         {

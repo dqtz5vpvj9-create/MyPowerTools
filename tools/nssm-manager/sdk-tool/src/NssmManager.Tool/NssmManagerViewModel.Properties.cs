@@ -57,6 +57,7 @@ public sealed partial class NssmManagerViewModel
             // FilteredServices is a new array; when the current row is filtered out the ListBox
             // two-way-binds SelectedItem to null. Keep the loaded editor's selection so mid-edit
             // apply (including password + expectedImagePath) still has ImagePath and UI state.
+            if (Busy) return;
             if (value is null && _selectedService is not null && _loaded is not null && !_isNew)
                 return;
             if (!SetProperty(ref _selectedService, value)) return;
@@ -65,7 +66,7 @@ public sealed partial class NssmManagerViewModel
         }
     }
 
-    public bool Busy { get => _busy; private set { if (SetProperty(ref _busy, value)) { OnPropertyChanged(nameof(CanEdit)); NotifySelectedServiceState(); NotifyCommands(); NotifyConfirmationState(); } } }
+    public bool Busy { get => _busy; private set { if (SetProperty(ref _busy, value)) { OnPropertyChanged(nameof(CanEdit)); NotifySelectedServiceState(); NotifyCommands(); NotifyConfirmationState(); if (!value && _statusDirty) QueueStatusRead(); } } }
     public bool CanEdit => !Busy && _loaded is not null;
     public bool IsExisting => _loaded is not null && !_isNew;
     public bool IsNew => _loaded is not null && _isNew;

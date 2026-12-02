@@ -82,8 +82,27 @@ public sealed class ImeManagerViewModel : MptObservableViewModel, IDisposable
             if (SetProperty(ref _isBusy, value))
             {
                 NotifyCommandState();
+                if (!value && _externalChangePending) QueueExternalChange();
             }
         }
+    }
+
+    private readonly List<IDisposable> _changeMonitors = [];
+    private bool _externalChangePending;
+    private int _changeQueued;
+
+    private void QueueExternalChange()
+    {
+        if (Interlocked.Exchange(ref _changeQueued, 1) != 0) return;
+        Avalonia.Threading.Dispatcher.UIThread.Post(() =>
+        {
+            Interlocked.Exchange(ref _changeQueued, 0);
+            if (Volatile.Read(ref _disposed) != 0) return;
+            _externalChangePending = IsBusy;
+            if (IsBusy) return;
+            if (IsDirty) ActionMessage = "Windows 输入法设置已变更，刷新可读取当前设置。";
+            else _ = RefreshAsync();
+        });
     }
 
     public bool CanInteract => !IsBusy;
@@ -203,6 +222,18 @@ public sealed class ImeManagerViewModel : MptObservableViewModel, IDisposable
             return;
         }
 
+        if (OperatingSystem.IsWindows() && _changeMonitors.Count == 0)
+        {
+            foreach (var path in new[] { @"Keyboard Layout", @"Control Panel\International", @"Software\Microsoft\CTF\SortOrder" })
+            {
+                try
+                {
+                    if (InputMethodChangeMonitor.Open(path, QueueExternalChange) is { } monitor)
+                        _changeMonitors.Add(monitor);
+                }
+                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { Log("warning", exception.Message); }
+            }
+        }
         await LoadManagedTipsAsync();
         await RefreshAsync();
     }
@@ -214,6 +245,7 @@ public sealed class ImeManagerViewModel : MptObservableViewModel, IDisposable
             return;
         }
 
+        foreach (var monitor in _changeMonitors) monitor.Dispose();
         _lifetime.Cancel();
         _lifetime.Dispose();
     }
@@ -398,6 +430,8 @@ public sealed class ImeManagerViewModel : MptObservableViewModel, IDisposable
                 "ime-manager.apply",
                 new JsonObject
                 {
+                    ["expectedPlan"] = JsonSerializer.SerializeToNode(_savedPlan, ImeManagerJson.Compact),
+                    ["expectedWinSpaceMapsToShift"] = _savedWinSpaceMapsToShift,
                     ["enabledTipStrings"] = new JsonArray(
                         plan.EnabledTipStrings.Select(tip => JsonValue.Create(tip)).ToArray()),
                     ["defaultTipString"] = plan.DefaultTipString,
@@ -422,7 +456,7 @@ public sealed class ImeManagerViewModel : MptObservableViewModel, IDisposable
         catch (Exception exception)
         {
             StatusText = "应用失败，请刷新列表并检查当前设置。";
-            ActionMessage = "当前用户的输入法列表没有按这次草稿改写；可刷新后重试。";
+            ActionMessage = exception.Message;
             Log("warning", exception.Message);
         }
         finally

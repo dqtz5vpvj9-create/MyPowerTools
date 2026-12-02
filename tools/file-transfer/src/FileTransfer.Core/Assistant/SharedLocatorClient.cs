@@ -149,7 +149,7 @@ public sealed class SharedLocatorClient : IDisposable
         await using (var input = new FileStream(payloadPath, FileMode.Open, FileAccess.Read, FileShare.Read, 131072, true))
         {
             if (input.Length != message.Size) throw new InvalidDataException("待发副本长度与条目记录不符。");
-            using var content = new UploadContent(input, message.Size, progress);
+            using var content = new TransferUploadContent(input, message.Size, progress);
             using var response = await SendAsync(HttpMethod.Put, Dav("assistant", ConversationId, message.Id, "payload"), content, token);
             Check(response);
         }
@@ -178,7 +178,7 @@ public sealed class SharedLocatorClient : IDisposable
             await using (var destination = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None, 131072, true))
             {
                 await TransferFiles.CopyAsync(source, destination, message.Size, progress, token);
-                if (await source.ReadAsync(new byte[1], token) != 0) throw new InvalidDataException("共享附件长度与记录不符。");
+                if (!await TransferFiles.AtEndAsync(source, token)) throw new InvalidDataException("共享附件长度与记录不符。");
             }
             return TransferFiles.Commit(temporary, directory, message.Name!);
         }
@@ -319,11 +319,13 @@ public sealed class SharedLocatorClient : IDisposable
         using var request = new HttpRequestMessage(method, url) { Content = content };
         request.Headers.Authorization = _authorization;
         if (depth is not null) request.Headers.Add("Depth", depth);
-        return await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
+        return await TransferUploadContent.SendAsync(_http, request, TimeSpan.FromSeconds(30), token);
     }
 
     private static async Task<byte[]> ReadBytesAsync(HttpResponseMessage response, int maximum, CancellationToken token)
     {
+        using var deadline = TransferFiles.Deadline(token);
+        token = deadline.Token;
         if (response.Content.Headers.ContentLength > maximum) throw new InvalidDataException("共享信令超过大小限制。");
         using var buffer = new MemoryStream();
         await using var stream = await response.Content.ReadAsStreamAsync(token);
@@ -348,12 +350,4 @@ public sealed class SharedLocatorClient : IDisposable
     { if (Route != SharedRelayRoute.Public) throw new InvalidOperationException("共享发现、请求和回执必须写入公网控制命名空间。"); }
     public void Dispose() { _http.Dispose(); _content.Dispose(); }
 
-    private sealed class UploadContent(Stream input, long size, Action<long, long>? progress) : HttpContent
-    {
-        protected override bool TryComputeLength(out long length) { length = size; return true; }
-        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context) =>
-            TransferFiles.CopyAsync(input, stream, size, progress, CancellationToken.None);
-        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context, CancellationToken token) =>
-            TransferFiles.CopyAsync(input, stream, size, progress, token);
-    }
 }

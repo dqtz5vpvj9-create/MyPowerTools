@@ -55,6 +55,30 @@ public sealed class ModuleTests
     }
 
     [Fact]
+    public async Task EnabledListenerRecoversOnNetworkEventAfterStartupConflict()
+    {
+        var directory = TestPaths.NewDirectory("network");
+        using var occupied = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        occupied.Start();
+        var port = ((System.Net.IPEndPoint)occupied.LocalEndpoint).Port;
+        await File.WriteAllTextAsync(Path.Combine(directory, "preferences.json"),
+            new JsonObject { ["listenAddress"] = "127.0.0.1", ["listenerEnabled"] = true, ["port"] = port }.ToJsonString());
+        var module = new RemoteToolGatewayModule { BridgeOverride = new FakeHostControlBridge(), AllowLoopbackTransportForTests = true };
+        try
+        {
+            await module.InitializeAsync(Context(directory, new InMemorySecretStore()), default);
+            Assert.False(module.Service.ListenerRunning);
+            var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            module.Service.Changed += (kind, _) => { if (kind == "listener.changed" && module.Service.ListenerRunning) started.TrySetResult(); };
+            occupied.Stop();
+            module.SignalNetworkChange();
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            Assert.Equal(port, module.Service.ListenerPort);
+        }
+        finally { await module.DisposeAsync(default); }
+    }
+
+    [Fact]
     public async Task Module_StartsWithNoListener_AndTheCommandStartsAndStopsIt()
     {
         var (module, bridge, _, _) = await StartAsync();

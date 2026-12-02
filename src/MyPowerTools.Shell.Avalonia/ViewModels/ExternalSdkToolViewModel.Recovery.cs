@@ -1,4 +1,5 @@
 using MyPowerTools.Shell.Avalonia.Services;
+using MyPowerTools.AvaloniaSdk;
 
 namespace MyPowerTools.Shell.Avalonia.ViewModels;
 
@@ -12,6 +13,37 @@ public sealed partial class ExternalSdkToolViewModel
     private string _recoveryAttemptText = "";
     private string _recoveryProgressText = "";
     private bool _isRecovering;
+    internal Func<bool>? TryRecoverOpeningSurface { get; set; }
+    internal Action? SurfaceReady { get; set; }
+
+    internal void ReviveFailedWebSurface()
+    {
+        if (_webSurfaceSession is { } session &&
+            (IsSurfaceFailed || session.State is MptWebSurfaceState.Failed or MptWebSurfaceState.Unavailable))
+        {
+            if (TryRecoverOpeningSurface?.Invoke() == true)
+                ReportSurface("loading", "Reconnecting to the tool…");
+            else
+                ReloadWebSurface();
+        }
+    }
+
+    internal bool ReloadWebSurface()
+    {
+        if (_webSurfaceSession is not { } session) return false;
+        session.Reload();
+        // A host without a web engine can reject reload without emitting a state change.
+        if (session.State is MptWebSurfaceState.Failed or MptWebSurfaceState.Unavailable)
+            ReportSurface(ToSurfaceState(session.State), SurfaceDetails, allowAutomaticRecovery: false);
+        return true;
+    }
+
+    internal void ResetRecoveryPresentation()
+    {
+        RecoveryActionLabel = ReloadSurfaceLabel;
+        RecoveryHint = "Reloads this tool.";
+        RecoveryAttemptText = "";
+    }
 
     public string SurfaceDetails
     {

@@ -91,7 +91,9 @@ public sealed class TailscaleStatusReader
             token.ThrowIfCancellationRequested();
             try
             {
-                var json = await _localApi.GetStatusAsync(socket, token);
+                using var window = CancellationTokenSource.CreateLinkedTokenSource(token);
+                window.CancelAfter(_timeout);
+                var json = await _localApi.GetStatusAsync(socket, window.Token);
                 if (TryParse(json, $"Tailscale LocalAPI（{socket}）", diagnostics, out var status))
                     return new TailscaleReadResult(status, diagnostics);
             }

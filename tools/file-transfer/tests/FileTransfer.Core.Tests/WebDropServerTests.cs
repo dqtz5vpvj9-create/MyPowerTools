@@ -107,7 +107,7 @@ public sealed class WebDropServerTests
         var tempDir = CreateTempDirectory();
         try
         {
-            var trickyName = "report_<script>&1.txt";
+            var trickyName = OperatingSystem.IsWindows() ? "report_&1.txt" : "report_<script>&1.txt";
             var filePath = Path.Combine(tempDir, trickyName);
             var payload = Encoding.UTF8.GetBytes("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ");
             await File.WriteAllBytesAsync(filePath, payload);
@@ -120,7 +120,7 @@ public sealed class WebDropServerTests
             // Landing page escapes HTML special characters.
             var html = await http.GetStringAsync(drop.PrimaryUrl);
             Assert.DoesNotContain("<script>", html);
-            Assert.Contains("report_&lt;script&gt;&amp;1.txt", html);
+            Assert.Contains(System.Net.WebUtility.HtmlEncode(trickyName), html);
 
             // Suffix range: bytes=-10
             using var suffixReq = new HttpRequestMessage(HttpMethod.Get, drop.DownloadUrl);

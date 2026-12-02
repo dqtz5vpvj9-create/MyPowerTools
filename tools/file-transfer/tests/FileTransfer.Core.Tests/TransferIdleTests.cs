@@ -36,6 +36,66 @@ public sealed class TransferIdleTests
     }
 
     [Fact]
+    public async Task PartialCleanupFailureReleasesReceiverForNextFile()
+    {
+        var directory = Directory.CreateTempSubdirectory();
+        try
+        {
+            var broken = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var secret = new string('a', 32);
+            await using var receiver = new DirectReceiver("127.0.0.1", 0, secret, directory.FullName, 1024, (_, _, _, state) =>
+            {
+                if (state != "failed") return;
+                var partial = Directory.GetFiles(directory.FullName, "*.part").Single();
+                File.Delete(partial);
+                Directory.CreateDirectory(partial);
+                broken.TrySetResult();
+            });
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            using (var client = new System.Net.Sockets.TcpClient())
+            {
+                await client.ConnectAsync("127.0.0.1", receiver.Port, timeout.Token);
+                var stream = client.GetStream();
+                await DirectTransfer.WriteJsonAsync(stream, new DirectTransfer.Offer(1, secret, "first", 5), timeout.Token);
+                Assert.True((await DirectTransfer.ReadJsonAsync<DirectTransfer.Reply>(stream, timeout.Token)).Ok);
+            }
+            await broken.Task.WaitAsync(timeout.Token);
+            var path = Path.Combine(directory.FullName, "second");
+            await File.WriteAllTextAsync(path, "ok", timeout.Token);
+            await DirectTransfer.SendAsync("127.0.0.1", receiver.Port, secret, path, null, timeout.Token);
+        }
+        finally { directory.Delete(true); }
+    }
+
+    [Fact]
+    public async Task MissingEndOfPayloadDoesNotHoldTheDownloadOpen()
+    {
+        using var source = new PacedStream(Timeout.InfiniteTimeSpan);
+        await Assert.ThrowsAsync<IOException>(() => TransferFiles.AtEndAsync(source, default, TimeSpan.FromMilliseconds(100))
+            .WaitAsync(TimeSpan.FromSeconds(2)));
+    }
+
+    [Fact]
+    public async Task UploadWaitForAcknowledgementEndsAfterLastByte()
+    {
+        using var client = new HttpClient(new NoAcknowledgement());
+        using var request = new HttpRequestMessage(HttpMethod.Put, "http://localhost/")
+        { Content = new TransferUploadContent(new MemoryStream([42]), 1) };
+        await Assert.ThrowsAsync<IOException>(() => TransferUploadContent.SendAsync(client, request,
+            TimeSpan.FromMilliseconds(100), default).WaitAsync(TimeSpan.FromSeconds(2)));
+    }
+
+    private sealed class NoAcknowledgement : HttpMessageHandler
+    {
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+        {
+            await request.Content!.CopyToAsync(Stream.Null, token);
+            await Task.Delay(Timeout.Infinite, token);
+            throw new InvalidOperationException();
+        }
+    }
+
+    [Fact]
     public async Task UserCancellationRemainsCancellation()
     {
         using var input = new PacedStream(Timeout.InfiniteTimeSpan);

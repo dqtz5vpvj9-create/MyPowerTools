@@ -256,11 +256,13 @@ public sealed class PublicInboxClient : IDisposable
         RequireOwner(nameof(DownloadAsync));
         ArgumentNullException.ThrowIfNull(destination);
         EnsureItemId(itemId);
+        using var idle = CancellationTokenSource.CreateLinkedTokenSource(token);
+        idle.CancelAfter(RequestBudget);
         using var request = CreateRequest(HttpMethod.Get, ItemPath(itemId), content: null);
         HttpResponseMessage response;
         try
         {
-            response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false);
+            response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, idle.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (!token.IsCancellationRequested)
         {
@@ -274,20 +276,22 @@ public sealed class PublicInboxClient : IDisposable
         {
             ThrowIfRedirect(response.StatusCode, "下载收件箱条目");
             if (response.StatusCode != HttpStatusCode.OK)
-                throw await BuildErrorAsync(response, "下载收件箱条目", token).ConfigureAwait(false);
+                throw await BuildErrorAsync(response, "下载收件箱条目", idle.Token).ConfigureAwait(false);
             var item = ItemFromResponse(response, itemId);
             var declared = response.Content.Headers.ContentLength;
             long copied = 0;
-            await using (var body = await response.Content.ReadAsStreamAsync(token).ConfigureAwait(false))
+            await using (var body = await response.Content.ReadAsStreamAsync(idle.Token).ConfigureAwait(false))
             {
                 var buffer = ArrayPool<byte>.Shared.Rent(CopyBufferBytes);
                 try
                 {
                     while (true)
                     {
-                        var read = await body.ReadAsync(buffer.AsMemory(0, CopyBufferBytes), token).ConfigureAwait(false);
+                        idle.CancelAfter(RequestBudget);
+                        var read = await body.ReadAsync(buffer.AsMemory(0, CopyBufferBytes), idle.Token).ConfigureAwait(false);
                         if (read == 0) break;
-                        await destination.WriteAsync(buffer.AsMemory(0, read), token).ConfigureAwait(false);
+                        idle.CancelAfter(RequestBudget);
+                        await destination.WriteAsync(buffer.AsMemory(0, read), idle.Token).ConfigureAwait(false);
                         copied += read;
                     }
                 }
@@ -505,7 +509,7 @@ public sealed class PublicInboxClient : IDisposable
                     path,
                     () => StreamContentFor(stream, deposit.Length),
                     message => ApplyDepositHeaders(message, deposit));
-                response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false);
+                response = await TransferUploadContent.SendAsync(_http, request, RequestBudget, token).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
@@ -532,7 +536,9 @@ public sealed class PublicInboxClient : IDisposable
                     await DelayAsync(attempt, retryAfter, retry, token).ConfigureAwait(false);
                     continue;
                 }
-                var (json, code, detail) = await ReadJsonAsync(response, MaxSmallJsonBytes, "投递到收件箱", token).ConfigureAwait(false);
+                using var receipt = CancellationTokenSource.CreateLinkedTokenSource(token);
+                receipt.CancelAfter(RequestBudget);
+                var (json, code, detail) = await ReadJsonAsync(response, MaxSmallJsonBytes, "投递到收件箱", receipt.Token).ConfigureAwait(false);
                 using (json)
                 {
                     if (response.StatusCode is HttpStatusCode.Created or HttpStatusCode.OK)
@@ -695,7 +701,7 @@ public sealed class PublicInboxClient : IDisposable
 
     private static HttpContent StreamContentFor(Stream stream, long? length)
     {
-        var content = new StreamContent(stream);
+        var content = new TransferUploadContent(stream, length);
         content.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
         if (length is not null) content.Headers.ContentLength = length.Value;
         return content;

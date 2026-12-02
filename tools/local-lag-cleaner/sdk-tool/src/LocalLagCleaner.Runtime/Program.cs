@@ -408,9 +408,7 @@ internal static class LocalLagCleanerRuntime
                     cleanup,
                     CleanupAction.WindowsSearch,
                     reportsDirectory).ConfigureAwait(false),
-            "local-lag-cleaner.care.last" => File.Exists(latestCare)
-                ? JsonNode.Parse(await File.ReadAllTextAsync(latestCare).ConfigureAwait(false))
-                : new JsonObject(),
+            "local-lag-cleaner.care.last" => await ReadLastCareAsync(latestCare).ConfigureAwait(false),
             "local-lag-cleaner.cleanup.pending" =>
                 JsonSerializer.SerializeToNode(
                     cleanup.TryReadPendingPlan(),
@@ -421,6 +419,23 @@ internal static class LocalLagCleanerRuntime
                 "command.not-found",
                 $"未知命令 '{commandId}'。")
         };
+    }
+
+    private static async Task<LagDiagnosticSnapshot?> ReadReportAsync(string path)
+    {
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+        return await JsonSerializer.DeserializeAsync<LagDiagnosticSnapshot>(stream, LagCleanerJson.Compact).ConfigureAwait(false);
+    }
+
+    internal static async Task<JsonNode?> ReadLastCareAsync(string path)
+    {
+        try
+        {
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+            return await JsonNode.ParseAsync(stream).ConfigureAwait(false);
+        }
+        catch (FileNotFoundException) { return new JsonObject(); }
+        catch (DirectoryNotFoundException) { return new JsonObject(); }
     }
 
     private static async Task<JsonNode?> ScanAsync(
@@ -453,9 +468,7 @@ internal static class LocalLagCleanerRuntime
                 "请先完成一次快速或深度扫描，再执行管理员 File 归因。");
         }
 
-        var snapshot = JsonSerializer.Deserialize<LagDiagnosticSnapshot>(
-                           await File.ReadAllTextAsync(latestPath).ConfigureAwait(false),
-                           LagCleanerJson.Compact) ??
+        var snapshot = await ReadReportAsync(latestPath).ConfigureAwait(false) ??
                        throw new RuntimeProtocolException(
                            "diagnostic.baseline-invalid",
                            "现有诊断快照无法解析。");
@@ -610,9 +623,7 @@ internal static class LocalLagCleanerRuntime
         {
             try
             {
-                var snapshot = JsonSerializer.Deserialize<LagDiagnosticSnapshot>(
-                    await File.ReadAllTextAsync(path).ConfigureAwait(false),
-                    LagCleanerJson.Compact);
+                var snapshot = await ReadReportAsync(path).ConfigureAwait(false);
                 if (snapshot is not null)
                 {
                     snapshots.Add(snapshot);

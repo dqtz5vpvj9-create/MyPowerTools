@@ -23,7 +23,7 @@ public sealed class ProcessRunner : IProcessRunner
 {
     private const int MaxOutputChars = 8 * 1024 * 1024;
 
-    public async Task<ProcessResult> RunAsync(string executable, IReadOnlyList<string> arguments, TimeSpan timeout, CancellationToken token)
+    public Task<ProcessResult> RunAsync(string executable, IReadOnlyList<string> arguments, TimeSpan timeout, CancellationToken token)
     {
         var info = new ProcessStartInfo
         {
@@ -35,6 +35,12 @@ public sealed class ProcessRunner : IProcessRunner
         };
         foreach (var argument in arguments) info.ArgumentList.Add(argument);
 
+        return RunAsync(info, timeout, token);
+    }
+
+    internal static async Task<ProcessResult> RunAsync(ProcessStartInfo info, TimeSpan timeout, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
         using var process = new Process { StartInfo = info };
         try
         {
@@ -45,30 +51,31 @@ public sealed class ProcessRunner : IProcessRunner
             return new ProcessResult(false, -1, "", ex.Message);
         }
 
-        var stdout = ReadBoundedAsync(process.StandardOutput);
-        var stderr = ReadBoundedAsync(process.StandardError);
         using var window = CancellationTokenSource.CreateLinkedTokenSource(token);
         window.CancelAfter(timeout);
+        var stdout = ReadBoundedAsync(process.StandardOutput, window.Token);
+        var stderr = ReadBoundedAsync(process.StandardError, window.Token);
         try
         {
-            await process.WaitForExitAsync(window.Token);
+            await Task.WhenAll(stdout, stderr, process.WaitForExitAsync(window.Token)).WaitAsync(window.Token);
         }
         catch (OperationCanceledException)
         {
             try { process.Kill(entireProcessTree: true); } catch (Exception) { /* already gone */ }
-            return new ProcessResult(true, -1, await stdout, token.IsCancellationRequested ? "已取消。" : $"命令在 {timeout.TotalSeconds:0.#} 秒内没有结束。");
+            token.ThrowIfCancellationRequested();
+            return new ProcessResult(true, -1, "", $"命令在 {timeout.TotalSeconds:0.#} 秒内没有结束。");
         }
         return new ProcessResult(true, process.ExitCode, await stdout, await stderr);
     }
 
     /// <summary>Reads at most <see cref="MaxOutputChars"/> characters; a runaway writer cannot exhaust memory.</summary>
-    private static async Task<string> ReadBoundedAsync(StreamReader reader)
+    private static async Task<string> ReadBoundedAsync(StreamReader reader, CancellationToken token)
     {
         var builder = new StringBuilder();
         var buffer = new char[8192];
-        while (builder.Length < MaxOutputChars)
+        while (true)
         {
-            var read = await reader.ReadAsync(buffer);
+            var read = await reader.ReadAsync(buffer.AsMemory(), token);
             if (read == 0) break;
             builder.Append(buffer, 0, Math.Min(read, MaxOutputChars - builder.Length));
         }

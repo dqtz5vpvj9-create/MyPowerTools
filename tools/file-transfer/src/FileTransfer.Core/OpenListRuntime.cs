@@ -76,15 +76,9 @@ public sealed class OpenListRuntime(string directory) : IAsyncDisposable
         var info = CreateStartInfo(executable);
         foreach (var arg in new[] { "admin", "random", "--data", Path.Combine(directory, "data") }) info.ArgumentList.Add(arg);
         info.Environment["OPENLIST_LOG_ENABLE"] = "false";
-        using var process = Process.Start(info) ?? throw new IOException("无法初始化 OpenList。");
-        var output = process.StandardOutput.ReadToEndAsync(token);
-        var error = process.StandardError.ReadToEndAsync(token);
-        try { await process.WaitForExitAsync(token); }
-        catch { if (!process.HasExited) process.Kill(true); throw; }
-        var text = await output;
-        await error;
-        var match = Regex.Match(text, @"(?m)^password:\s*(\S+)");
-        if (process.ExitCode != 0 || !match.Success) throw new IOException("OpenList 管理员初始化失败。");
+        var result = await Discovery.ProcessRunner.RunAsync(info, TimeSpan.FromSeconds(30), token);
+        var match = Regex.Match(result.StandardOutput, @"(?m)^password:\s*(\S+)");
+        if (result.ExitCode != 0 || !match.Success) throw new IOException("OpenList 管理员初始化失败。");
         return match.Groups[1].Value;
     }
 
@@ -110,6 +104,7 @@ public sealed class OpenListRuntime(string directory) : IAsyncDisposable
     public async Task StartAsync(string address, CancellationToken token)
     {
         if (Running) return;
+        if (_process is not null) await StopAsync();
         DirectTransfer.RequirePrivateAddress(IPAddress.Parse(address));
         var executable = await ResolveExecutableAsync(token);
         Address = address;
@@ -121,7 +116,6 @@ public sealed class OpenListRuntime(string directory) : IAsyncDisposable
         info.Environment["OPENLIST_HTTP_PORT"] = Port.ToString();
         info.Environment["OPENLIST_TLS_INSECURE_SKIP_VERIFY"] = "false";
         if (OperatingSystem.IsAndroid()) PrepareAndroidEnvironment(info);
-        _process?.Dispose();
         _process = Process.Start(info) ?? throw new IOException("无法启动 OpenList。");
         // Initial OpenList logs can contain generated credentials. Never forward them into MPT logs.
         _stdout = _process.StandardOutput.BaseStream.CopyToAsync(Stream.Null);
@@ -152,14 +146,18 @@ public sealed class OpenListRuntime(string directory) : IAsyncDisposable
         if (_process is null) return;
         if (!_process.HasExited)
         {
-            await RequestGracefulStopAsync(_process);
+            try { RequestGracefulStop(_process); }
+            catch (InvalidOperationException) when (_process.HasExited) { }
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
             try { await _process.WaitForExitAsync(timeout.Token); }
             catch (OperationCanceledException) { if (!_process.HasExited) _process.Kill(true); }
-            await _process.WaitForExitAsync();
+            await _process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5));
         }
-        if (_stdout is not null) await _stdout;
-        if (_stderr is not null) await _stderr;
+        // Descendants may still own the pipe after the managed process exits.
+        _process.StandardOutput.Close();
+        _process.StandardError.Close();
+        try { await Task.WhenAll(_stdout!, _stderr!).WaitAsync(TimeSpan.FromSeconds(5)); }
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException or TimeoutException) { }
         _process.Dispose();
         _process = null;
     }
@@ -369,7 +367,7 @@ public sealed class OpenListRuntime(string directory) : IAsyncDisposable
     }
 
     /// <summary>OpenList shuts down on SIGTERM; Windows has no equivalent signal, so it is killed there.</summary>
-    private static async Task RequestGracefulStopAsync(Process process)
+    private static void RequestGracefulStop(Process process)
     {
         if (OperatingSystem.IsWindows())
         {
@@ -383,14 +381,6 @@ public sealed class OpenListRuntime(string directory) : IAsyncDisposable
             if (kill(process.Id, SigTerm) == 0) return;
         }
         catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException) { }
-
-        try
-        {
-            using var stop = Process.Start(new ProcessStartInfo("/bin/kill")
-            { UseShellExecute = false, ArgumentList = { "-TERM", process.Id.ToString() } });
-            if (stop is not null) { await stop.WaitForExitAsync(); return; }
-        }
-        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or IOException) { }
 
         if (!process.HasExited) process.Kill(true);
     }

@@ -4,6 +4,7 @@
     <!-- The phone step flow and the shared transfer state stay internal on purpose; the
          file-transfer test project drives them directly instead of widening the public API. -->
     <InternalsVisibleTo Include="FileTransfer.Surface.Tests" />
+    <InternalsVisibleTo Include="FileTransfer.Core.Tests" />
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="Avalonia" Version="12.0.5" ExcludeAssets="runtime" />
