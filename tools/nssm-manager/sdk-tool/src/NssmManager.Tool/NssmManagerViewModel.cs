@@ -176,7 +176,7 @@ public sealed partial class NssmManagerViewModel : MptObservableViewModel, IDisp
             Status = $"已发现 {Services.Count} 个 NSSM 兼容服务。";
         }
         catch (OperationCanceledException) when (Volatile.Read(ref _disposed) != 0) { }
-        catch (Exception exception) { Status = "读取失败：" + exception.Message; Log("error", exception.Message); }
+        catch (Exception exception) { Status = "无法读取服务列表，请刷新重试。"; Log("error", exception.Message); }
         finally { Busy = false; }
         if (serviceToLoad is not null) await LoadAsync(serviceToLoad.Name).ConfigureAwait(true);
     }
@@ -219,7 +219,7 @@ public sealed partial class NssmManagerViewModel : MptObservableViewModel, IDisp
             Status = $"已读取 {name}。";
             ClearImpact();
         }
-        catch (Exception exception) { Status = "读取配置失败：" + exception.Message; }
+        catch (Exception exception) { Status = $"无法读取 {name} 的配置，请刷新服务列表。"; Log("error", exception.Message); }
         finally { Busy = false; }
     }
 
@@ -265,7 +265,7 @@ public sealed partial class NssmManagerViewModel : MptObservableViewModel, IDisp
             Status = successStatus;
             savedServiceName = configuration.Name;
         }
-        catch (Exception exception) { Status = PrivilegedFailure(operationLabel, exception); Log("error", exception.Message); }
+        catch (Exception exception) { Status = PrivilegedFailure(operationLabel, exception); }
         finally { EndOperation(); }
         if (savedServiceName is not null)
         {
@@ -545,15 +545,16 @@ public sealed partial class NssmManagerViewModel : MptObservableViewModel, IDisp
         Busy = false;
     }
 
-    private static string PrivilegedFailure(string action, Exception exception, string? detail = null)
+    private string PrivilegedFailure(string action, Exception exception, string? detail = null)
     {
         var cancelled = exception is OperationCanceledException ||
                         exception is NssmRuntimeCommandException { Code: "permission.cancelled" } ||
                         exception.Message.Contains("UAC", StringComparison.OrdinalIgnoreCase) &&
                         (exception.Message.Contains("cancel", StringComparison.OrdinalIgnoreCase) || exception.Message.Contains("取消", StringComparison.Ordinal));
         if (cancelled) return "已取消 Windows 管理员授权，服务未发生更改。";
+        Log("error", exception.Message);
         var suffix = string.IsNullOrWhiteSpace(detail) ? "" : " " + detail;
-        return $"{action}失败：{exception.Message}{suffix}";
+        return $"{action}失败，请检查服务状态和工具日志。{suffix}";
     }
 
     private static string ControlActionLabel(string action) => action switch

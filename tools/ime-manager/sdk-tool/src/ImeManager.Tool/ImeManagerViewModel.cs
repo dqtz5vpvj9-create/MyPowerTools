@@ -253,7 +253,7 @@ public sealed class ImeManagerViewModel : MptObservableViewModel, IDisposable
         }
         catch (Exception exception)
         {
-            StatusText = $"读取失败：{exception.Message}";
+            StatusText = "无法读取输入法列表，请刷新重试。";
             ActionMessage = "隔离 Runtime 未能读取当前用户的输入法列表。";
             Log("error", exception.Message);
         }
@@ -421,7 +421,7 @@ public sealed class ImeManagerViewModel : MptObservableViewModel, IDisposable
         }
         catch (Exception exception)
         {
-            StatusText = $"应用失败：{exception.Message}";
+            StatusText = "应用失败，请刷新列表并检查当前设置。";
             ActionMessage = "当前用户的输入法列表没有按这次草稿改写；可刷新后重试。";
             Log("warning", exception.Message);
         }

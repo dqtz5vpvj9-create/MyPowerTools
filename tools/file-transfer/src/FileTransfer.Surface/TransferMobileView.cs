@@ -720,7 +720,7 @@ internal sealed partial class TransferMobileView : UserControl, IMptAvaloniaSurf
     {
         try { await action(); }
         catch (OperationCanceledException) { }
-        catch (Exception ex) { _core.PublishOnUi(_core.Snapshot with { Status = ex.Message }); }
+        catch (Exception ex) { _core.PublishOnUi(_core.Snapshot with { Status = TransferCommandException.UserMessage(ex) }); }
     }
 
     /// <summary>Real system file picker. Content-URI results are staged into the app's own outbox
@@ -763,7 +763,7 @@ internal sealed partial class TransferMobileView : UserControl, IMptAvaloniaSurf
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
         {
-            _core.PublishOnUi(_core.Snapshot with { Status = "无法读取所选文件：" + ex.Message });
+            _core.PublishOnUi(_core.Snapshot with { Status = "无法读取所选文件，请检查访问权限后重新选择。" });
             return null;
         }
     }

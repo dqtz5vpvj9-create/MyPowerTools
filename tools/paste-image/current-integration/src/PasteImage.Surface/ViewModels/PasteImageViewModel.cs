@@ -126,13 +126,14 @@ public sealed class PasteImageViewModel : ToolSurfacePageViewModel, IDisposable
         }
         catch (Exception exception)
         {
+            _context.Log(new MptSurfaceLogEntry("error", exception.Message, DateTimeOffset.Now));
             await RunOnUiAsync(() =>
             {
                 Destination = "无法读取目标";
-                Health = exception.Message;
+                Health = "无法读取上传目标，请检查连接设置后刷新。";
                 StatusBrush = Error;
                 ConnectionStatus = "连接失败";
-                SetProductState(ToolSurfaceState.Failed, exception.Message);
+                SetProductState(ToolSurfaceState.Failed, Health);
                 OnPropertyChanged(nameof(CanUpload));
             }).ConfigureAwait(false);
         }
@@ -468,7 +469,8 @@ public sealed class PasteImageViewModel : ToolSurfacePageViewModel, IDisposable
         }
         catch (Exception exception)
         {
-            await RunOnUiAsync(() => SetMessage("!", $"复制失败：{exception.Message}", Error, ErrorSoft)).ConfigureAwait(false);
+            _context.Log(new MptSurfaceLogEntry("error", exception.Message, DateTimeOffset.Now));
+            await RunOnUiAsync(() => SetMessage("!", "无法写入剪贴板，请重试。", Error, ErrorSoft)).ConfigureAwait(false);
         }
     }
 
@@ -487,7 +489,7 @@ public sealed class PasteImageViewModel : ToolSurfacePageViewModel, IDisposable
             return "剪贴板中没有可上传的图片。请先复制一张图片。";
         if (value.Contains("already running", StringComparison.OrdinalIgnoreCase))
             return "已有一次上传正在进行。";
-        return value;
+        return "上传失败，请检查目标连接和写入权限。";
     }
 
     private static string FormatBytes(long bytes) => bytes switch

@@ -47,7 +47,7 @@ internal sealed class MobileStorageView : UserControl
         var heroSize = new TextBlock
         {
             FontSize = 32,
-            LineHeight = 42,
+            LineHeight = 45,
             FontWeight = FontWeight.Bold,
             LetterSpacing = -0.6
         };

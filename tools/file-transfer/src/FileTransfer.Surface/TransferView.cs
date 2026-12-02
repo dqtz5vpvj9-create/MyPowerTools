@@ -196,7 +196,7 @@ public sealed partial class TransferView : UserControl, IMptAvaloniaSurfaceActiv
     {
         try { await action(); }
         catch (OperationCanceledException) { }
-        catch (Exception ex) { SetStatus(ex.Message); }
+        catch (Exception ex) { SetStatus(TransferCommandException.UserMessage(ex)); }
     }
 
     private void SetStatus(string message) => _core.PublishOnUi(_core.Snapshot with { Status = message });
@@ -364,7 +364,7 @@ public sealed partial class TransferView : UserControl, IMptAvaloniaSurfaceActiv
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
         {
-            SetStatus(ex.Message);
+            SetStatus("无法打开保存目录，请检查路径和访问权限。");
         }
     }
 
@@ -410,7 +410,7 @@ public sealed partial class TransferView : UserControl, IMptAvaloniaSurfaceActiv
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
         {
-            SetStatus("无法读取所选文件：" + ex.Message);
+            SetStatus("无法读取所选文件，请检查访问权限后重新选择。");
             return null;
         }
     }

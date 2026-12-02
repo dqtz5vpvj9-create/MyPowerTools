@@ -257,14 +257,24 @@ public sealed class ControlSurfaceViewModel : MptObservableViewModel
         catch (OperationCanceledException) { }
         catch (Exception ex)
         {
-            Status = MyPowerTools.Abstractions.MptLogRedactor.Redact(ex.Message);
+            ReportFailure(ex, "无法刷新网关状态，请重试。");
         }
         finally { _refreshing = false; }
     }
 
     public async Task LoadAsync(CancellationToken cancellationToken = default)
     {
-        var payload = await _host.ExecuteModuleCommandAsync($"{ModuleId}.inspect", new JsonObject { ["includeCatalog"] = true }, cancellationToken);
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadline.CancelAfter(TimeSpan.FromSeconds(30));
+        JsonObject payload;
+        try
+        {
+            payload = await _host.ExecuteModuleCommandAsync($"{ModuleId}.inspect", new JsonObject { ["includeCatalog"] = true }, deadline.Token).WaitAsync(deadline.Token);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            throw new TimeoutException("Gateway inspection timed out.");
+        }
         Apply(payload);
         _loaded = true;
         Interlocked.Increment(ref _refreshes);
@@ -582,9 +592,15 @@ public sealed class ControlSurfaceViewModel : MptObservableViewModel
         catch (Exception ex)
         {
             // Failures are shown on the page; the surface never faults the Shell's UI loop.
-            Status = MyPowerTools.Abstractions.MptLogRedactor.Redact(ex.Message);
+            ReportFailure(ex, "网关操作未完成，请刷新状态后重试。");
         }
         finally { IsBusy = false; }
+    }
+
+    internal void ReportFailure(Exception exception, string message)
+    {
+        System.Diagnostics.Trace.WriteLine(MptLogRedactor.Redact(exception.Message));
+        Status = exception is TimeoutException ? "网关响应超时，请刷新重试。" : message;
     }
 
     private static string ReadString(JsonObject json, string key)

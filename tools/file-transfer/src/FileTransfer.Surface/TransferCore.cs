@@ -270,7 +270,7 @@ internal sealed class TransferCore : IDisposable
         if (!response.Success)
         {
             var message = response.Error?.Message;
-            throw new InvalidOperationException(string.IsNullOrWhiteSpace(message) ? response.Output : message);
+            throw new TransferCommandException(string.IsNullOrWhiteSpace(message) ? response.Output : message);
         }
         if (string.IsNullOrWhiteSpace(response.Output)) return new JsonObject();
         try { return JsonNode.Parse(response.Output) ?? new JsonObject(); }
@@ -285,7 +285,7 @@ internal sealed class TransferCore : IDisposable
             ApplyInspect(await CallAsync("inspect"));
         }
         catch (OperationCanceledException) when (_lifetime.IsCancellationRequested) { }
-        catch (Exception ex) { Publish(_snapshot with { Status = ex.Message }); }
+        catch (Exception) { Publish(_snapshot with { Status = "无法读取传输状态，请刷新重试。" }); }
     }
 
     // ---- inspection -------------------------------------------------------------------------

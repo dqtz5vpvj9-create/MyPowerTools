@@ -6,14 +6,14 @@
     <InternalsVisibleTo Include="FileTransfer.Surface.Tests" />
   </ItemGroup>
   <ItemGroup>
-    <PackageReference Include="Avalonia" Version="12.0.5" />
-    <PackageReference Include="MyPowerTools.ToolSdk" Version="0.2.0" />
+    <PackageReference Include="Avalonia" Version="12.0.5" ExcludeAssets="runtime" />
+    <PackageReference Include="MyPowerTools.ToolSdk" Version="0.2.0" ExcludeAssets="runtime" />
     <!--
       This surface implements IMptAvaloniaSurfaceBackHandler and styles itself with the shared
       MptMobile theme, neither of which is in the published 0.2.1 AvaloniaSdk package yet. Building
       against the in-repo SDK project is the same public contract (no Shell-internal types); the
       parent unifies the SDK version and packaging later.
     -->
-    <ProjectReference Include="../../../../src/MyPowerTools.AvaloniaSdk/MyPowerTools.AvaloniaSdk.csproj" />
+    <ProjectReference Include="../../../../src/MyPowerTools.AvaloniaSdk/MyPowerTools.AvaloniaSdk.csproj" Private="false" />
   </ItemGroup>
 </Project>

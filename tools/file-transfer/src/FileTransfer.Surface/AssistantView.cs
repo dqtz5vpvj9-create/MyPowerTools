@@ -310,13 +310,11 @@ internal sealed partial class AssistantView : UserControl, IMptAvaloniaSurfaceAc
     {
         _headerTitle.FontSize = 16;
         _headerTitle.FontWeight = FontWeight.SemiBold;
-        _headerTitle.LineHeight = 22;
         _headerTitle.TextTrimming = TextTrimming.CharacterEllipsis;
         _headerTitle.HorizontalAlignment = HorizontalAlignment.Center;
         _headerTitle.TextAlignment = TextAlignment.Center;
 
         _headerState.FontSize = 11;
-        _headerState.LineHeight = 15;
         _headerState.TextTrimming = TextTrimming.CharacterEllipsis;
         _headerState.VerticalAlignment = VerticalAlignment.Center;
 
@@ -1413,7 +1411,7 @@ internal sealed partial class AssistantView : UserControl, IMptAvaloniaSurfaceAc
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
         {
-            _core.PublishOnUi(_core.Snapshot with { Status = "无法读取所选文件：" + ex.Message });
+            _core.PublishOnUi(_core.Snapshot with { Status = "无法读取所选文件，请检查访问权限后重新选择。" });
             return null;
         }
     }
@@ -1729,8 +1727,8 @@ internal sealed partial class AssistantView : UserControl, IMptAvaloniaSurfaceAc
         catch (OperationCanceledException) { }
         catch (Exception ex)
         {
-            var message = FriendlyStatus(ex.Message);
-            _core.PublishOnUi(_core.Snapshot with { Status = ex.Message });
+            var message = TransferCommandException.UserMessage(ex);
+            _core.PublishOnUi(_core.Snapshot with { Status = message });
             if (_sheetOpen) ShowSheetFeedback(message, isWarning: true);
         }
     }

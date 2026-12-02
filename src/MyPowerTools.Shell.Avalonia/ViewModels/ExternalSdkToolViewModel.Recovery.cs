@@ -5,11 +5,27 @@ namespace MyPowerTools.Shell.Avalonia.ViewModels;
 /// <summary>Recovery state for an unreachable tool surface (docs/desktop/ui-recovery-contract.md).</summary>
 public sealed partial class ExternalSdkToolViewModel
 {
-    private string _recoveryActionLabel = "Try again";
+    private const string ReloadSurfaceLabel = "Reload tool";
+    private string _recoveryActionLabel = ReloadSurfaceLabel;
+    private string _surfaceDetails = "";
     private string _recoveryHint = "Reloads this tool.";
     private string _recoveryAttemptText = "";
     private string _recoveryProgressText = "";
     private bool _isRecovering;
+
+    public string SurfaceDetails
+    {
+        get => _surfaceDetails;
+        private set
+        {
+            if (SetProperty(ref _surfaceDetails, value))
+            {
+                OnPropertyChanged(nameof(HasSurfaceDetails));
+            }
+        }
+    }
+
+    public bool HasSurfaceDetails => !string.IsNullOrWhiteSpace(SurfaceDetails);
 
     public string RecoveryActionLabel
     {
@@ -69,7 +85,9 @@ public sealed partial class ExternalSdkToolViewModel
 
     internal void ApplyRecoveryPresentation(ShellRecoveryPresentation presentation)
     {
-        RecoveryActionLabel = presentation.ActionLabel;
+        RecoveryActionLabel = presentation.ActionLabel == ShellRecoveryPlan.ActionLabel(ShellRecoveryStep.Reload, ShellFailureSource.Runner)
+            ? ReloadSurfaceLabel
+            : presentation.ActionLabel;
         RecoveryHint = presentation.ActionHint;
         RecoveryAttemptText = presentation.AttemptText;
     }

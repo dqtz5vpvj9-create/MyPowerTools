@@ -193,6 +193,11 @@
       "supportsCancellation": true
     },
     {
+      "id": "local-lag-cleaner.care.last",
+      "title": "读取上次自动处理结果",
+      "description": "读取已保存的自动处理记录。"
+    },
+    {
       "id": "local-lag-cleaner.cleanup.pending",
       "title": "读取待执行专清计划",
       "description": "读取尚未过期的单动作处置计划。"
@@ -248,7 +253,8 @@
   ],
   "dataRoots": [
     "reports",
-    "pending-cleanup.json"
+    "pending-cleanup.json",
+    "latest-care.json"
   ],
   "dataRetention": "preserve",
   "development": {

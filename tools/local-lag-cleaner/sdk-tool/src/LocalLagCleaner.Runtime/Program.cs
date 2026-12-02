@@ -17,6 +17,7 @@ internal static class LocalLagCleanerRuntime
     private static readonly HashSet<string> Commands =
     [
         "local-lag-cleaner.health",
+        "local-lag-cleaner.care.last",
         "local-lag-cleaner.scan.quick",
         "local-lag-cleaner.scan.deep",
         "local-lag-cleaner.scan.file-handles-elevated",
@@ -359,6 +360,7 @@ internal static class LocalLagCleanerRuntime
         var dataDirectory = ResolveDataDirectory();
         var reportsDirectory = Path.Combine(dataDirectory, "reports");
         var cleanup = new CleanupCoordinator(dataDirectory);
+        var latestCare = Path.Combine(dataDirectory, "latest-care.json");
 
         return commandId switch
         {
@@ -406,6 +408,9 @@ internal static class LocalLagCleanerRuntime
                     cleanup,
                     CleanupAction.WindowsSearch,
                     reportsDirectory).ConfigureAwait(false),
+            "local-lag-cleaner.care.last" => File.Exists(latestCare)
+                ? JsonNode.Parse(await File.ReadAllTextAsync(latestCare).ConfigureAwait(false))
+                : new JsonObject(),
             "local-lag-cleaner.cleanup.pending" =>
                 JsonSerializer.SerializeToNode(
                     cleanup.TryReadPendingPlan(),

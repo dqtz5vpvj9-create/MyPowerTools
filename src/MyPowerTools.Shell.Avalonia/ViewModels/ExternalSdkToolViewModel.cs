@@ -91,6 +91,7 @@ public sealed partial class ExternalSdkToolViewModel : ShellPageViewModel, IDisp
                 OnPropertyChanged(nameof(IsSurfaceFailed));
                 OnPropertyChanged(nameof(IsSurfaceReady));
                 OnPropertyChanged(nameof(IsHostHeaderVisible));
+                OnPropertyChanged(nameof(IsInlineHeaderVisible));
             }
         }
     }
@@ -147,10 +148,16 @@ public sealed partial class ExternalSdkToolViewModel : ShellPageViewModel, IDisp
 
     public void ReportSurface(string state, string message = "")
     {
+        var failed = state is "failed" or "unavailable";
+        SurfaceDetails = failed ? message : "";
+        SurfaceMessage = state switch
+        {
+            "failed" or "unavailable" => $"MyPowerTools couldn't load the page for {Title}.",
+            _ when !string.IsNullOrWhiteSpace(message) => message,
+            "ready" => "Connected.",
+            _ => "It may still be starting."
+        };
         SurfaceState = state;
-        SurfaceMessage = string.IsNullOrWhiteSpace(message)
-            ? state == "ready" ? "Connected." : "It may still be starting."
-            : message;
     }
 
     public void SetWebSurfaceSession(IMptWebSurfaceSession session)

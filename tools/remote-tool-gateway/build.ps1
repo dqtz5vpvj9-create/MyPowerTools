@@ -32,7 +32,7 @@ foreach ($item in Get-ChildItem -LiteralPath $template) {
 }
 
 foreach ($project in @('RemoteToolGateway.MyPowerTools', 'RemoteToolGateway.Surface')) {
-    $destination = if ($project.EndsWith('.Surface')) { $surface } else { $staging }
+    $destination = if ($project.EndsWith('.Surface')) { Join-Path $PSScriptRoot 'artifacts/surface-build' } else { $staging }
     # The module must carry its own HostControl/protobuf/gRPC dependencies because the Runner loads
     # it into a collectible load context. The surface resolves Avalonia and the shared SDK contracts
     # from the Shell, exactly like the existing dotnet surfaces, so it stays a small package.
@@ -40,18 +40,13 @@ foreach ($project in @('RemoteToolGateway.MyPowerTools', 'RemoteToolGateway.Surf
     & $dotnet build (Join-Path $PSScriptRoot "src/$project/$project.csproj") -c $Configuration --nologo -o $destination `
         "-p:MyPowerToolsRepoRoot=$repo" '-p:StageRepositoryModule=false' "-p:CopyLocalLockFileAssemblies=$copyLocal"
     if ($LASTEXITCODE -ne 0) { throw "Build failed: $project" }
-}
-
-# The surface is compiled against the in-repo AvaloniaSdk project (it needs
-# ExecuteCommandWithInvocationAsync), which makes the build copy the shared SDK contracts next to the
-# surface. Every dotnet-surface host already loads MyPowerTools.AvaloniaSdk and
-# MyPowerTools.Abstractions from its own graph (they are in the loader's shared-assembly list), so the
-# copies would only add weight to the tool package and the Android bundle. Drop them and keep the
-# surface folder to the surface assembly, exactly like the tools that consume the SDK as a package.
-foreach ($shared in @('MyPowerTools.AvaloniaSdk', 'MyPowerTools.Abstractions')) {
-    foreach ($pattern in @("$shared.dll", "$shared.pdb", "$shared.deps.json")) {
-        $stale = Join-Path $surface $pattern
-        if (Test-Path -LiteralPath $stale) { Remove-Item -LiteralPath $stale -Force }
+    if ($project.EndsWith('.Surface')) {
+        # Build output also contains project-reference outputs. Package only the surface itself.
+        foreach ($extension in @('.dll', '.deps.json')) {
+            Copy-Item -LiteralPath (Join-Path $destination ($project + $extension)) -Destination $surface
+        }
+        $symbols = Join-Path $destination ($project + '.pdb')
+        if (Test-Path -LiteralPath $symbols) { Copy-Item -LiteralPath $symbols -Destination $surface }
     }
 }
 

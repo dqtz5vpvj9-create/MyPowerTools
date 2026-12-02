@@ -58,7 +58,7 @@ internal static class FileOpenStrategy
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or InvalidOperationException)
             {
-                return new(FileOpenOutcome.Failed, "无法打开文件：" + ex.Message);
+                return new(FileOpenOutcome.Failed, "无法打开文件，请检查文件权限及默认打开方式。");
             }
         }
 
@@ -72,7 +72,7 @@ internal static class FileOpenStrategy
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or InvalidOperationException)
         {
-            return new(FileOpenOutcome.Failed, "无法打开文件：" + ex.Message);
+            return new(FileOpenOutcome.Failed, "无法打开文件，请检查文件权限及默认打开方式。");
         }
     }
 }

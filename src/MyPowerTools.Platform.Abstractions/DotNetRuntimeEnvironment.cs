@@ -10,7 +10,7 @@ public static class DotNetRuntimeEnvironment
 {
     public const string VariableName = "DOTNET_ROOT";
     public const string RollForwardVariableName = "DOTNET_ROLL_FORWARD";
-    public const string DefaultRollForward = "Major";
+    public const string DefaultRollForward = "LatestMajor";
     public const int MinimumRuntimeMajor = 8;
 
     private static readonly string[] HostFxrFileNames =

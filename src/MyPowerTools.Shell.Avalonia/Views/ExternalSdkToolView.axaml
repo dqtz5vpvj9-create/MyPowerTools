@@ -3,6 +3,7 @@
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:controls="using:MyPowerTools.UI.Controls"
              xmlns:vm="using:MyPowerTools.Shell.Avalonia.ViewModels"
+             xmlns:views="using:MyPowerTools.Shell.Avalonia.Views"
              x:Class="MyPowerTools.Shell.Avalonia.Views.ExternalSdkToolView"
              x:DataType="vm:ExternalSdkToolViewModel">
   <Grid RowDefinitions="Auto,Auto,*">
@@ -17,7 +18,7 @@
       </StackPanel>
       <controls:MptButton Grid.Column="2" Content="Settings" Command="{Binding OpenSettingsCommand}" IsVisible="{Binding CanOpenSettings}" />
       <controls:MptButton Grid.Column="3" Content="Open externally" Command="{Binding OpenExternalCommand}" IsVisible="{Binding CanOpenExternal}" />
-      <controls:MptButton Grid.Column="4" Classes="MptPrimaryButton" Content="Refresh" Command="{Binding RefreshCommand}" />
+      <controls:MptButton Grid.Column="4" Classes="MptPrimaryButton" Content="Refresh" Command="{Binding RefreshCommand}" IsVisible="{Binding !IsSurfaceFailed}" />
     </Grid>
 
     <Border Grid.Row="1"
@@ -58,10 +59,18 @@
         <StackPanel Spacing="{DynamicResource MptSpacingM}">
           <TextBlock Classes="MptSectionTitle" Text="This tool couldn't be opened" />
           <TextBlock Text="{Binding SurfaceMessage}" TextWrapping="Wrap" />
+          <TextBlock Classes="MptMeta" Text="{Binding RecoveryAttemptText}" IsVisible="{Binding HasRecoveryAttemptText}" TextWrapping="Wrap" />
           <StackPanel adaptive:MptAdaptiveLayout.StackBelow="480" Orientation="Horizontal" Spacing="{DynamicResource MptSpacingS}">
             <controls:MptButton Classes="MptPrimaryButton" Content="{Binding RecoveryActionLabel}" Command="{Binding RefreshCommand}" IsEnabled="{Binding IsRecoveryIdle}" />
+            <controls:MptButton Content="Go to Home" IsEnabled="{Binding IsRecoveryIdle}"
+                                Command="{Binding $parent[views:ShellChromeView].((vm:ShellChromeViewModel)DataContext).TopNavigationItems[0].NavigateCommand}" />
             <controls:MptButton Content="Open externally" Command="{Binding OpenExternalCommand}" IsVisible="{Binding CanOpenExternal}" />
           </StackPanel>
+          <TextBlock Classes="MptMeta" Text="{Binding RecoveryHint}" IsVisible="{Binding IsRecoveryIdle}" TextWrapping="Wrap" />
+          <TextBlock Text="{Binding RecoveryProgressText}" IsVisible="{Binding IsRecovering}" TextWrapping="Wrap" />
+          <Expander Header="Technical details" IsVisible="{Binding HasSurfaceDetails}" HorizontalAlignment="Stretch">
+            <SelectableTextBlock Classes="MptMeta" Text="{Binding SurfaceDetails}" TextWrapping="Wrap" />
+          </Expander>
         </StackPanel>
       </Border>
 

@@ -138,6 +138,50 @@ public sealed class ShellRecoveryTests
     }
 
     [Fact]
+    public void Surface_load_failure_keeps_diagnostics_in_details_and_exposes_the_next_rung()
+    {
+        using var model = new ExternalSdkToolViewModel("file-transfer", "File transfer", "", "dotnet-surface",
+            "Overview", null, false, [], null, _ => Task.FromResult(""), () => Task.CompletedTask, () => Task.CompletedTask);
+        const string diagnostic = "Method 'CreateSurface' does not have an implementation.";
+        model.ReportSurface("failed", diagnostic);
+        Assert.True(model.IsSurfaceFailed);
+        Assert.Equal("MyPowerTools couldn't load the page for File transfer.", model.SurfaceMessage);
+        Assert.True(model.HasSurfaceDetails);
+        Assert.Equal(diagnostic, model.SurfaceDetails);
+        Assert.Equal("Reload tool", model.RecoveryActionLabel);
+
+        var tracker = new ShellRecoveryTracker();
+        tracker.BeginAttempt("tool:file-transfer:overview", ShellRecoveryStep.Reload);
+        var entry = tracker.RecordFailure("tool:file-transfer:overview");
+        var next = ShellRecoveryPlan.StepFor(ShellFailureKind.SurfaceUnavailable, entry.Attempt);
+        model.ApplyRecoveryPresentation(ShellRecoveryPlan.Present(next, ShellFailureSource.Runner, entry));
+        Assert.Equal("Restart background service", model.RecoveryActionLabel);
+        Assert.Contains("reloaded", model.RecoveryAttemptText);
+        model.BeginRecovery();
+        model.ReportRecoveryProgress("Restarting the background service…");
+        Assert.False(model.IsRecoveryIdle);
+        Assert.Equal("Restarting the background service…", model.RecoveryProgressText);
+        model.EndRecovery();
+        model.ReportSurface("ready");
+        Assert.True(model.IsRecoveryIdle);
+        Assert.False(model.HasSurfaceDetails);
+    }
+
+    [Fact]
+    public void Surface_view_places_diagnostics_only_in_a_collapsed_expander()
+    {
+        var view = System.Xml.Linq.XDocument.Load(Path.Combine(Root, "src", "MyPowerTools.Shell.Avalonia",
+            "Views", "ExternalSdkToolView.axaml"));
+        var details = Assert.Single(view.Descendants().Where(e => (string?)e.Attribute("Text") == "{Binding SurfaceDetails}"));
+        var expander = Assert.Single(details.Ancestors().Where(e => e.Name.LocalName == "Expander"));
+        Assert.False((bool?)expander.Attribute("IsExpanded") ?? false);
+        Assert.Contains(view.Descendants(), e => (string?)e.Attribute("Text") == "{Binding RecoveryAttemptText}");
+        Assert.Contains(view.Descendants(), e => (string?)e.Attribute("Text") == "{Binding RecoveryProgressText}");
+        Assert.Contains(view.Descendants(), e => (string?)e.Attribute("Content") == "{Binding RecoveryActionLabel}"
+            && (string?)e.Attribute("Command") == "{Binding RefreshCommand}" && (string?)e.Attribute("IsEnabled") == "{Binding IsRecoveryIdle}");
+    }
+
+    [Fact]
     public void Shell_views_have_no_literal_retry_buttons_or_unreachable_failure_states()
     {
         var views = Directory.GetFiles(Path.Combine(Root, "src", "MyPowerTools.Shell.Avalonia", "Views"), "*.axaml");

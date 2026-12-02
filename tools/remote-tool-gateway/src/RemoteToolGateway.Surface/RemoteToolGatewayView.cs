@@ -127,7 +127,7 @@ public sealed class RemoteToolGatewayView : UserControl
             Children =
             {
                 new TextBlock { Text = "远程工具访问", FontSize = 24, FontWeight = FontWeight.Bold },
-                Row(_status, Button("刷新", RefreshAsync)),
+                Row(_status, Button("刷新", () => GuardAsync(RefreshAsync))),
                 new TextBlock { Text = "页面跟随工具事件自动更新；手机新发起的操作会立即出现在待确认列表。", TextWrapping = TextWrapping.Wrap, Opacity = 0.7 },
                 listenerCard,
                 pendingCard,
@@ -361,7 +361,7 @@ public sealed class RemoteToolGatewayView : UserControl
         catch (OperationCanceledException) { }
         catch (Exception ex)
         {
-            _status.Text = MyPowerTools.Abstractions.MptLogRedactor.Redact(ex.Message);
+            _vm.ReportFailure(ex, "操作未完成，请刷新网关状态后重试。");
         }
     }
 

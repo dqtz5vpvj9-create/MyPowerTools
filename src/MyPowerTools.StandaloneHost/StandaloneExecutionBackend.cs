@@ -125,7 +125,9 @@ public abstract class StandaloneExecutionBackend : IAsyncDisposable
         var (dataRoot, isPortable) = StandaloneDataRootResolver.Resolve(options, tool.ToolRoot);
         var runtimePaths = RuntimePaths.Create(dataRoot);
         Environment.SetEnvironmentVariable(ServiceManagerAdminClient.DataRootEnvironmentVariable, runtimePaths.Root);
-        Environment.SetEnvironmentVariable("DOTNET_ROLL_FORWARD", "Major");
+        Environment.SetEnvironmentVariable(
+            DotNetRuntimeEnvironment.RollForwardVariableName,
+            DotNetRuntimeEnvironment.DefaultRollForward);
 
         var allowHubAttach = !options.StandaloneOnly && !options.Isolated && !isPortable;
         var serviceUnits = await StandaloneServiceUnitClientFactory.CreateAsync(

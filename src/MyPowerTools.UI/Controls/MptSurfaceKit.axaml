@@ -100,7 +100,6 @@
 
   <!-- Search trigger in the title bar: opens the global command overlay. -->
   <Style Selector="Button.MptSearchTrigger">
-    <Setter Property="Height" Value="{DynamicResource MptSearchTriggerHeight}" />
     <Setter Property="MinHeight" Value="{DynamicResource MptSearchTriggerHeight}" />
     <Setter Property="Padding" Value="{DynamicResource MptSearchTriggerPadding}" />
     <Setter Property="CornerRadius" Value="{DynamicResource MptRadiusControl}" />
@@ -182,7 +181,6 @@
 
   <!-- Filter chips (catalog segments). -->
   <Style Selector="Button.MptFilterChip">
-    <Setter Property="Height" Value="{DynamicResource MptFilterChipHeight}" />
     <Setter Property="MinHeight" Value="{DynamicResource MptFilterChipHeight}" />
     <Setter Property="Padding" Value="{DynamicResource MptFilterChipPadding}" />
     <Setter Property="CornerRadius" Value="{DynamicResource MptRadiusBadge}" />

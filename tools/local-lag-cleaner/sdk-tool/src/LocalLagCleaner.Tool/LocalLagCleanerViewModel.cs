@@ -301,7 +301,7 @@ public sealed class LocalLagCleanerViewModel : MptObservableViewModel, IDisposab
         }
         catch (Exception exception)
         {
-            StatusText = $"扫描失败：{exception.Message}";
+            StatusText = "扫描失败，请查看工具日志。";
             SeverityLabel = "失败";
             SeverityBrush = Brushes.Crimson;
             ActionMessage = "隔离 Runtime 已返回失败，MPT Shell 仍保持运行；检查探针覆盖与工具日志。";
@@ -390,10 +390,10 @@ public sealed class LocalLagCleanerViewModel : MptObservableViewModel, IDisposab
         catch (Exception exception)
         {
             ActionMessage = stage == "plan"
-                ? $"计划生成失败：{exception.Message}"
-                : $"执行被拒绝：{exception.Message}";
+                ? "未能生成清理计划，请重新扫描。"
+                : "清理未完成，请查看工具日志。";
             StatusText = ActionMessage;
-            Log("warning", ActionMessage);
+            Log("warning", exception.Message);
         }
         finally
         {
@@ -451,7 +451,7 @@ public sealed class LocalLagCleanerViewModel : MptObservableViewModel, IDisposab
         }
         catch (Exception exception)
         {
-            StatusText = $"管理员 File 归因失败：{exception.Message}";
+            StatusText = "未能读取文件句柄，请查看工具日志。";
             ActionMessage = "管理员 Broker 未写入结果；现有诊断快照保持不变。";
             Log("error", exception.Message);
         }

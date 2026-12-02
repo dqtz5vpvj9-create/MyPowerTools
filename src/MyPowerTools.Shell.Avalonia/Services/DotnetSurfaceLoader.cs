@@ -432,9 +432,23 @@ internal sealed class DotnetSurfaceLoader
                 return ResolveShared(assemblyName);
             }
 
+            // UI types cross the factory boundary. Prefer the host's contracts even if the
+            // tool ships its own copies, but allow extensions installed only by the tool.
+            if (assemblyName.Name is { } name &&
+                (InFamily(name, "Avalonia") || InFamily(name, "MyPowerTools.UI") ||
+                 InFamily(name, "SkiaSharp")) &&
+                ResolveShared(assemblyName) is { } hostAssembly)
+            {
+                return hostAssembly;
+            }
+
             var path = _resolver?.ResolveAssemblyToPath(assemblyName) ?? Probe(assemblyName.Name);
             return path is null ? null : LoadFromAssemblyPath(path);
         }
+
+        private static bool InFamily(string name, string family) =>
+            name.Equals(family, StringComparison.OrdinalIgnoreCase) ||
+            name.StartsWith(family + ".", StringComparison.OrdinalIgnoreCase);
 
         /// <summary>
         /// A shared contract must be the Shell's own copy. Returning a duplicate loaded from the
@@ -445,19 +459,16 @@ internal sealed class DotnetSurfaceLoader
         private static Assembly? ResolveShared(AssemblyName assemblyName)
         {
             var name = assemblyName.Name!;
-            var loaded = AssemblyLoadContext.Default.Assemblies.FirstOrDefault(assembly =>
-                string.Equals(assembly.GetName().Name, name, StringComparison.OrdinalIgnoreCase));
-
-            if (loaded is null)
+            Assembly loaded;
+            try
             {
-                try
-                {
-                    loaded = AssemblyLoadContext.Default.LoadFromAssemblyName(new AssemblyName(name));
-                }
-                catch
-                {
-                    return null;
-                }
+                var hostName = (AssemblyName)assemblyName.Clone();
+                hostName.Version = null;
+                loaded = Default.LoadFromAssemblyName(hostName);
+            }
+            catch (FileNotFoundException)
+            {
+                return null;
             }
 
             var requestedVersion = assemblyName.Version;

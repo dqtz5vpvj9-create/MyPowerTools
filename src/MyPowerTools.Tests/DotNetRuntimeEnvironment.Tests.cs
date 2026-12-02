@@ -11,6 +11,12 @@ public sealed class DotNetRuntimeEnvironmentTests : IDisposable
         Guid.NewGuid().ToString("N"));
 
     [Fact]
+    public void Default_roll_forward_selects_latest_major()
+    {
+        Assert.Equal("LatestMajor", DotNetRuntimeEnvironment.DefaultRollForward);
+    }
+
+    [Fact]
     public void Private_runtime_wins_when_present_even_if_user_dotnet_root_is_valid()
     {
         var privateRoot = CreateRuntimeLayout(Path.Combine(_root, "install", "Runtime", "dotnet"), "10.0.1");
@@ -121,7 +127,7 @@ public sealed class DotNetRuntimeEnvironmentTests : IDisposable
     }
 
     [Fact]
-    public void Current_process_preserves_valid_dotnet_root_and_sets_roll_forward_major()
+    public void Current_process_preserves_valid_dotnet_root_and_sets_roll_forward_latest_major()
     {
         var installRoot = Path.Combine(_root, "install");
         Directory.CreateDirectory(installRoot);

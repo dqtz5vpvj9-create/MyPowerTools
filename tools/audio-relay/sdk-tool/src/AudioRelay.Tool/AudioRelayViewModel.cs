@@ -71,7 +71,7 @@ public sealed class AudioRelayViewModel : MptObservableViewModel, IDisposable
         }
         catch (Exception exception)
         {
-            StatusText = $"检查失败：{exception.Message}";
+            StatusText = "无法读取 AudioRelay 状态，请刷新重试。";
             ActionMessage = "AudioRelay Runtime 未能读取本机状态。";
             _context.Log(new MptSurfaceLogEntry("error", exception.Message, DateTimeOffset.UtcNow));
         }
@@ -96,7 +96,7 @@ public sealed class AudioRelayViewModel : MptObservableViewModel, IDisposable
 
     private async Task LaunchAsync()
     {
-        await ExecuteActionAsync("audio-relay.launch", "已启动 AudioRelay。请在 AudioRelay 中选择音频源和接收设备。");
+        if (!await ExecuteActionAsync("audio-relay.launch", "已启动 AudioRelay。请在 AudioRelay 中选择音频源和接收设备。")) return;
         try
         {
             if (Volatile.Read(ref _disposed) != 0) return;
@@ -111,27 +111,29 @@ public sealed class AudioRelayViewModel : MptObservableViewModel, IDisposable
         }
     }
 
-    private async Task ExecuteActionAsync(string commandId, string successMessage)
+    private async Task<bool> ExecuteActionAsync(string commandId, string successMessage)
     {
-        if (IsBusy || Volatile.Read(ref _disposed) != 0) return;
+        if (IsBusy || Volatile.Read(ref _disposed) != 0) return false;
         IsBusy = true;
         try
         {
             await ExecutePayloadAsync(commandId);
             ActionMessage = successMessage;
+            return true;
         }
         catch (OperationCanceledException) when (Volatile.Read(ref _disposed) != 0)
         {
         }
         catch (Exception exception)
         {
-            ActionMessage = $"操作失败：{exception.Message}";
+            ActionMessage = "操作未完成，请查看 AudioRelay 工具日志。";
             _context.Log(new MptSurfaceLogEntry("error", exception.Message, DateTimeOffset.UtcNow));
         }
         finally
         {
             IsBusy = false;
         }
+        return false;
     }
 
     private MptAsyncRelayCommand Command(Func<Task> execute, Func<bool> canExecute, string name) =>

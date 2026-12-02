@@ -103,6 +103,7 @@ function Invoke-OpenListProcess {
     $psi = [System.Diagnostics.ProcessStartInfo]::new()
     $psi.FileName = $Executable
     $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
     if ($WorkingDirectory) { $psi.WorkingDirectory = $WorkingDirectory }

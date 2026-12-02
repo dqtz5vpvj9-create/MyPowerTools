@@ -21,7 +21,7 @@ internal sealed class FakeSurfaceHost : IGatewaySurfaceHost
     public Task<JsonObject> ExecuteModuleCommandAsync(string commandId, JsonObject args, CancellationToken cancellationToken)
     {
         if (FailModuleCommand is not null && commandId.EndsWith(FailModuleCommand, StringComparison.Ordinal))
-            throw new InvalidOperationException("模块拒绝了该操作。");
+            throw new InvalidOperationException("Unexpected transport failure at internal endpoint");
         ModuleCommands.Add((commandId, (JsonObject)args.DeepClone()));
         if (ModuleExecutor is not null) return ModuleExecutor(commandId, args);
         if (commandId.EndsWith(".inspect", StringComparison.Ordinal)) return Task.FromResult((JsonObject)InspectPayload.DeepClone());
@@ -304,7 +304,7 @@ public sealed class ControlSurfaceViewModelTests
 
         await viewModel.StartListenerAsync();
 
-        Assert.Equal("模块拒绝了该操作。", viewModel.Status);
+        Assert.Equal("网关操作未完成，请刷新状态后重试。", viewModel.Status);
         Assert.False(viewModel.IsBusy);
     }
 

@@ -213,9 +213,9 @@ internal sealed partial class AssistantView
             _pairPreview.IsVisible = false;
             _previewedPairCode = null;
         }
-        catch (Exception ex)
+        catch (Exception)
         {
-            _pairPreview.Text = ex.Message.Length > 0 ? ex.Message : "添加未完成，请重试或请对方重新分享连接码。";
+            _pairPreview.Text = "添加未完成，请重试或请对方重新分享连接码。";
             _pairPreview.IsVisible = true;
             if (_pairConfirm is not null) _pairConfirm.IsEnabled = code == _previewedPairCode;
         }

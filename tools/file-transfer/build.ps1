@@ -34,9 +34,17 @@ foreach ($item in Get-ChildItem -LiteralPath $template) {
 }
 
 foreach ($project in @('FileTransfer.MyPowerTools', 'FileTransfer.Surface')) {
-    $destination = if ($project.EndsWith('.Surface')) { $surface } else { $staging }
+    $destination = if ($project.EndsWith('.Surface')) { Join-Path $PSScriptRoot 'artifacts/surface-build' } else { $staging }
     & $dotnet build (Join-Path $PSScriptRoot "src/$project/$project.csproj") -c $Configuration --nologo -o $destination "-p:MyPowerToolsRepoRoot=$repo" '-p:StageRepositoryModule=false'
     if ($LASTEXITCODE -ne 0) { throw "Build failed: $project" }
+    if ($project.EndsWith('.Surface')) {
+        # Build output also contains project-reference outputs. Package only the surface itself.
+        foreach ($extension in @('.dll', '.deps.json')) {
+            Copy-Item -LiteralPath (Join-Path $destination ($project + $extension)) -Destination $surface
+        }
+        $symbols = Join-Path $destination ($project + '.pdb')
+        if (Test-Path -LiteralPath $symbols) { Copy-Item -LiteralPath $symbols -Destination $surface }
+    }
 }
 
 # The Shell resolves the Surface through ui/tool.json; fail here instead of shipping a

@@ -101,7 +101,7 @@ internal sealed class AssistantCore : IDisposable
         if (!response.Success)
         {
             var message = response.Error?.Message;
-            throw new InvalidOperationException(string.IsNullOrWhiteSpace(message) ? response.Output : message);
+            throw new TransferCommandException(string.IsNullOrWhiteSpace(message) ? response.Output : message);
         }
         try
         {
@@ -141,7 +141,7 @@ internal sealed class AssistantCore : IDisposable
                 Publish(_snapshot with { Status = "当前文件互传模块还没有会话功能，可以先用高级设置里的经典传输。" });
                 return;
             }
-            Publish(_snapshot with { Status = ex.Message });
+            Publish(_snapshot with { Status = TransferCommandException.UserMessage(ex) });
         }
     }
 
@@ -164,11 +164,11 @@ internal sealed class AssistantCore : IDisposable
             _capabilityMissing = true;
             Publish(_snapshot with { Status = "当前文件互传模块还没有会话功能。" });
         }
-        catch (Exception ex)
+        catch (Exception)
         {
             // A failed sync is not a failed conversation: the cached entries stay readable and the
             // status explains that the network side did not answer.
-            Publish(_snapshot with { Status = "同步失败：" + ex.Message });
+            Publish(_snapshot with { Status = "同步失败，请检查连接后重试。" });
         }
     }
 
@@ -298,11 +298,11 @@ internal sealed class AssistantCore : IDisposable
                 Publish(_snapshot with { Discovery = AssistantDiscoveryState.Unsupported, DiscoveryMessage = "当前文件互传模块还没有设备发现功能。" });
             }
         }
-        catch (Exception ex)
+        catch (Exception)
         {
             // A failure that lands after the picker closed is noise; the user has moved on.
             if (IsCurrentRun(run) && _pickerOpen)
-                Publish(_snapshot with { Discovery = AssistantDiscoveryState.Failed, DiscoveryMessage = "查找设备失败：" + ex.Message });
+                Publish(_snapshot with { Discovery = AssistantDiscoveryState.Failed, DiscoveryMessage = "查找设备失败，请检查网络后重试。" });
         }
         finally
         {
