@@ -198,6 +198,11 @@
       "description": "读取已保存的自动处理记录。"
     },
     {
+      "id": "local-lag-cleaner.report.last",
+      "title": "读取上次诊断报告",
+      "description": "只读返回最近一次已保存的本机卡顿诊断快照，不触发任何采样。"
+    },
+    {
       "id": "local-lag-cleaner.cleanup.pending",
       "title": "读取待执行专清计划",
       "description": "读取尚未过期的单动作处置计划。"

@@ -56,15 +56,18 @@
                      FontSize="12"
                      Classes="secondary" />
         </StackPanel>
-        <StackPanel adaptive:MptAdaptiveLayout.StackBelow="480" Grid.Column="1"
-                    Orientation="Horizontal"
-                    Spacing="10"
-                    VerticalAlignment="Center">
+        <WrapPanel Grid.Column="1"
+                   Orientation="Horizontal"
+                   VerticalAlignment="Center"
+                   HorizontalAlignment="Right"
+                   ItemSpacing="8"
+                   LineSpacing="8">
           <Border Background="{DynamicResource MptBrushCardBackground}"
                   BorderBrush="{Binding SeverityBrush}"
                   BorderThickness="1"
                   CornerRadius="7"
-                  Padding="13,8">
+                  Padding="12,8"
+                  VerticalAlignment="Center">
             <TextBlock Text="{Binding SeverityLabel}"
                        Foreground="{Binding SeverityBrush}"
                        FontWeight="SemiBold" />
@@ -72,22 +75,22 @@
           <Button Content="5 秒快速扫描"
                   Command="{Binding QuickScanCommand}"
                   IsEnabled="{Binding CanInteract}"
-                  Padding="16,9" />
+                  Classes="accent"
+                  Padding="14,8" />
           <Button Content="15 秒深度扫描"
                   Command="{Binding DeepScanCommand}"
                   IsEnabled="{Binding CanInteract}"
-                  Classes="accent"
-                  Padding="16,9" />
+                  Padding="14,8" />
           <Button Content="管理员 File 归因"
                   Command="{Binding ElevatedFileScanCommand}"
                   IsEnabled="{Binding CanInteract}"
-                  Padding="16,9"
+                  Padding="14,8"
                   ToolTip.Tip="触发 Windows UAC，由受控 Broker 只读抽样最多 512 个 PID 4 File 句柄。" />
           <Button Content="取消"
                   Command="{Binding CancelScanCommand}"
                   IsVisible="{Binding IsBusy}"
-                  Padding="16,9" />
-        </StackPanel>
+                  Padding="14,8" />
+        </WrapPanel>
       </Grid>
     </Border>
 

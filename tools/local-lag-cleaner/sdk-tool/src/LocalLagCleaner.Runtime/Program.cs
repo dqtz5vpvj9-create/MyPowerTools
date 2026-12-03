@@ -409,6 +409,7 @@ internal static class LocalLagCleanerRuntime
                     CleanupAction.WindowsSearch,
                     reportsDirectory).ConfigureAwait(false),
             "local-lag-cleaner.care.last" => await ReadLastCareAsync(latestCare).ConfigureAwait(false),
+            "local-lag-cleaner.report.last" => await ReadLastReportAsync(reportsDirectory).ConfigureAwait(false),
             "local-lag-cleaner.cleanup.pending" =>
                 JsonSerializer.SerializeToNode(
                     cleanup.TryReadPendingPlan(),
@@ -436,6 +437,30 @@ internal static class LocalLagCleanerRuntime
         }
         catch (FileNotFoundException) { return new JsonObject(); }
         catch (DirectoryNotFoundException) { return new JsonObject(); }
+    }
+
+    internal static async Task<JsonNode?> ReadLastReportAsync(string reportsDirectory)
+    {
+        var jsonPath = Path.Combine(reportsDirectory, "latest.json");
+        var markdownPath = Path.Combine(reportsDirectory, "latest.md");
+        try
+        {
+            var snapshot = await ReadReportAsync(jsonPath).ConfigureAwait(false);
+            if (snapshot is null)
+            {
+                return new JsonObject();
+            }
+
+            return new JsonObject
+            {
+                ["snapshot"] = JsonSerializer.SerializeToNode(snapshot, LagCleanerJson.Compact),
+                ["jsonReportPath"] = jsonPath,
+                ["markdownReportPath"] = File.Exists(markdownPath) ? markdownPath : ""
+            };
+        }
+        catch (FileNotFoundException) { return new JsonObject(); }
+        catch (DirectoryNotFoundException) { return new JsonObject(); }
+        catch (JsonException) { return new JsonObject(); }
     }
 
     private static async Task<JsonNode?> ScanAsync(

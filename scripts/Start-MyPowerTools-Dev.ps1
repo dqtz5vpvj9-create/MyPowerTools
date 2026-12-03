@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
 Builds and starts the MyPowerTools development overlay on the complete Windows installation.
 
@@ -33,7 +33,36 @@ try {
     # Deployment rule (AGENTS.md "部署铁律"): only build and deploy from a checkout that exactly
     # matches the shared repository. This runs before the desktop-session hand-off as well.
     $null = & (Join-Path $PSScriptRoot 'Assert-DevSourceSynced.ps1')
-    if ((Get-Process -Id $PID).SessionId -eq 0) {
+    $needsDesktopDispatch = (Get-Process -Id $PID).SessionId -eq 0
+    if (-not $needsDesktopDispatch) {
+        try {
+            if (-not ('MptDesktopNameProbe' -as [type])) {
+                Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class MptDesktopNameProbe {
+    [DllImport("user32.dll")] private static extern IntPtr GetThreadDesktop(uint dwThreadId);
+    [DllImport("kernel32.dll")] private static extern uint GetCurrentThreadId();
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern bool GetUserObjectInformation(IntPtr hObj, int nIndex, StringBuilder pvInfo, int nLength, out int lpnLengthNeeded);
+    public static string CurrentDesktopName() {
+        var sb = new StringBuilder(256);
+        int needed;
+        return GetUserObjectInformation(GetThreadDesktop(GetCurrentThreadId()), 2, sb, sb.Capacity * 2, out needed) ? sb.ToString() : "";
+    }
+}
+"@
+            }
+            $desktopName = [MptDesktopNameProbe]::CurrentDesktopName()
+            if (-not [string]::IsNullOrWhiteSpace($desktopName) -and
+                -not [string]::Equals($desktopName, 'Default', [StringComparison]::OrdinalIgnoreCase)) {
+                $needsDesktopDispatch = $true
+            }
+        }
+        catch { }
+    }
+    if ($needsDesktopDispatch) {
         $forwardedParameters = @{}
         foreach ($key in $PSBoundParameters.Keys) { $forwardedParameters[$key] = $PSBoundParameters[$key] }
         & (Join-Path $PSScriptRoot 'Invoke-InteractiveDevUpdate.ps1') -UpdateParameters $forwardedParameters

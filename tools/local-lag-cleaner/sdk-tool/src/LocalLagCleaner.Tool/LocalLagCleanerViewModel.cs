@@ -241,7 +241,49 @@ public sealed class LocalLagCleanerViewModel : MptObservableViewModel, IDisposab
         private set => SetProperty(ref _reportPath, value);
     }
 
-    public Task InitializeAsync() => ScanAsync(deep: false);
+    public Task InitializeAsync() => LoadCachedReportAsync();
+
+    private async Task LoadCachedReportAsync()
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        try
+        {
+            var payload = await ExecutePayloadAsync("local-lag-cleaner.report.last");
+            var snapshotNode = payload?["snapshot"];
+            if (snapshotNode is null)
+            {
+                StatusText = "尚未扫描；为避免在系统卡顿时加重负载，请按需点击「5 秒快速扫描」或「15 秒深度扫描」。";
+                return;
+            }
+
+            var snapshot = snapshotNode.Deserialize<LagDiagnosticSnapshot>(LagCleanerJson.Compact);
+            if (snapshot is null)
+            {
+                StatusText = "尚未扫描；请按需点击「5 秒快速扫描」或「15 秒深度扫描」。";
+                return;
+            }
+
+            _snapshot = snapshot;
+            ReportPath = payload?["markdownReportPath"]?.GetValue<string>() ?? "";
+            ApplySnapshot(snapshot, deep: false);
+            StatusText =
+                $"已载入上次扫描结果（{snapshot.CapturedAtUtc.ToLocalTime():MM-dd HH:mm}；" +
+                $"健康分 {snapshot.HealthScore}，发现 {snapshot.Findings.Count} 项）；按需点击按钮重新扫描。";
+        }
+        catch (OperationCanceledException)
+        {
+            // Ignore cancellation on view unload.
+        }
+        catch (Exception exception)
+        {
+            StatusText = "尚未扫描；请按需点击「5 秒快速扫描」或「15 秒深度扫描」。";
+            Log("warning", $"Cached report load skipped: {exception.Message}");
+        }
+    }
 
     private MptAsyncRelayCommand Command(Func<Task> execute, string name)
     {
