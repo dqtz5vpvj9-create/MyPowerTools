@@ -121,7 +121,7 @@ try {
     [void][IO.Directory]::CreateDirectory($OutputDir)
     if ($PreviousReleasesDir -and $PreviousReleasesDir -ne (Get-Item -LiteralPath $OutputDir).FullName) {
         Get-ChildItem -LiteralPath $PreviousReleasesDir -File |
-            Where-Object { $_.Name -like 'MyPowerTools-*-full.nupkg' -or $_.Name -eq "releases.$Channel.json" } |
+            Where-Object { $_.Name -like 'MyPowerToolsApp-*-full.nupkg' -or $_.Name -eq "releases.$Channel.json" } |
             Copy-Item -Destination $OutputDir -Force
     }
     $githubArgs = @('github', '--repoUrl', 'https://github.com/dqtz5vpvj9-create/MyPowerTools',
@@ -142,7 +142,7 @@ try {
         }
     }
 
-    $packArgs = @('pack', '--packId', 'MyPowerTools', '--packTitle', 'MyPowerTools', '--packAuthors', 'MyPowerTools',
+    $packArgs = @('pack', '--packId', 'MyPowerToolsApp', '--packTitle', 'MyPowerTools', '--packAuthors', 'MyPowerTools',
         '--packVersion', $Version, '--packDir', $stageDir, '--mainExe', 'MyPowerTools.exe',
         '--icon', (Join-Path $repoRoot 'assets\MyPowerTools.ico'), '--channel', $Channel, '--outputDir', $OutputDir,
         '--runtime', 'win-x64', '--delta', 'BestSpeed', '--shortcuts', 'Desktop,StartMenuRoot', '--yes')

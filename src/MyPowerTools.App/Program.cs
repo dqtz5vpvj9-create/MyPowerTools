@@ -61,6 +61,16 @@ internal static class Program
         if (shellProcess is not null)
         {
             TransferForegroundPermission(shellProcess.Id);
+            // Catch immediate startup crashes (e.g., missing runtime or corrupted install)
+            // instead of silently exiting with code 0 and showing no window.
+            if (shellProcess.WaitForExit(1500) && shellProcess.ExitCode != 0)
+            {
+                var crashLog = Path.Combine(ResolveDataRoot(launchArguments), "logs", "shell-startup-crash.log");
+                ShowStartupError(
+                    $"MyPowerTools 主窗口启动失败（退出码 {shellProcess.ExitCode}）。\n\n" +
+                    $"请检查安装目录是否完整，或查看日志：\n{crashLog}");
+                return shellProcess.ExitCode;
+            }
         }
         return 0;
     }

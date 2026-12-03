@@ -59,11 +59,68 @@ internal static class Program
             startupOptions,
             loadHomeTools: opensHome);
         SetMacProcessName();
-        BuildAvaloniaApp().StartWithClassicDesktopLifetime(
-            args,
-            global::Avalonia.Controls.ShutdownMode.OnExplicitShutdown);
-        return 0;
+        try
+        {
+            BuildAvaloniaApp().StartWithClassicDesktopLifetime(
+                args,
+                global::Avalonia.Controls.ShutdownMode.OnExplicitShutdown);
+            return 0;
+        }
+        catch (Exception ex)
+        {
+            ReportFatalStartupError(ex, startupOptions.DataRoot);
+            return 1;
+        }
     }
+
+    private static void ReportFatalStartupError(Exception ex, string? dataRoot)
+    {
+        var logPath = WriteStartupCrashLog(ex, dataRoot);
+        Console.Error.WriteLine($"MyPowerTools Shell failed to start: {ex}");
+        if (OperatingSystem.IsWindows())
+        {
+            var message =
+                "MyPowerTools 主窗口启动失败，无法显示界面。\n\n" +
+                $"错误原因：{ex.GetType().Name}: {ex.Message}\n\n" +
+                $"详细日志已保存到：\n{logPath}";
+            try
+            {
+                _ = MessageBoxW(IntPtr.Zero, message, "MyPowerTools 启动失败", 0x00000010u);
+            }
+            catch
+            {
+                // Best-effort UI notification on fatal startup failure.
+            }
+        }
+    }
+
+    private static string WriteStartupCrashLog(Exception ex, string? dataRoot)
+    {
+        var root = string.IsNullOrWhiteSpace(dataRoot)
+            ? Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "MyPowerTools")
+            : dataRoot;
+        var logDir = Path.Combine(root, "logs");
+        var logPath = Path.Combine(logDir, "shell-startup-crash.log");
+        try
+        {
+            Directory.CreateDirectory(logDir);
+            var entry =
+                $"[{DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss zzz}] Fatal Shell startup error{Environment.NewLine}" +
+                $"{ex}{Environment.NewLine}{Environment.NewLine}";
+            File.AppendAllText(logPath, entry);
+        }
+        catch
+        {
+            // Logging failure must not mask the original error.
+        }
+
+        return logPath;
+    }
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int MessageBoxW(IntPtr hWnd, string text, string caption, uint type);
 
     private static AppBuilder BuildAvaloniaApp()
     {

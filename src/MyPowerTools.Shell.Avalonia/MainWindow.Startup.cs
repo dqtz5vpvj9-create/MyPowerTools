@@ -232,9 +232,11 @@ public sealed partial class MainWindow
         if (Interlocked.Exchange(ref _suppressInitialPresentation, 0) != 0)
         {
             HideForResidentActivation();
-            Opacity = 1;
-            ShowActivated = true;
         }
+        // Always restore full opacity and activation after initial open so a FocusShell
+        // activation racing with --prewarm never leaves the window permanently invisible.
+        Opacity = 1;
+        ShowActivated = true;
 
         ApplyWindowsChrome();
         Dispatcher.UIThread.Post(InitializeWorkspace, DispatcherPriority.Background);

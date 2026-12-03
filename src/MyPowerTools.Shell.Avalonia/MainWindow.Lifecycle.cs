@@ -12,6 +12,7 @@ public sealed partial class MainWindow
 {
     private const int SwHide = 0;
     private const int SwShow = 5;
+    private const int SwRestore = 9;
     private const uint SwpNoSize = 0x0001;
     private const uint SwpNoMove = 0x0002;
     private const uint SwpShowWindow = 0x0040;
@@ -138,6 +139,10 @@ public sealed partial class MainWindow
         }
 
         Interlocked.Exchange(ref _suppressInitialPresentation, 0);
+        // Always undo any prewarm hiding state (Opacity = 0 / ShowActivated = false) so an
+        // activation arriving before OnWindowOpened can never strand the window invisible.
+        Opacity = 1;
+        ShowActivated = true;
         ShowInTaskbar = true;
         if (!IsVisible)
         {
@@ -186,7 +191,14 @@ public sealed partial class MainWindow
             return false;
         }
 
-        _ = ShowWindow(handle, SwShow);
+        if (IsIconic(handle))
+        {
+            _ = ShowWindow(handle, SwRestore);
+        }
+        else
+        {
+            _ = ShowWindow(handle, SwShow);
+        }
         var foregroundSet = SetForegroundWindow(handle);
         _ = BringWindowToTop(handle);
         return foregroundSet;
@@ -334,6 +346,10 @@ public sealed partial class MainWindow
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool ShowWindow(IntPtr windowHandle, int command);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool IsIconic(IntPtr windowHandle);
 
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
