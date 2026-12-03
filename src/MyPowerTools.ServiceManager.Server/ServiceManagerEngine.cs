@@ -176,6 +176,28 @@ public sealed class ServiceManagerEngine : IAsyncDisposable
         throw new KeyNotFoundException($"Service unit '{unitId}' is not registered.");
     }
 
+    private async Task<UnitSupervisor> RequireSupervisorWithReloadAsync(
+        string unitId,
+        CancellationToken cancellationToken)
+    {
+        if (_supervisors.TryGetValue(unitId, out var supervisor))
+        {
+            return supervisor;
+        }
+
+        // A freshly installed or updated unit template in {installRoot}/service-units may not
+        // have been reloaded into memory yet. Sync & reload once before reporting NotFound.
+        await ReloadAsync(cancellationToken);
+        if (_supervisors.TryGetValue(unitId, out supervisor))
+        {
+            return supervisor;
+        }
+
+        throw new KeyNotFoundException($"Service unit '{unitId}' is not registered.");
+    }
+
+    public bool IsEmpty => _supervisors.IsEmpty;
+
     private void EnsureScope(UnitSupervisor supervisor, string? callerToolId)
     {
         if (string.IsNullOrEmpty(callerToolId))
@@ -213,23 +235,33 @@ public sealed class ServiceManagerEngine : IAsyncDisposable
         return supervisor.Snapshot();
     }
 
+    public async Task<ServiceUnitSnapshot> GetSnapshotAsync(
+        string unitId,
+        string? callerToolId = null,
+        CancellationToken cancellationToken = default)
+    {
+        var supervisor = await RequireSupervisorWithReloadAsync(unitId, cancellationToken);
+        EnsureScope(supervisor, callerToolId);
+        return supervisor.Snapshot();
+    }
+
     public async Task<ServiceUnitSnapshot> StartAsync(string unitId, string? callerToolId = null, CancellationToken cancellationToken = default)
     {
-        var supervisor = RequireSupervisor(unitId);
+        var supervisor = await RequireSupervisorWithReloadAsync(unitId, cancellationToken);
         EnsureScope(supervisor, callerToolId);
         return await supervisor.StartAsync(cancellationToken);
     }
 
     public async Task<ServiceUnitSnapshot> StopAsync(string unitId, string? callerToolId = null, CancellationToken cancellationToken = default)
     {
-        var supervisor = RequireSupervisor(unitId);
+        var supervisor = await RequireSupervisorWithReloadAsync(unitId, cancellationToken);
         EnsureScope(supervisor, callerToolId);
         return await supervisor.StopAsync(cancellationToken);
     }
 
     public async Task<ServiceUnitSnapshot> RestartAsync(string unitId, string? callerToolId = null, CancellationToken cancellationToken = default)
     {
-        var supervisor = RequireSupervisor(unitId);
+        var supervisor = await RequireSupervisorWithReloadAsync(unitId, cancellationToken);
         EnsureScope(supervisor, callerToolId);
         return await supervisor.RestartAsync(cancellationToken);
     }

@@ -24,19 +24,24 @@ public sealed class ServiceManagerGrpcService : SM.ServiceManager.ServiceManager
         _lifetime = lifetime;
     }
 
-    public override Task<ListUnitsResponse> ListUnits(ListUnitsRequest request, ServerCallContext context)
+    public override async Task<ListUnitsResponse> ListUnits(ListUnitsRequest request, ServerCallContext context)
     {
+        if (_engine.IsEmpty)
+        {
+            await _engine.ReloadAsync(context.CancellationToken);
+        }
+
         ServiceUnitState? filter = request.State == SM.UnitState.Unspecified ? null : MapToEngine(request.State);
         var units = _engine.List(CallerToolId(context), filter).Select(ToProto).ToList();
-        return Task.FromResult(new ListUnitsResponse { Units = { units } });
+        return new ListUnitsResponse { Units = { units } };
     }
 
-    public override Task<SM.UnitSnapshot> GetUnit(GetUnitRequest request, ServerCallContext context)
+    public override async Task<SM.UnitSnapshot> GetUnit(GetUnitRequest request, ServerCallContext context)
     {
         try
         {
-            var snapshot = _engine.GetSnapshot(request.UnitId, CallerToolId(context));
-            return Task.FromResult(ToProto(snapshot));
+            var snapshot = await _engine.GetSnapshotAsync(request.UnitId, CallerToolId(context), context.CancellationToken);
+            return ToProto(snapshot);
         }
         catch (KeyNotFoundException)
         {

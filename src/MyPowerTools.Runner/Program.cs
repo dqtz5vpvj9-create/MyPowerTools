@@ -61,7 +61,26 @@ if (!guard.OwnsInstance && !once)
 
 var hostControlToken = HostControlAuthTokenStore.GetOrCreateToken(runtimePaths.Root);
 
-using var serviceManagerClient = ServiceManagerAdminClient.ForDefaultEndpoint();
+using var serviceManagerClient = ServiceManagerAdminClient.ForDefaultEndpoint(
+    cancellationToken => ServiceManagerProcessLauncher.EnsureStartedAsync(
+        root,
+        runtimePaths.Root,
+        cancellationToken: cancellationToken));
+if (!once)
+{
+    // Proactively ensure ServiceManager is alive on Runner startup without delaying HostControl bind.
+    _ = Task.Run(async () =>
+    {
+        try
+        {
+            await ServiceManagerProcessLauncher.EnsureStartedAsync(root, runtimePaths.Root);
+        }
+        catch
+        {
+            // On-demand auto-resurrection in ServiceManagerAdminClient remains active for every RPC.
+        }
+    });
+}
 await using var runtime = new MptHostRuntime(
     new PackageReader(),
     platform,

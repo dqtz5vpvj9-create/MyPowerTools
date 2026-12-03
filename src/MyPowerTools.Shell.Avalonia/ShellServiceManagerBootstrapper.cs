@@ -68,7 +68,12 @@ public static class ShellServiceManagerBootstrapper
         TimeSpan timeoutDuration,
         CancellationToken cancellationToken)
     {
-        var endpoint = IpcEndpoint.ServiceManagerDefault(PlatformId.Current());
+        var configured = Environment.GetEnvironmentVariable(ServiceManagerAdminClient.EndpointEnvironmentVariable);
+        var endpoint = string.IsNullOrWhiteSpace(configured)
+            ? IpcEndpoint.ServiceManagerDefault(PlatformId.Current())
+            : new IpcEndpoint(
+                OperatingSystem.IsWindows() ? IpcTransport.NamedPipe : IpcTransport.UnixDomainSocket,
+                configured);
         try
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -163,6 +168,7 @@ public static class ShellServiceManagerBootstrapper
 
     internal static ProcessStartInfo CreateStartInfo(string exePath, string workingDirectory)
     {
+        var dataRoot = ResolveDataRoot();
         var startInfo = new ProcessStartInfo
         {
             FileName = exePath,
@@ -170,14 +176,16 @@ public static class ShellServiceManagerBootstrapper
             UseShellExecute = false,
             CreateNoWindow = true
         };
-        startInfo.Environment[ServiceManagerAdminClient.DataRootEnvironmentVariable] = ResolveDataRoot();
+        startInfo.Environment[ServiceManagerAdminClient.DataRootEnvironmentVariable] = dataRoot;
         startInfo.ArgumentList.Add("--data-root");
-        startInfo.ArgumentList.Add(ResolveDataRoot());
-        var deployRoot = Path.Combine(workingDirectory, "ServiceUnits");
-        if (Directory.Exists(Path.Combine(deployRoot, "units")))
+        startInfo.ArgumentList.Add(dataRoot);
+        startInfo.ArgumentList.Add("--install-root");
+        startInfo.ArgumentList.Add(workingDirectory);
+        var customEndpoint = Environment.GetEnvironmentVariable(ServiceManagerAdminClient.EndpointEnvironmentVariable);
+        if (!string.IsNullOrWhiteSpace(customEndpoint))
         {
-            startInfo.ArgumentList.Add("--deploy-root");
-            startInfo.ArgumentList.Add(deployRoot);
+            startInfo.ArgumentList.Add("--endpoint-address");
+            startInfo.ArgumentList.Add(customEndpoint);
         }
         return startInfo;
     }

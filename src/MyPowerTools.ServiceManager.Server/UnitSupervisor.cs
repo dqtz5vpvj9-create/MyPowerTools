@@ -55,14 +55,21 @@ public sealed class UnitSupervisor : IAsyncDisposable
     public ServiceUnitSnapshot Snapshot()
     {
         var now = DateTimeOffset.UtcNow;
-        TimeSpan? uptime = _startedAt is null ? null : now - _startedAt.Value;
+        var currentProcess = _process;
+        var alive = currentProcess is not null && IsAlive(currentProcess);
+        var state = _state;
+        if (!alive && state is ServiceUnitState.Active)
+        {
+            state = ServiceUnitState.Degraded;
+        }
+        TimeSpan? uptime = alive && _startedAt is not null ? now - _startedAt.Value : null;
         var readiness = ComputeReadiness();
         return new ServiceUnitSnapshot(
             Id: _manifest.Id,
             ToolId: _manifest.ToolId,
             DisplayName: _manifest.DisplayName,
-            State: _state,
-            Pid: _process is { HasExited: false } p ? p.Id : null,
+            State: state,
+            Pid: alive ? currentProcess!.Id : null,
             StartedAt: _startedAt,
             Uptime: uptime,
             Version: "",
@@ -123,14 +130,31 @@ public sealed class UnitSupervisor : IAsyncDisposable
 
     /// <summary>
     /// Launches the unit process if inactive. Idempotent: an already-active unit keeps its PID.
+    /// An explicit Start resets any exhausted crash-restart budget so recovery after a Failed
+    /// state always starts cleanly.
     /// </summary>
     public async Task<ServiceUnitSnapshot> StartAsync(CancellationToken cancellationToken = default)
+    {
+        CancelScheduledRestart();
+        await _gate.WaitAsync(cancellationToken);
+        try
+        {
+            ThrowIfDisposed();
+            return await StartCoreAsync(cancellationToken, resetRestartBudget: true);
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    private async Task<ServiceUnitSnapshot> StartFromScheduledRestartAsync(CancellationToken cancellationToken)
     {
         await _gate.WaitAsync(cancellationToken);
         try
         {
             ThrowIfDisposed();
-            return await StartCoreAsync(cancellationToken);
+            return await StartCoreAsync(cancellationToken, resetRestartBudget: false);
         }
         finally
         {
@@ -159,9 +183,18 @@ public sealed class UnitSupervisor : IAsyncDisposable
 
     public async Task<ServiceUnitSnapshot> RestartAsync(CancellationToken cancellationToken = default)
     {
-        await StopAsync(cancellationToken);
-        _restartCount++;
-        return await StartAsync(cancellationToken);
+        CancelScheduledRestart();
+        await _gate.WaitAsync(cancellationToken);
+        try
+        {
+            ThrowIfDisposed();
+            await StopCoreAsync();
+            return await StartCoreAsync(cancellationToken, resetRestartBudget: true);
+        }
+        finally
+        {
+            _gate.Release();
+        }
     }
 
     /// <summary>
@@ -274,11 +307,25 @@ public sealed class UnitSupervisor : IAsyncDisposable
         return true;
     }
 
-    private async Task<ServiceUnitSnapshot> StartCoreAsync(CancellationToken cancellationToken)
+    private async Task<ServiceUnitSnapshot> StartCoreAsync(
+        CancellationToken cancellationToken,
+        bool resetRestartBudget = false)
     {
-        if (_process is { HasExited: false })
+        if (_process is not null && IsAlive(_process))
         {
             return Snapshot();
+        }
+
+        if (_process is not null)
+        {
+            try { _process.Exited -= OnProcessExited; } catch { }
+            _process = null;
+        }
+
+        if (resetRestartBudget)
+        {
+            _restartCount = 0;
+            _lastError = null;
         }
 
         _stopping = false;
@@ -676,7 +723,7 @@ public sealed class UnitSupervisor : IAsyncDisposable
     private void OnProcessExited(object? sender, EventArgs e)
     {
         var process = sender as Process ?? _process;
-        if (process is null)
+        if (process is null || !ReferenceEquals(process, _process))
         {
             return;
         }
@@ -770,7 +817,7 @@ public sealed class UnitSupervisor : IAsyncDisposable
             }
 
             _restartCount++;
-            await StartAsync(cancellationToken);
+            await StartFromScheduledRestartAsync(cancellationToken);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {

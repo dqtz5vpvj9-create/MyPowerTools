@@ -8,7 +8,9 @@ using MyPowerTools.ServiceManager.Server;
 
 // The ServiceManager is an independent, long-running process: the single execution plane
 // for Service Units. Shell and Runner are clients. A Runner restart never affects units.
-var installRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, ".."));
+var installRoot = GetOption(args, "--install-root") is { Length: > 0 } configuredInstallRoot
+    ? Path.GetFullPath(configuredInstallRoot)
+    : Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, ".."));
 DotNetRuntimeEnvironment.ConfigureCurrentProcess(installRoot);
 var dataRoot = GetOption(args, "--data-root")
     ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MyPowerTools");
@@ -57,7 +59,8 @@ if (!guard.OwnsInstance)
 var stateRoot = Path.Combine(dataRoot, "state");
 Directory.CreateDirectory(stateRoot);
 
-var catalog = new ServiceUnitCatalog(deployRoot);
+var payloadRoot = Path.Combine(installRoot, "service-units");
+var catalog = new ServiceUnitCatalog(deployRoot, payloadRoot, dataRoot, installRoot);
 var eventBus = new UnitEventBus();
 var stateStore = new UnitStateStore(stateRoot);
 var engine = new ServiceManagerEngine(catalog, eventBus, stateStore);

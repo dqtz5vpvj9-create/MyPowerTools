@@ -28,7 +28,15 @@ public static class IpcChannelFactory
     /// </summary>
     public static GrpcChannel ForEndpoint(IpcEndpoint endpoint)
     {
-        return ForEndpoint(endpoint, headerName: null, authToken: null);
+        return ForEndpoint(endpoint, headerName: null, authToken: null, connectTimeout: null);
+    }
+
+    /// <summary>
+    /// Creates an unauthenticated channel for <paramref name="endpoint"/> with a custom connect timeout.
+    /// </summary>
+    public static GrpcChannel ForEndpoint(IpcEndpoint endpoint, TimeSpan connectTimeout)
+    {
+        return ForEndpoint(endpoint, headerName: null, authToken: null, connectTimeout: connectTimeout);
     }
 
     /// <summary>
@@ -37,9 +45,28 @@ public static class IpcChannelFactory
     /// </summary>
     public static GrpcChannel ForEndpoint(IpcEndpoint endpoint, string? headerName, string? authToken)
     {
+        return ForEndpoint(endpoint, headerName, authToken, connectTimeout: null);
+    }
+
+    /// <summary>
+    /// Creates a channel for <paramref name="endpoint"/> with an explicit transport connect timeout.
+    /// When the local IPC endpoint is absent, connect timeout throws <see cref="TimeoutException"/>
+    /// (translated to gRPC <c>Unavailable</c>) instead of cancelling the call token and surfacing
+    /// <c>StatusCode.Cancelled</c>.
+    /// </summary>
+    public static GrpcChannel ForEndpoint(
+        IpcEndpoint endpoint,
+        string? headerName,
+        string? authToken,
+        TimeSpan? connectTimeout)
+    {
+        var effectiveConnectTimeout = connectTimeout is { } t && t > TimeSpan.Zero
+            ? t
+            : TimeSpan.FromSeconds(10);
+
         var handler = new SocketsHttpHandler
         {
-            ConnectTimeout = TimeSpan.FromSeconds(10),
+            ConnectTimeout = effectiveConnectTimeout + TimeSpan.FromSeconds(2),
             ConnectCallback = async (_, cancellationToken) =>
             {
                 if (endpoint.Transport == IpcTransport.NamedPipe)
@@ -47,7 +74,18 @@ public static class IpcChannelFactory
                     var stream = new NamedPipeClientStream(".", endpoint.Address, PipeDirection.InOut, MptNamedPipePolicy.ClientOptions);
                     try
                     {
-                        await stream.ConnectAsync(cancellationToken);
+                        using var connectCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                        connectCts.CancelAfter(effectiveConnectTimeout);
+                        try
+                        {
+                            await stream.ConnectAsync(connectCts.Token);
+                        }
+                        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+                        {
+                            throw new TimeoutException(
+                                $"Timed out connecting to named pipe '{endpoint.Address}' after {effectiveConnectTimeout.TotalMilliseconds:0} ms.");
+                        }
+
                         return stream;
                     }
                     catch
@@ -63,8 +101,17 @@ public static class IpcChannelFactory
                     try
                     {
                         using var connectCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                        connectCts.CancelAfter(TimeSpan.FromSeconds(10));
-                        await socket.ConnectAsync(new UnixDomainSocketEndPoint(endpoint.Address), connectCts.Token);
+                        connectCts.CancelAfter(effectiveConnectTimeout);
+                        try
+                        {
+                            await socket.ConnectAsync(new UnixDomainSocketEndPoint(endpoint.Address), connectCts.Token);
+                        }
+                        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+                        {
+                            throw new TimeoutException(
+                                $"Timed out connecting to unix socket '{endpoint.Address}' after {effectiveConnectTimeout.TotalMilliseconds:0} ms.");
+                        }
+
                         return new NetworkStream(socket, ownsSocket: true);
                     }
                     catch

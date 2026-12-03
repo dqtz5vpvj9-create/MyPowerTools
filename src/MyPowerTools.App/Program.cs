@@ -262,8 +262,13 @@ internal static class Program
     {
         if (IsServiceManagerReachable()) return;
         var executable = ResolveServiceManagerExecutable(root);
-        var deployRoot = Path.Combine(root, "ServiceUnits");
-        if (!File.Exists(executable) || !Directory.Exists(Path.Combine(deployRoot, "units")))
+        if (!File.Exists(executable))
+        {
+            return;
+        }
+        var hasShippedUnits = Directory.Exists(Path.Combine(root, "service-units"));
+        var hasDeployedUnits = Directory.Exists(Path.Combine(dataRoot, "ServiceManager", "units"));
+        if (!hasShippedUnits && !hasDeployedUnits)
         {
             return;
         }
@@ -276,10 +281,11 @@ internal static class Program
                 UseShellExecute = false,
                 CreateNoWindow = true
             };
+            startInfo.Environment["MPT_DATA_ROOT"] = dataRoot;
             startInfo.ArgumentList.Add("--data-root");
             startInfo.ArgumentList.Add(dataRoot);
-            startInfo.ArgumentList.Add("--deploy-root");
-            startInfo.ArgumentList.Add(deployRoot);
+            startInfo.ArgumentList.Add("--install-root");
+            startInfo.ArgumentList.Add(root);
             DotNetRuntimeEnvironment.ConfigureChildProcess(startInfo, root);
             Process.Start(startInfo);
         }
@@ -293,20 +299,25 @@ internal static class Program
     {
         try
         {
+            var customEndpoint = Environment.GetEnvironmentVariable("MPT_SERVICEMANAGER_ENDPOINT");
+            var defaultEndpoint = IpcEndpoint.ServiceManagerDefault(PlatformId.Current());
             if (OperatingSystem.IsWindows())
             {
+                var pipeName = string.IsNullOrWhiteSpace(customEndpoint)
+                    ? defaultEndpoint.Address
+                    : customEndpoint;
                 using var pipe = new NamedPipeClientStream(
                     ".",
-                    "mypewertools.servicemanager.v1",
+                    pipeName,
                     PipeDirection.InOut,
                     PipeOptions.Asynchronous);
                 pipe.Connect(150);
                 return pipe.IsConnected;
             }
 
-            var socketPath = Path.Combine(
-                Path.GetTempPath(),
-                "mypewertools.servicemanager.v1.sock");
+            var socketPath = string.IsNullOrWhiteSpace(customEndpoint)
+                ? defaultEndpoint.Address
+                : customEndpoint;
             if (!File.Exists(socketPath))
             {
                 return false;
