@@ -36,7 +36,7 @@
     "preferred": "inproc",
     "allowInProc": true,
     "inProcRules": {
-      "maxCallMs": 1200000,
+      "maxCallMs": 600000,
       "allowNativeDll": true,
       "allowWindow": false,
       "allowBackgroundThreads": true,

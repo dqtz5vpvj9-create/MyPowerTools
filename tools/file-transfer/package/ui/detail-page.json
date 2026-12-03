@@ -5,5 +5,18 @@
   "kind": "detail-page",
   "layout": {
     "mode": "component"
-  }
+  },
+  "uses": [
+    "MptStatusPill",
+    "MptCommandButton",
+    "MptEmptyState",
+    "MptErrorView",
+    "MptLoadingView"
+  ],
+  "states": [
+    "loading",
+    "ready",
+    "empty",
+    "error"
+  ]
 }

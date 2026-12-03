@@ -560,10 +560,11 @@ function Invoke-ToolBuildPhase {
 
     # Only these audited tools may use the two-worker schedule. An unknown
     # tool could share outputs with either lane, so fall back to fully serial.
-    $independentToolIds = @('adb-forwarder', 'audio-relay', 'doubao-computer-use', 'file-transfer',
-        'paste-image', 'remote-tool-gateway', 'screenshot', 'input-monitor', 'ime-manager',
+    $independentToolIds = @('adb-forwarder', 'audio-relay', 'doubao-computer-use',
+        'paste-image', 'screenshot', 'input-monitor', 'ime-manager',
         'screenease', 'smartbird-thermostat', 'xbrd')
-    $serialToolIds = @('remote-notifications', 'remote-commands', 'local-lag-cleaner', 'nssm-manager')
+    $serialToolIds = @('remote-notifications', 'remote-commands', 'local-lag-cleaner', 'nssm-manager',
+        'file-transfer', 'remote-tool-gateway')
     $unknownTools = @($Tools | Where-Object { $_.Id -notin $independentToolIds -and $_.Id -notin $serialToolIds })
     if ($MaxWorkers -eq 1 -or $unknownTools.Count -gt 0) {
         foreach ($tool in $Tools) {
