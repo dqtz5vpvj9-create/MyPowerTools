@@ -34,12 +34,15 @@
   pwsh scripts/publish-windows.ps1
 .EXAMPLE
   pwsh scripts/publish-windows.ps1 -PortableOnly
+.EXAMPLE
+  pwsh scripts/publish-windows.ps1 -Distribution Velopack -Channel nightly
+  Use publish-windows-velopack.ps1 directly for delta history and GitHub upload options.
 #>
 [CmdletBinding()]
 param(
     [switch]$PortableOnly,
     [switch]$LayoutOnly,
-    [ValidateSet('Full', 'Web', 'All')]
+    [ValidateSet('Full', 'Web', 'All', 'Velopack')]
     [string]$Distribution = 'Full',
     [string]$Version = '',
     [ValidateSet('stable', 'nightly', 'local')]
@@ -85,6 +88,12 @@ if ([string]::IsNullOrWhiteSpace($Channel)) {
 }
 if ($Version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') {
     throw "Invalid release version '$Version'."
+}
+if ($Distribution -eq 'Velopack') {
+    if ($PortableOnly) { throw 'PortableOnly is supported by the Full and Web distributions.' }
+    $velopackChannel = if ($Channel -eq 'nightly') { 'win-nightly' } else { 'win' }
+    & (Join-Path $PSScriptRoot 'publish-windows-velopack.ps1') -Version $Version -Channel $velopackChannel
+    return
 }
 if ([string]::IsNullOrWhiteSpace($OtaHistoryDir)) {
     $OtaHistoryDir = Join-Path $RepoRoot 'ota-history'

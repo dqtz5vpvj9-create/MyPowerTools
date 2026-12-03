@@ -13,13 +13,18 @@ public sealed record OtaDownloadProgress(
     long? TotalBytes,
     int? Percent)
 {
+    private bool PercentageOnly { get; init; }
+
+    internal static OtaDownloadProgress FromPercentage(string file, int percent) =>
+        new(file, 0, null, Math.Clamp(percent, 0, 100)) { PercentageOnly = true };
+
     public double PercentValue => TotalBytes is > 0
         ? Math.Clamp(ReceivedBytes * 100.0 / TotalBytes.Value, 0, 100)
-        : 0;
+        : PercentageOnly ? Percent.GetValueOrDefault() : 0;
 
     public string Text => TotalBytes is > 0
         ? $"{FormatBytes(ReceivedBytes)} / {FormatBytes(TotalBytes.Value)}"
-        : FormatBytes(ReceivedBytes);
+        : PercentageOnly ? $"{Percent}%" : FormatBytes(ReceivedBytes);
 
     private static string FormatBytes(long bytes)
     {
@@ -36,6 +41,20 @@ public sealed partial class ShellWorkspaceController
         string command,
         Action<OtaDownloadProgress>? onProgress = null)
     {
+        if (command is "check" or "apply" or "status" && OperatingSystem.IsWindows()
+            && (Environment.GetEnvironmentVariable("MPT_VELOPACK_FORCE") == "1" || VelopackUpdateService.IsManagedInstall()))
+        {
+            var service = new VelopackUpdateService();
+            using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(command == "apply" ? 30 : 2));
+            return command switch
+            {
+                "check" => await service.CheckAsync(timeout.Token),
+                "apply" => await service.ApplyAsync(onProgress is null ? null :
+                    progress => Dispatcher.UIThread.Post(() => onProgress(progress)), timeout.Token),
+                _ => service.GetStatusJson()
+            };
+        }
+
         var bundleRoot = OperatingSystem.IsMacOS()
             ? OtaUpdaterLocator.FindMacBundleRoot(AppContext.BaseDirectory)
             : null;
@@ -156,6 +175,13 @@ public sealed partial class ShellWorkspaceController
             }
 
             var node = JsonNode.Parse(lastUpdateContent);
+            if (node is JsonObject pending && pending["velopackPending"]?.GetValue<bool>() == true)
+            {
+                var service = new VelopackUpdateService();
+                if (!service.IsVelopackManagedInstall) return;
+                lastUpdateContent = VelopackUpdateService.ConfirmRestart(pending, service.InstalledVersion);
+                VelopackUpdateService.WriteState(lastUpdatePath, lastUpdateContent);
+            }
             var success = node?["success"]?.GetValue<bool>() ?? false;
             var toVersion = node?["toVersion"]?.GetValue<string>();
             var healthOk = node?["health"]?["ok"]?.GetValue<bool>() ?? false;

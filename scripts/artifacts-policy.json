@@ -201,6 +201,20 @@
       "retention": { "mode": "count", "keep": 1 }
     },
     {
+      "path": "release/velopack",
+      "class": "output",
+      "producer": "scripts/publish-windows-velopack.ps1",
+      "purpose": "Velopack installers, update packages, checksums and channel feeds.",
+      "retention": { "mode": "count", "keep": 1 }
+    },
+    {
+      "path": "release/velopack-stage",
+      "class": "scratch",
+      "producer": "scripts/publish-windows-velopack.ps1",
+      "purpose": "Filtered Windows layout used as the Velopack pack input.",
+      "retention": { "mode": "age", "maxAgeDays": 7 }
+    },
+    {
       "path": "release/win-x64-core",
       "class": "output",
       "producer": "scripts/publish-windows.ps1 -Distribution Web",

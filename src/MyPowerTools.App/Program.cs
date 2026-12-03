@@ -23,6 +23,11 @@ internal static class Program
     [STAThread]
     public static int Main(string[] args)
     {
+        if (OperatingSystem.IsWindows())
+        {
+            VelopackLifecycleHooks.Run();
+        }
+
         var launchArguments = NormalizeActivationArguments(args);
         var toolActivation = ToolActivationProtocol.Parse(launchArguments);
         if (CanUseFastActivation(launchArguments, toolActivation) &&
