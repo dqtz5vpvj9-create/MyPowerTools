@@ -103,15 +103,93 @@ try {
         Remove-Item -LiteralPath $stage.FullName -Recurse -Force
     }
     $copyArgs = @($LayoutDir, $stageDir, '/E', '/XJ', '/R:1', '/W:1', '/NFL', '/NDL', '/NP', '/NJH', '/NJS',
-        '/XF', '*.pdb', 'dev-update.manifest.json', 'unins*.*', '*.iss', '*.issig')
+        '/XF', '*.pdb', '*.dbg', '*.xml', '*.so', '*.dylib', '*.a', 'dev-update.manifest.json', 'unins*.*', '*.iss', '*.issig')
+    $excludedDirs = [Collections.Generic.List[string]]::new()
+    # App\ is only a temporary launcher staging folder; root MyPowerTools.exe is the real entry point.
+    $excludedDirs.Add((Join-Path $LayoutDir 'App'))
     if (!$IncludeRuntimes) {
-        $copyArgs += '/XD'
         foreach ($relative in 'Runtime\dotnet', 'Runtimes\Doubao', 'Runtimes\SmartBird', 'Runtimes\Python312') {
-            $copyArgs += Join-Path $LayoutDir $relative
+            $excludedDirs.Add((Join-Path $LayoutDir $relative))
         }
+    }
+    if ($excludedDirs.Count -gt 0) {
+        $copyArgs += '/XD'
+        $copyArgs += $excludedDirs.ToArray()
     }
     & robocopy @copyArgs | Out-Host
     if ($LASTEXITCODE -ge 8) { throw "Staging layout failed (robocopy $LASTEXITCODE)." }
+
+    # Enforce win-x64 release hygiene: strip non-Windows Avalonia/platform binaries and non-win-x64 native RIDs.
+    $pruneFiles = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($name in @(
+        'Avalonia.X11.dll', 'Avalonia.FreeDesktop.dll', 'Avalonia.FreeDesktop.AtSpi.dll',
+        'Tmds.DBus.Protocol.dll', 'Avalonia.Native.dll', 'Avalonia.Metal.dll', 'Avalonia.Vulkan.dll',
+        'Avalonia.DesignerSupport.dll', 'Avalonia.Remote.Protocol.dll',
+        'MyPowerTools.Platform.Linux.dll', 'MyPowerTools.Platform.Mac.dll'
+    )) { [void]$pruneFiles.Add($name) }
+    $prunedNames = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($file in Get-ChildItem -LiteralPath $stageDir -Recurse -File -ErrorAction SilentlyContinue) {
+        if ($pruneFiles.Contains($file.Name)) {
+            [void]$prunedNames.Add($file.Name)
+            Remove-Item -LiteralPath $file.FullName -Force -ErrorAction SilentlyContinue
+        }
+    }
+    $allowedRids = @('win', 'win-x64', 'win10-x64', 'win81-x64', 'win8-x64', 'win7-x64')
+    foreach ($runtimesDir in Get-ChildItem -LiteralPath $stageDir -Recurse -Directory -Filter 'runtimes' -ErrorAction SilentlyContinue) {
+        # Skip the top-level product Runtimes\ folder (Python/Doubao/SmartBird); only prune .NET RID folders.
+        if ([string]::Equals($runtimesDir.Parent.FullName.TrimEnd('\'), $stageDir.TrimEnd('\'), [StringComparison]::OrdinalIgnoreCase)) {
+            continue
+        }
+        foreach ($ridDir in Get-ChildItem -LiteralPath $runtimesDir.FullName -Directory -ErrorAction SilentlyContinue) {
+            if ($allowedRids -notcontains $ridDir.Name.ToLowerInvariant()) {
+                foreach ($nf in Get-ChildItem -LiteralPath $ridDir.FullName -Recurse -File -ErrorAction SilentlyContinue) {
+                    [void]$prunedNames.Add($nf.Name)
+                }
+                Remove-Item -LiteralPath $ridDir.FullName -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
+    if ($prunedNames.Count -gt 0) {
+        foreach ($deps in Get-ChildItem -LiteralPath $stageDir -Recurse -Filter '*.deps.json' -File -ErrorAction SilentlyContinue) {
+            try {
+                $doc = Get-Content -LiteralPath $deps.FullName -Raw -Encoding UTF8 | ConvertFrom-Json -AsHashtable
+                $changed = $false
+                if ($doc -and $doc.ContainsKey('targets') -and $doc['targets'] -is [hashtable]) {
+                    foreach ($tk in @($doc['targets'].Keys)) {
+                        $tmap = $doc['targets'][$tk]
+                        if ($tmap -isnot [hashtable]) { continue }
+                        foreach ($lk in @($tmap.Keys)) {
+                            $lib = $tmap[$lk]
+                            if ($lib -isnot [hashtable]) { continue }
+                            foreach ($sec in @('runtime', 'native', 'runtimeTargets')) {
+                                if ($lib.ContainsKey($sec) -and $lib[$sec] -is [hashtable]) {
+                                    foreach ($ak in @($lib[$sec].Keys)) {
+                                        if ($prunedNames.Contains([IO.Path]::GetFileName($ak))) {
+                                            $lib[$sec].Remove($ak)
+                                            $changed = $true
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if ($changed) {
+                    $doc | ConvertTo-Json -Depth 16 | Set-Content -LiteralPath $deps.FullName -Encoding UTF8
+                }
+            } catch {}
+        }
+    }
+
+    # Verify zero debug symbols or foreign native libraries survived into the package stage.
+    $strayForeign = @(Get-ChildItem -LiteralPath $stageDir -Recurse -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.Extension.ToLowerInvariant() -in @('.pdb', '.so', '.dylib', '.a') })
+    if ($strayForeign.Count -gt 0) {
+        throw "Velopack stage hygiene failed: found $($strayForeign.Count) forbidden symbol/foreign native file(s), e.g. $($strayForeign[0].FullName)"
+    }
+    $stageBytes = (Get-ChildItem -LiteralPath $stageDir -Recurse -File -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum
+    Write-Host ("Velopack stage verified clean: {0:N2} MB uncompressed" -f ($stageBytes / 1MB))
+
     foreach ($file in 'MyPowerTools.exe', 'Shell\MyPowerTools.Shell.Avalonia.exe',
         'Runner\MyPowerTools.Runner.exe', 'ServiceManager\MyPowerTools.ServiceManager.exe') {
         if (!(Test-Path -LiteralPath (Join-Path $stageDir $file) -PathType Leaf)) { throw "Missing staged file: $file" }

@@ -390,6 +390,7 @@ $shellReadyToRun = -not $isWebDistribution
 Invoke-Native -FilePath 'dotnet' -ArgumentList @('publish', 'src\MyPowerTools.Shell.Avalonia\MyPowerTools.Shell.Avalonia.csproj', '-c', 'Release', '-r', 'win-x64', '--self-contained', 'false', "-p:PublishReadyToRun=$($shellReadyToRun.ToString().ToLowerInvariant())", "-p:PublishReadyToRunComposite=$($shellReadyToRun.ToString().ToLowerInvariant())", '-p:DebugType=None', '-p:DebugSymbols=false', '-o', (Join-Path $PublishRoot 'Shell'))
 Remove-NonWindowsAvaloniaArtifacts -RootPath (Join-Path $PublishRoot 'Shell') -TargetRid 'win-x64'
 Invoke-Native -FilePath 'dotnet' -ArgumentList @('publish', 'src\MyPowerTools.Cli\MyPowerTools.Cli.csproj', '-c', 'Release', '-r', 'win-x64', '--self-contained', 'false', '-p:DebugType=None', '-p:DebugSymbols=false', '-o', (Join-Path $PublishRoot 'Cli'))
+Remove-NonWindowsAvaloniaArtifacts -RootPath (Join-Path $PublishRoot 'Cli') -TargetRid 'win-x64'
 # Reuse the published CLI without another restore/build or an assembled private runtime.
 Invoke-Native -FilePath 'dotnet' -ArgumentList @(
     (Join-Path $PublishRoot 'Cli\MyPowerTools.Cli.dll'),
@@ -398,6 +399,7 @@ Invoke-Native -FilePath 'dotnet' -ArgumentList @('publish', 'src\MyPowerTools.El
 Invoke-Native -FilePath 'pwsh.exe' -ArgumentList @('-NoLogo', '-NoProfile', '-NonInteractive', '-File', (Join-Path $PSScriptRoot 'validate-elevated-broker.ps1'), '-BrokerDirectory', (Join-Path $PublishRoot 'Broker'))
 Invoke-Native -FilePath 'dotnet' -ArgumentList @('publish', 'src\MyPowerTools.InputRemapHost\MyPowerTools.InputRemapHost.csproj', '-c', 'Release', '-r', 'win-x64', '--self-contained', 'false', '-p:PublishAot=false', '-p:PublishSingleFile=true', '-p:DebugType=None', '-p:DebugSymbols=false', '-o', (Join-Path $PublishRoot 'InputRemap'))
 Invoke-Native -FilePath 'dotnet' -ArgumentList @('publish', 'src\MyPowerTools.ServiceManager\MyPowerTools.ServiceManager.csproj', '-c', 'Release', '-r', 'win-x64', '--self-contained', 'false', '-p:DebugType=None', '-p:DebugSymbols=false', '-o', (Join-Path $PublishRoot 'ServiceManager'))
+Remove-NonWindowsAvaloniaArtifacts -RootPath (Join-Path $PublishRoot 'ServiceManager') -TargetRid 'win-x64'
 
 $toolBuildManifestPath = Join-Path $RepoRoot 'artifacts\tool-package-build\source-manifest.json'
 if (-not (Test-Path -LiteralPath $toolBuildManifestPath -PathType Leaf)) {
