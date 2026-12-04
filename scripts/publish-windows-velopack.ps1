@@ -230,6 +230,37 @@ try {
 
     & $vpkCommand @vpkPrefix @packArgs | Out-Host
     if ($LASTEXITCODE -ne 0) { throw "vpk pack failed ($LASTEXITCODE)." }
+
+    # Wrap Velopack's Setup.exe with a lightweight pre-install cleaner so double-clicking
+    # Setup.exe over a running multi-process install cleanly stops ServiceManager, Runner,
+    # Shell, and all service units instead of failing with "Unable to remove existing directory".
+    $setupFileName = if ($Channel -eq 'win') { 'MyPowerToolsApp-win-Setup.exe' } else { "MyPowerToolsApp-$Channel-Setup.exe" }
+    $setupPath = Join-Path $OutputDir $setupFileName
+    $wrapperIss = Join-Path $repoRoot 'installer\MyPowerTools.VelopackSetup.iss'
+    $iscc = @(
+        "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+        "$env:ProgramFiles\Inno Setup 6\ISCC.exe",
+        "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
+    ) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+    if ((Test-Path -LiteralPath $setupPath -PathType Leaf) -and (Test-Path -LiteralPath $wrapperIss -PathType Leaf)) {
+        if (-not $iscc) {
+            throw "Inno Setup 6 (ISCC.exe) is required to build the self-cleaning Velopack Setup wrapper."
+        }
+        $rawSetupPath = Join-Path $stageDir 'MyPowerToolsApp-win-Setup.raw.exe'
+        Move-Item -LiteralPath $setupPath -Destination $rawSetupPath -Force
+        try {
+            $baseName = [IO.Path]::GetFileNameWithoutExtension($setupFileName)
+            & $iscc /Q "/DMyAppVersion=$Version" "/DVelopackSetupPath=$rawSetupPath" "/DOutputDir=$OutputDir" "/DOutputBaseFilename=$baseName" $wrapperIss | Out-Host
+            if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $setupPath -PathType Leaf)) {
+                throw "Failed to build self-cleaning Velopack Setup wrapper (ISCC exit $LASTEXITCODE)."
+            }
+            Write-Host "Wrapped $setupFileName with multi-process pre-install cleaner."
+        }
+        finally {
+            Remove-Item -LiteralPath $rawSetupPath -Force -ErrorAction SilentlyContinue
+        }
+    }
+
     # The build manifest identifies this pack's files even when history shares the directory.
     $assetsFile = Get-Item -LiteralPath (Join-Path $OutputDir "assets.$Channel.json")
     $legacyFeed = if ($Channel -eq 'win') { 'RELEASES' } else { "RELEASES-$Channel" }
