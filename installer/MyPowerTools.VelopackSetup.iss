@@ -2,7 +2,7 @@
   #define MyAppVersion "0.3.26"
 #endif
 #ifndef VelopackSetupPath
-  #define VelopackSetupPath "..\artifacts\release\velopack-stage-raw\MyPowerToolsApp-win-Setup.raw.exe"
+  #define VelopackSetupPath "..\artifacts\release\velopack-stage\MyPowerToolsApp-win-Setup.raw.exe"
 #endif
 #ifndef OutputDir
   #define OutputDir "..\artifacts\release\velopack"
@@ -36,71 +36,66 @@ VersionInfoVersion={#MyAppVersion}.0
 VersionInfoProductVersion={#MyAppVersion}
 
 [Files]
+Source: "clean-velopack-locks.ps1"; DestDir: "{tmp}"; Flags: dontcopy
 Source: "{#VelopackSetupPath}"; DestDir: "{tmp}"; Flags: dontcopy
 
 [Code]
-procedure StopProcessesUnderRoot(const Root: String);
+function ReadUtf8Report(const Path: String): String;
 var
-  Locator, Service, Items, Item: Variant;
-  Index, Count, ResultCode: Integer;
-  Prefix, Path, ProcessIds: String;
+  AnsiText: AnsiString;
 begin
-  if not DirExists(Root) then
-    exit;
-  Prefix := AddBackslash(RemoveBackslashUnlessRoot(Root));
-  ProcessIds := '';
-  try
-    Locator := CreateOleObject('WbemScripting.SWbemLocator');
-    Service := Locator.ConnectServer('.', 'root\CIMV2');
-    Items := Service.ExecQuery('SELECT ProcessId, ExecutablePath FROM Win32_Process');
-    Count := Items.Count;
-    for Index := 0 to Count - 1 do
-    begin
-      Item := Items.ItemIndex(Index);
-      if VarIsNull(Item.ExecutablePath) or VarIsEmpty(Item.ExecutablePath) then
-        continue;
-      Path := Item.ExecutablePath;
-      if (Length(Path) > Length(Prefix)) and
-         (CompareText(Copy(Path, 1, Length(Prefix)), Prefix) = 0) and
-         (CompareText(ExtractFileName(Path), 'Update.exe') <> 0) then
-        ProcessIds := ProcessIds + ' /PID ' + IntToStr(Item.ProcessId);
-    end;
-  except
-    Log('WMI process enumeration failed: ' + GetExceptionMessage);
-  end;
-  if ProcessIds <> '' then
-    Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /T' + ProcessIds, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Result := '';
+  if FileExists(Path) and LoadStringFromFile(Path, AnsiText) then
+    Result := UTF8Decode(AnsiText);
 end;
 
-procedure StopAllExistingMyPowerToolsProcesses;
+function CleanExistingVelopackDirectory(SilentMode: Boolean): Boolean;
 var
-  ResultCode: Integer;
+  CleanerScript: String;
+  ReportPath: String;
   VelopackRoot: String;
-  LegacyRoot: String;
+  Params: String;
+  ResultCode: Integer;
+  Details: String;
 begin
+  Result := True;
   VelopackRoot := ExpandConstant('{localappdata}\MyPowerToolsApp');
-  LegacyRoot := ExpandConstant('{localappdata}\Programs\MyPowerTools');
+  ExtractTemporaryFile('clean-velopack-locks.ps1');
+  CleanerScript := ExpandConstant('{tmp}\clean-velopack-locks.ps1');
+  ReportPath := ExpandConstant('{tmp}\mpt-lock-report.txt');
+  Params := '-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + CleanerScript +
+    '" -TargetRoot "' + VelopackRoot + '" -ReportPath "' + ReportPath + '"';
 
-  { Phase 1: stop supervisors FIRST so they cannot respawn Shell or service units. }
-  Exec(ExpandConstant('{sys}\schtasks.exe'), '/End /TN "\MyPowerTools WinSpace Shift"', '',
-    SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Exec(ExpandConstant('{sys}\taskkill.exe'),
-    '/F /T /IM "MyPowerTools.ServiceManager.exe" /IM "MyPowerTools.Runner.exe"',
-    '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Sleep(250);
+  while True do
+  begin
+    if not Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+      Params, ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+    begin
+      Log('Failed to run clean-velopack-locks.ps1');
+      exit;
+    end;
 
-  { Phase 2: stop UI hosts and every known service unit binary. }
-  Exec(ExpandConstant('{sys}\taskkill.exe'),
-    '/F /T /IM "MyPowerTools.Shell.Avalonia.exe" /IM "MyPowerTools.WebToolHost.exe" /IM "MyPowerTools.exe" /IM "ScreenEase.Service.exe" /IM "AdbForwarder.Service.exe" /IM "RemoteNotifications.Service.exe" /IM "DoubaoAgent.Controller.Service.exe" /IM "Xbrd.CodexQuota.Service.exe" /IM "Xbrd.Mem.Service.exe"',
-    '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    if ResultCode = 0 then
+      exit;
 
-  { Phase 3: sweep any remaining process whose image lives under the Velopack install root. }
-  StopProcessesUnderRoot(VelopackRoot);
-  Sleep(400);
-  { Final sweep in case a child was mid-spawn during Phase 1. }
-  StopProcessesUnderRoot(VelopackRoot);
-  if DirExists(LegacyRoot) then
-    Log('Legacy install directory also detected at ' + LegacyRoot);
+    Details := ReadUtf8Report(ReportPath);
+    if Details = '' then
+      Details := '安装目录 ' + VelopackRoot + ' 仍被其他进程占用。';
+
+    if SilentMode then
+    begin
+      Log('Cleaner failed (exit ' + IntToStr(ResultCode) + '): ' + Details);
+      Result := False;
+      exit;
+    end;
+
+    if MsgBox('检测到旧版安装目录仍被占用，暂时无法覆盖：' + #13#10#13#10 + Details + #13#10#13#10 +
+      '点击“重试”可再次自动清理并继续安装，点击“取消”退出安装。', mbError, MB_RETRYCANCEL) <> IDRETRY then
+    begin
+      Result := False;
+      exit;
+    end;
+  end;
 end;
 
 function InitializeSetup(): Boolean;
@@ -112,11 +107,6 @@ var
   Param: String;
   SilentMode: Boolean;
 begin
-  StopAllExistingMyPowerToolsProcesses;
-
-  ExtractTemporaryFile('MyPowerToolsApp-win-Setup.raw.exe');
-  ExtractedSetup := ExpandConstant('{tmp}\MyPowerToolsApp-win-Setup.raw.exe');
-
   PassThroughArgs := '';
   SilentMode := False;
   for I := 1 to ParamCount do
@@ -134,6 +124,15 @@ begin
     else if Pos('--', Param) = 1 then
       PassThroughArgs := PassThroughArgs + ' ' + Param;
   end;
+
+  if not CleanExistingVelopackDirectory(SilentMode) then
+  begin
+    Result := False;
+    exit;
+  end;
+
+  ExtractTemporaryFile('MyPowerToolsApp-win-Setup.raw.exe');
+  ExtractedSetup := ExpandConstant('{tmp}\MyPowerToolsApp-win-Setup.raw.exe');
 
   if not Exec(ExtractedSetup, Trim(PassThroughArgs), ExpandConstant('{tmp}'), SW_SHOWNORMAL, ewWaitUntilTerminated, ResultCode) then
   begin
