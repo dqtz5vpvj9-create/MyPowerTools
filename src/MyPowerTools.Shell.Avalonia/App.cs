@@ -251,6 +251,25 @@ public sealed class App : Application
             using var services = ServiceManagerAdminClient.ForDefaultEndpoint();
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeout.CancelAfter(BackgroundShutdownTimeout);
+            try
+            {
+                var listed = await services.ListUnitsAsync(cancellationToken: timeout.Token);
+                var stopTasks = listed.Units
+                    .Where(static u => u.State is MyPowerTools.Protocol.ServiceManager.V1.UnitState.Active
+                        or MyPowerTools.Protocol.ServiceManager.V1.UnitState.Activating
+                        or MyPowerTools.Protocol.ServiceManager.V1.UnitState.Degraded)
+                    .Select(u => services.StopAsync(u.UnitId, timeout.Token))
+                    .ToArray();
+                if (stopTasks.Length > 0)
+                {
+                    await Task.WhenAll(stopTasks);
+                }
+            }
+            catch
+            {
+                // Continue with ServiceManager shutdown even if a unit already exited.
+            }
+
             await services.ShutdownAsync(timeout.Token);
         }
         catch (Exception ex)

@@ -17,12 +17,27 @@ internal static class VelopackLifecycleHooks
 
     private static void StopRunningProcessesUnderInstallRoot()
     {
-        var stopped = new List<Process>();
         var timer = Stopwatch.StartNew();
+        // The launcher lives at the payload root, including in Velopack's current directory.
+        var root = AppContext.BaseDirectory;
+
+        // Phase 1: terminate supervisors (Runner, ServiceManager) FIRST so they cannot respawn
+        // Shell or service-unit children while Velopack tears down the directory.
+        StopMatchingProcesses(root, supervisorsOnly: true, timer, budgetMs: 3000);
+
+        // Phase 2: terminate all remaining UI hosts and service-unit processes under install root.
+        StopMatchingProcesses(root, supervisorsOnly: false, timer, budgetMs: 6000);
+
+        // Phase 3: final sweep in case a child was mid-spawn during Phase 1.
+        StopMatchingProcesses(root, supervisorsOnly: false, timer, budgetMs: 8000);
+    }
+
+    private static void StopMatchingProcesses(string root, bool supervisorsOnly, Stopwatch timer, long budgetMs)
+    {
+        var stopped = new List<Process>();
         try
         {
-            // The launcher lives at the payload root, including in Velopack's current directory.
-            var root = AppContext.BaseDirectory;
+            var candidates = new List<(int Priority, Process Process)>();
             foreach (var process in Process.GetProcesses())
             {
                 try
@@ -31,11 +46,15 @@ internal static class VelopackLifecycleHooks
                     {
                         // Pin the process identity before inspecting its image (PIDs can be reused).
                         _ = process.SafeHandle;
-                        if (ShouldStopProcess(root, process.MainModule?.FileName, process.Id))
+                        var imagePath = process.MainModule?.FileName;
+                        if (ShouldStopProcess(root, imagePath, process.Id))
                         {
-                            process.Kill();
-                            stopped.Add(process);
-                            continue;
+                            var priority = StopOrderPriority(imagePath);
+                            if (!supervisorsOnly || priority == 0)
+                            {
+                                candidates.Add((priority, process));
+                                continue;
+                            }
                         }
                     }
                 }
@@ -46,9 +65,22 @@ internal static class VelopackLifecycleHooks
                 process.Dispose();
             }
 
+            foreach (var (_, process) in candidates.OrderBy(static c => c.Priority))
+            {
+                try
+                {
+                    process.Kill(entireProcessTree: true);
+                }
+                catch (Exception)
+                {
+                    // Process may have exited between enumeration and Kill.
+                }
+                stopped.Add(process);
+            }
+
             foreach (var process in stopped)
             {
-                var remaining = 5000L - timer.ElapsedMilliseconds;
+                var remaining = budgetMs - timer.ElapsedMilliseconds;
                 if (remaining <= 0)
                     break;
                 try
@@ -70,6 +102,23 @@ internal static class VelopackLifecycleHooks
             foreach (var process in stopped)
                 process.Dispose();
         }
+    }
+
+    internal static int StopOrderPriority(string? executable)
+    {
+        if (string.IsNullOrEmpty(executable))
+            return 2;
+
+        var fileName = Path.GetFileName(executable);
+        if (string.Equals(fileName, "MyPowerTools.ServiceManager.exe", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(fileName, "MyPowerTools.Runner.exe", StringComparison.OrdinalIgnoreCase))
+            return 0;
+
+        if (string.Equals(fileName, "MyPowerTools.Shell.Avalonia.exe", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(fileName, "MyPowerTools.WebToolHost.exe", StringComparison.OrdinalIgnoreCase))
+            return 1;
+
+        return 2;
     }
 
     internal static bool ShouldStopProcess(string root, string? executable, int pid)

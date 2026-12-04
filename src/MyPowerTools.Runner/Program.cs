@@ -474,7 +474,28 @@ static async Task<ITrayService?> StartTrayAsync(WebApplication app, string root,
                 {
                     using var smClient = ServiceManagerAdminClient.ForDefaultEndpoint();
                     using var smTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                    smTimeout.CancelAfter(TimeSpan.FromSeconds(3));
+                    smTimeout.CancelAfter(TimeSpan.FromSeconds(5));
+                    // Explicit user Exit must stop supervised service units before shutting down
+                    // ServiceManager so no orphaned *.Service.exe processes stay locking the install folder.
+                    try
+                    {
+                        var listed = await smClient.ListUnitsAsync(cancellationToken: smTimeout.Token);
+                        var stopTasks = listed.Units
+                            .Where(static u => u.State is MyPowerTools.Protocol.ServiceManager.V1.UnitState.Active
+                                or MyPowerTools.Protocol.ServiceManager.V1.UnitState.Activating
+                                or MyPowerTools.Protocol.ServiceManager.V1.UnitState.Degraded)
+                            .Select(u => smClient.StopAsync(u.UnitId, smTimeout.Token))
+                            .ToArray();
+                        if (stopTasks.Length > 0)
+                        {
+                            await Task.WhenAll(stopTasks);
+                        }
+                    }
+                    catch
+                    {
+                        // Continue with ServiceManager shutdown even if a unit already exited.
+                    }
+
                     await smClient.ShutdownAsync(smTimeout.Token);
                 }
                 catch

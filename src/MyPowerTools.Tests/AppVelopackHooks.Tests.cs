@@ -46,6 +46,18 @@ public sealed class AppVelopackHooksTests : IDisposable
     }
 
     [Fact]
+    public void StopOrderTerminatesSupervisorsBeforeUiHostsAndServiceUnits()
+    {
+        var priority = Method<Func<string?, int>>("VelopackLifecycleHooks", "StopOrderPriority");
+
+        Assert.Equal(0, priority(@"C:\App\current\ServiceManager\MyPowerTools.ServiceManager.exe"));
+        Assert.Equal(0, priority(@"C:\App\current\Runner\MyPowerTools.Runner.exe"));
+        Assert.Equal(1, priority(@"C:\App\current\Shell\MyPowerTools.Shell.Avalonia.exe"));
+        Assert.Equal(1, priority(@"C:\App\current\Shell\WebToolHost\MyPowerTools.WebToolHost.exe"));
+        Assert.Equal(2, priority(@"C:\App\current\service-units\screenease.service\bin\ScreenEase.Service.exe"));
+    }
+
+    [Fact]
     public void CleanupOnlyDeletesPayloadMarkerAndToleratesMissingOrInaccessibleMarker()
     {
         const string marker = "dev-update.manifest.json";
