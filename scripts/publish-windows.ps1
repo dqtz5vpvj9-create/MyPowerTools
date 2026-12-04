@@ -174,17 +174,12 @@ function Remove-NonWindowsAvaloniaArtifacts {
         [string]$TargetRid = 'win-x64'
     )
     if (-not (Test-Path -LiteralPath $RootPath -PathType Container)) { return }
-    $pruneFiles = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-    foreach ($name in @(
-        'Avalonia.X11.dll', 'Avalonia.FreeDesktop.dll', 'Avalonia.FreeDesktop.AtSpi.dll',
-        'Tmds.DBus.Protocol.dll', 'Avalonia.Native.dll', 'Avalonia.Metal.dll', 'Avalonia.Vulkan.dll',
-        'Avalonia.DesignerSupport.dll', 'Avalonia.Remote.Protocol.dll',
-        'MyPowerTools.Platform.Linux.dll', 'MyPowerTools.Platform.Mac.dll'
-    )) { [void]$pruneFiles.Add($name) }
+    # Strip debug symbols and foreign native binaries ONLY. Do NOT delete managed .dlls
+    # (Avalonia.Native.dll, Avalonia.X11.dll, etc.) that UsePlatformDetect() references at JIT time.
     $stripExts = @('.pdb', '.xml', '.dbg', '.so', '.dylib', '.a')
     $pruned = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
     foreach ($f in (Get-ChildItem -LiteralPath $RootPath -Recurse -File -ErrorAction SilentlyContinue)) {
-        if ($pruneFiles.Contains($f.Name) -or ($stripExts -contains $f.Extension.ToLowerInvariant())) {
+        if ($stripExts -contains $f.Extension.ToLowerInvariant()) {
             [void]$pruned.Add($f.Name)
             Remove-Item -LiteralPath $f.FullName -Force -ErrorAction SilentlyContinue
         }

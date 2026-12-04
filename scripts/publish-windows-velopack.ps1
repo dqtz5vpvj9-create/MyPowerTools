@@ -119,21 +119,10 @@ try {
     & robocopy @copyArgs | Out-Host
     if ($LASTEXITCODE -ge 8) { throw "Staging layout failed (robocopy $LASTEXITCODE)." }
 
-    # Enforce win-x64 release hygiene: strip non-Windows Avalonia/platform binaries and non-win-x64 native RIDs.
-    $pruneFiles = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-    foreach ($name in @(
-        'Avalonia.X11.dll', 'Avalonia.FreeDesktop.dll', 'Avalonia.FreeDesktop.AtSpi.dll',
-        'Tmds.DBus.Protocol.dll', 'Avalonia.Native.dll', 'Avalonia.Metal.dll', 'Avalonia.Vulkan.dll',
-        'Avalonia.DesignerSupport.dll', 'Avalonia.Remote.Protocol.dll',
-        'MyPowerTools.Platform.Linux.dll', 'MyPowerTools.Platform.Mac.dll'
-    )) { [void]$pruneFiles.Add($name) }
+    # Enforce win-x64 release hygiene: prune ONLY non-win-x64 native RID folders.
+    # NEVER delete managed .dlls (e.g. Avalonia.Native.dll, Avalonia.X11.dll) because
+    # BuildAvaloniaApp().UsePlatformDetect() statically references them at JIT time!
     $prunedNames = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-    foreach ($file in Get-ChildItem -LiteralPath $stageDir -Recurse -File -ErrorAction SilentlyContinue) {
-        if ($pruneFiles.Contains($file.Name)) {
-            [void]$prunedNames.Add($file.Name)
-            Remove-Item -LiteralPath $file.FullName -Force -ErrorAction SilentlyContinue
-        }
-    }
     $allowedRids = @('win', 'win-x64', 'win10-x64', 'win81-x64', 'win8-x64', 'win7-x64')
     foreach ($runtimesDir in Get-ChildItem -LiteralPath $stageDir -Recurse -Directory -Filter 'runtimes' -ErrorAction SilentlyContinue) {
         # Skip the top-level product Runtimes\ folder (Python/Doubao/SmartBird); only prune .NET RID folders.
@@ -161,7 +150,7 @@ try {
                         foreach ($lk in @($tmap.Keys)) {
                             $lib = $tmap[$lk]
                             if ($lib -isnot [hashtable]) { continue }
-                            foreach ($sec in @('runtime', 'native', 'runtimeTargets')) {
+                            foreach ($sec in @('native', 'runtimeTargets')) {
                                 if ($lib.ContainsKey($sec) -and $lib[$sec] -is [hashtable]) {
                                     foreach ($ak in @($lib[$sec].Keys)) {
                                         if ($prunedNames.Contains([IO.Path]::GetFileName($ak))) {
@@ -189,6 +178,13 @@ try {
     }
     $stageBytes = (Get-ChildItem -LiteralPath $stageDir -Recurse -File -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum
     Write-Host ("Velopack stage verified clean: {0:N2} MB uncompressed" -f ($stageBytes / 1MB))
+
+    # Hard startup verification gate: prove Shell BuildAvaloniaApp() loads with ZERO missing assemblies BEFORE packing!
+    $stagedShellDll = Join-Path $stageDir 'Shell\MyPowerTools.Shell.Avalonia.dll'
+    & dotnet $stagedShellDll --verify-startup | Out-Host
+    if ($LASTEXITCODE -ne 0) {
+        throw "Velopack startup gate FAILED: staged Shell crashed during BuildAvaloniaApp() (exit $LASTEXITCODE)."
+    }
 
     foreach ($file in 'MyPowerTools.exe', 'Shell\MyPowerTools.Shell.Avalonia.exe',
         'Runner\MyPowerTools.Runner.exe', 'ServiceManager\MyPowerTools.ServiceManager.exe') {

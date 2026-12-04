@@ -23,6 +23,13 @@ internal static class Program
             return RunHostControlSmokeAsync(args, startupOptions).GetAwaiter().GetResult();
         }
 
+        if (args.Contains("--verify-startup", StringComparer.OrdinalIgnoreCase))
+        {
+            var appBuilder = BuildAvaloniaApp();
+            Console.WriteLine($"MyPowerTools Shell startup verified: {appBuilder.Instance?.GetType().FullName ?? typeof(App).FullName}");
+            return 0;
+        }
+
         var toolActivation = ToolActivationProtocol.Parse(args);
         var prewarmShell = args.Contains("--prewarm", StringComparer.OrdinalIgnoreCase);
         var shutdownShell = args.Contains("--shutdown-shell", StringComparer.OrdinalIgnoreCase);
