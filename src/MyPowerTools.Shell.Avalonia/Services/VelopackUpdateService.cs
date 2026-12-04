@@ -147,6 +147,9 @@ internal sealed class VelopackUpdateService
             WriteState(path, pending);
             try
             {
+                // Gracefully stop supervised service units, ServiceManager, and Runner before
+                // Velopack Update.exe swaps current\ so no background daemon locks the directory.
+                await StopBackgroundHostsForUpdateAsync().ConfigureAwait(false);
                 manager.ApplyUpdatesAndRestart(update);
                 return pending; // Velopack normally exits the process here.
             }
@@ -158,6 +161,50 @@ internal sealed class VelopackUpdateService
             }
         }
         catch (Exception ex) { return Error(ex); }
+    }
+
+    private static async Task StopBackgroundHostsForUpdateAsync()
+    {
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(4));
+            using var services = MyPowerTools.ServiceManager.Client.ServiceManagerAdminClient.ForDefaultEndpoint();
+            try
+            {
+                var listed = await services.ListUnitsAsync(cancellationToken: timeout.Token).ConfigureAwait(false);
+                var stopTasks = listed.Units
+                    .Where(static u => u.State is MyPowerTools.Protocol.ServiceManager.V1.UnitState.Active
+                        or MyPowerTools.Protocol.ServiceManager.V1.UnitState.Activating
+                        or MyPowerTools.Protocol.ServiceManager.V1.UnitState.Degraded)
+                    .Select(u => services.StopAsync(u.UnitId, timeout.Token))
+                    .ToArray();
+                if (stopTasks.Length > 0)
+                {
+                    await Task.WhenAll(stopTasks).ConfigureAwait(false);
+                }
+            }
+            catch
+            {
+                // Best-effort unit stop before shutting down ServiceManager.
+            }
+
+            await services.ShutdownAsync(timeout.Token).ConfigureAwait(false);
+        }
+        catch
+        {
+            // ServiceManager may already be stopped.
+        }
+
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+            using var runner = MyPowerTools.HostControl.HostControlClient.ForDefaultEndpoint();
+            await runner.QuitRunnerAsync(timeout.Token).ConfigureAwait(false);
+        }
+        catch
+        {
+            // Runner may already be stopped.
+        }
     }
 
     internal static string ConfirmRestart(JsonObject pending, string? currentVersion)
