@@ -25,6 +25,7 @@ public sealed class PasteImageViewModel : ToolSurfacePageViewModel, IDisposable
     private readonly IDisposable? _eventSubscription;
     private readonly MptAsyncRelayCommand _uploadCommand;
     private readonly MptAsyncRelayCommand _refreshCommand;
+    private readonly MptAsyncRelayCommand _openSettingsCommand;
     private string _destination = "正在读取…";
     private string _health = "正在检查 Windows OpenSSH…";
     private string _connectionStatus = "检查中";
@@ -46,8 +47,10 @@ public sealed class PasteImageViewModel : ToolSurfacePageViewModel, IDisposable
         _context = context;
         _uploadCommand = new MptAsyncRelayCommand(UploadAsync, () => CanUpload, "PasteImageUpload");
         _refreshCommand = new MptAsyncRelayCommand(RefreshAllAsync, () => !IsBusy, "PasteImageRefresh");
+        _openSettingsCommand = new MptAsyncRelayCommand(OpenSettingsAsync, () => CanOpenSettings, "PasteImageOpenSettings");
         UploadCommand = _uploadCommand;
         RefreshCommand = _refreshCommand;
+        OpenSettingsCommand = _openSettingsCommand;
         _eventSubscription = context.SubscribeEvents?.Invoke(OnSurfaceEvent);
     }
 
@@ -68,6 +71,10 @@ public sealed class PasteImageViewModel : ToolSurfacePageViewModel, IDisposable
     public Func<string, Task>? ClipboardWriter { get; set; }
     public ICommand UploadCommand { get; }
     public ICommand RefreshCommand { get; }
+    public ICommand OpenSettingsCommand { get; }
+
+    /// <summary>The host owns the module settings page; older hosts hide the entry point.</summary>
+    public bool CanOpenSettings => _context.OpenModuleSettingsAsync is not null;
 
     public bool IsBusy
     {
@@ -163,6 +170,25 @@ public sealed class PasteImageViewModel : ToolSurfacePageViewModel, IDisposable
         catch (Exception exception)
         {
             _context.Log(new MptSurfaceLogEntry("error", $"读取 Paste Image 历史失败：{exception.Message}", DateTimeOffset.Now));
+        }
+    }
+
+    private async Task OpenSettingsAsync()
+    {
+        if (_context.OpenModuleSettingsAsync is not { } openSettings)
+        {
+            await RunOnUiAsync(() => SetMessage("!", "当前宿主没有打开设置页的入口。", Error, ErrorSoft)).ConfigureAwait(false);
+            return;
+        }
+
+        try
+        {
+            await openSettings("paste-image").ConfigureAwait(false);
+        }
+        catch (Exception exception)
+        {
+            _context.Log(new MptSurfaceLogEntry("error", $"打开 Paste Image 设置失败：{exception.Message}", DateTimeOffset.Now));
+            await RunOnUiAsync(() => SetMessage("!", $"打开设置失败：{exception.Message}", Error, ErrorSoft)).ConfigureAwait(false);
         }
     }
 

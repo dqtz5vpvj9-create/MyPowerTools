@@ -118,7 +118,11 @@ public sealed class PasteImageProductTests
 
         Assert.Contains("ObservableCollection<UploadHistoryRow>", viewModel, StringComparison.Ordinal);
         Assert.Contains("context.SubscribeEvents?.Invoke(OnSurfaceEvent)", viewModel, StringComparison.Ordinal);
-        Assert.Contains("All tools → Paste Image → Settings", view, StringComparison.Ordinal);
+        Assert.Contains("OpenModuleSettingsAsync", sdk, StringComparison.Ordinal);
+        Assert.Contains("OpenModuleSettingsAsync = moduleId => ShowModuleSettingsPageAsync", shell, StringComparison.Ordinal);
+        Assert.Contains("OpenSettingsCommand", viewModel, StringComparison.Ordinal);
+        Assert.Contains("Content=\"设置\"", view, StringComparison.Ordinal);
+        Assert.Contains("Binding OpenSettingsCommand", view, StringComparison.Ordinal);
         Assert.Contains("未配置远程主机", viewModel, StringComparison.Ordinal);
         Assert.Contains("upload.alert", viewModel, StringComparison.Ordinal);
         Assert.Contains("ItemsSource=\"{Binding History}\"", view, StringComparison.Ordinal);

@@ -85,21 +85,21 @@
     "MyPowerTools.Platform.Abstractions/0.3.0": {
       "type": "package",
       "serviceable": true,
-      "sha512": "sha512-AXy73/4iygia8FvzNiIWnjzULRCg1qcBU5SC7yjE8eRJpBIoCfBB0ar0uOoX1tu2ofL7/UI6Zgcx1lpxgh91Ng==",
+      "sha512": "sha512-DynaRC0WTTV7BbDBKGiAYalaJ6sHKtuhMKB49wBlWet56EGUvYGbnYhKOkv8J2CHCi5b7OqgDHuq208HVfxd8Q==",
       "path": "mypowertools.platform.abstractions/0.3.0",
       "hashPath": "mypowertools.platform.abstractions.0.3.0.nupkg.sha512"
     },
     "MyPowerTools.Protocol/0.2.0": {
       "type": "package",
       "serviceable": true,
-      "sha512": "sha512-5H5+GkDPXgo+rvoFQGtn9lAL4W+8Mpnzx/oMmBt/WXza9b3XC5St/tqkPuVI7lVJXcG1nYIP5vPRl4PY1+tX4w==",
+      "sha512": "sha512-ygCYLpQZtGCvfz9F2UXMBpvLk1gyg6i33I6Az+1Wf1DUVuYwuCtzI7ZIPN0zcHF97u7Xd/swLO1qclF9P9s4vA==",
       "path": "mypowertools.protocol/0.2.0",
       "hashPath": "mypowertools.protocol.0.2.0.nupkg.sha512"
     },
     "MyPowerTools.ToolSdk/0.2.0": {
       "type": "package",
       "serviceable": true,
-      "sha512": "sha512-JjmTxrdp9YbsO/bPmXyzWjax+FzsDRaZ9xAARWpb3PCnfzIXXEKSQNjIYhzMCjai0wX2XzN73Pfa7ATTHMG+2Q==",
+      "sha512": "sha512-yeqWywl5wG8WIdhsHJsTyJOXoedErNKdF5o9MaiqAaYRs8fHr0D/Gffv4+9VuSzzNd96bv5khKtzKS7lAM1yHQ==",
       "path": "mypowertools.toolsdk/0.2.0",
       "hashPath": "mypowertools.toolsdk.0.2.0.nupkg.sha512"
     }

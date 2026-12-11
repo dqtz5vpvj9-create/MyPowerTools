@@ -50,6 +50,12 @@ public sealed record MptAvaloniaSurfaceContext(
     public IMptWebSurfaceService? WebSurfaces { get; init; }
     public Func<string?, Task>? OpenShortcutSettingsAsync { get; init; }
     /// <summary>
+    /// Opens the host's module settings page for a tool, so a surface can correct its own
+    /// configuration without sending the user hunting through the Shell. Hosts that do not
+    /// own a settings page leave this null and surfaces hide the entry point.
+    /// </summary>
+    public Func<string, Task>? OpenModuleSettingsAsync { get; init; }
+    /// <summary>
     /// Executes through the same host command and permission path while preserving a caller-owned
     /// invocation id. Arguments are invocation id, command id, command arguments and cancellation.
     /// Surfaces coordinating remote progress or cancellation require this capability; older hosts

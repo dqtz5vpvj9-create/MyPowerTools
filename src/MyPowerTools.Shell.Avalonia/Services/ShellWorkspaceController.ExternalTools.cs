@@ -236,6 +236,8 @@ public sealed partial class ShellWorkspaceController
             callback => SubscribeSurfaceEvents(descriptor.OwnerModuleId, callback, subscriptionScope))
         {
             OpenShortcutSettingsAsync = owner => OpenShortcutsForToolAsync(owner),
+            OpenModuleSettingsAsync = moduleId => ShowModuleSettingsPageAsync(
+                string.IsNullOrWhiteSpace(moduleId) ? descriptor.OwnerModuleId : moduleId),
             ExecuteCommandWithInvocationAsync = async (invocationId, commandId, args, cancellationToken) =>
             {
                 var result = await ExecuteRuntimeCommandAsync(commandId, args, invocationId, cancellationToken);

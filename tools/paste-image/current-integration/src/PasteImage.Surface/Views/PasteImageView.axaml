@@ -97,7 +97,7 @@
                        FontSize="16"
                        FontWeight="Medium"
                        TextWrapping="Wrap" />
-            <TextBlock Text="SSH 配置中的主机与远端目录，可在 All tools → Paste Image → Settings 中修改"
+            <TextBlock Text="SSH 配置中的主机与远端目录，点击“设置”修改"
                        FontSize="12"
                        Classes="secondary" />
           </StackPanel>
@@ -131,6 +131,10 @@
                             Classes="MptPrimaryButton" />
         <controls:MptButton Content="重新检查"
                             Command="{Binding RefreshCommand}" />
+        <controls:MptButton Content="设置"
+                            Command="{Binding OpenSettingsCommand}"
+                            IsVisible="{Binding CanOpenSettings}"
+                            ToolTip.Tip="修改 SSH 主机、远端目录和上传后快捷键" />
       </StackPanel>
 
       <ProgressBar IsIndeterminate="True"
@@ -226,7 +230,7 @@
         </Border>
       </Grid>
 
-      <TextBlock Text="远端主机、目录、上传超时和上传后的粘贴快捷键（默认 Ctrl+Shift+V）可在 All tools → Paste Image → Settings 中修改。"
+      <TextBlock Text="远端主机、目录、上传超时和上传后的粘贴快捷键（默认 Ctrl+Shift+V）点击“设置”即可修改。"
                  Classes="secondary" />
     </StackPanel>
   </Border>

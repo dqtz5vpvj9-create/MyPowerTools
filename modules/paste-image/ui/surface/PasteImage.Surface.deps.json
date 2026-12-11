@@ -204,28 +204,28 @@
     "MyPowerTools.AvaloniaSdk/0.3.0": {
       "type": "package",
       "serviceable": true,
-      "sha512": "sha512-D3e1szZGs4B/uWOyprSBwC8C6RaCCOAvKbiYmw7/VNvAKTfdGPdTJl9prOa0HlJc30FA8UqG5uxORAToQBjOGA==",
+      "sha512": "sha512-1AExVBWk7DeEZ9LRfJAXG0ZEMvsc+BETAVt15IImGYi+TU5bk17mXiMf6Tz0qfDZ7tNEeT8VPB89cRtZGU7VkQ==",
       "path": "mypowertools.avaloniasdk/0.3.0",
       "hashPath": "mypowertools.avaloniasdk.0.3.0.nupkg.sha512"
     },
     "MyPowerTools.ToolSdk/0.2.0": {
       "type": "package",
       "serviceable": true,
-      "sha512": "sha512-7DekB8e6kurDMIcLNrbjayv+w2MX3IEV1KTu1cYyGYZM1A6LqMmK/BK9otQrp8fvXkliihdznEPmqNVBCRjpkA==",
+      "sha512": "sha512-yeqWywl5wG8WIdhsHJsTyJOXoedErNKdF5o9MaiqAaYRs8fHr0D/Gffv4+9VuSzzNd96bv5khKtzKS7lAM1yHQ==",
       "path": "mypowertools.toolsdk/0.2.0",
       "hashPath": "mypowertools.toolsdk.0.2.0.nupkg.sha512"
     },
     "MyPowerTools.UI/0.2.0": {
       "type": "package",
       "serviceable": true,
-      "sha512": "sha512-nM7pnJVdi1VyipUEBzWDSjdCpmc2psheSoOm+Ale3KALqO8y3PCEGzu/M+IHRoI3I+ob2v8gllrxE3estx8UyA==",
+      "sha512": "sha512-BzmajXCPnDNc2soTpagYzE+Wkl+d2ekgFElZXyFBvGhwmvyauTnuRADkxbyYXcCcTrh464GNJ+FWt2IjR3Erog==",
       "path": "mypowertools.ui/0.2.0",
       "hashPath": "mypowertools.ui.0.2.0.nupkg.sha512"
     },
     "MyPowerTools.UI.Primitives/0.2.0": {
       "type": "package",
       "serviceable": true,
-      "sha512": "sha512-/pEDjYOFrRNaZE1lO1XZooyRqvEAG0L5TOseI6W5Is0ruXSeF8ja916Y/xwz1jx6Stjfa6bOt5EfZMNsouCFZA==",
+      "sha512": "sha512-8ranitE2wIOX3WojRQvetTXGHhznNquEEC7aoQ0frlWP0WTM6g9fa1J4rp+Jfuho9FVHr0qb9TIMYI+2juok8w==",
       "path": "mypowertools.ui.primitives/0.2.0",
       "hashPath": "mypowertools.ui.primitives.0.2.0.nupkg.sha512"
     },

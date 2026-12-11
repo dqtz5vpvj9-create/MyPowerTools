@@ -11,15 +11,15 @@
     },
     {
       "Path": "PasteImage.MyPowerTools.deps.json",
-      "Sha256": "fce791ac721f8c2cc97619d3e7912a57fd607a973eedb9ae4d020bdc7de6e3f1"
+      "Sha256": "c999ffef51811f058420ed8dc9246f80e1383e0ae4f2be122cdea15bce50ba52"
     },
     {
       "Path": "PasteImage.MyPowerTools.dll",
-      "Sha256": "c08519bc597250df9e2dad0fe0f917cb380096b6662ec6345e81b9e5656ea47e"
+      "Sha256": "da2f8ef8f21507572731f793eb0294c8ae1ede3dc7edfc697a80efeaa0605b2c"
     },
     {
       "Path": "PasteImage.MyPowerTools.pdb",
-      "Sha256": "095d461fc20bfd901e5b6b7224d49452ef0fcfe0ef6d5724a14f91807beae807"
+      "Sha256": "d7b2b4e2a12a6d50462ff1f22279b70d4445c6332ba200b7cc608f6a0c479c71"
     },
     {
       "Path": "ui/dashboard-card.json",
@@ -63,15 +63,15 @@
     },
     {
       "Path": "ui/surface/PasteImage.Surface.deps.json",
-      "Sha256": "b9665b6ed7c197f93eb24d80b4955ac68292c9940d294c588bcbefb6ef244651"
+      "Sha256": "97e57ab4dd778aa54847a7a032edcf89be62bf7dadc47747ccb79f448f6dd0ad"
     },
     {
       "Path": "ui/surface/PasteImage.Surface.dll",
-      "Sha256": "dbc9c0dc9e560970617d862d99f4ffc0d92436de2570eec2ffde700c921b2e96"
+      "Sha256": "24b3ed6903d70c6206dec2333b9f1005a27096fcde537d8c4e3bdc9109cac52d"
     },
     {
       "Path": "ui/surface/PasteImage.Surface.pdb",
-      "Sha256": "7ebd3e5eefca1b3878ca6a42a537739c3e52cc3fd4021ce1537bbc4200817d36"
+      "Sha256": "137deda0ba00404610c02ff773e2376bc1b3be5b539bf7fbf92395aa2ddbcb05"
     },
     {
       "Path": "ui/tool.json",
