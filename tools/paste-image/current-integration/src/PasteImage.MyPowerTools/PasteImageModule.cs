@@ -53,11 +53,11 @@ public sealed partial class PasteImageModule : IMptModule
     {
         var sshPath = FindOpenSshExecutable();
         var clipboardAvailable = _clipboard is not null;
-        var host = ReadSetting("remoteHost", "");
+        var host = ReadSetting("remoteHost", "chris");
         var directory = ReadSetting("remoteDirectory", "/tmp");
         var destinationValid = IsValidHost(host) && IsValidRemoteDirectory(directory);
         var destinationMessage = string.IsNullOrEmpty(host)
-            ? "Configure remoteHost in settings before uploading."
+            ? "未配置远程主机，请在 All tools → Paste Image → Settings 中填写 SSH 主机。"
             : $"{host}:{directory}";
         var checks = new[]
         {
@@ -144,7 +144,7 @@ public sealed partial class PasteImageModule : IMptModule
             {
                 status.State,
                 status.Summary,
-                remoteHost = ReadSetting("remoteHost", ""),
+                remoteHost = ReadSetting("remoteHost", "chris"),
                 remoteDirectory = ReadSetting("remoteDirectory", "/tmp"),
                 uploadTimeoutSeconds = ReadTimeoutSeconds(),
                 afterUploadShortcut = ReadAfterUploadShortcut(),
@@ -256,7 +256,7 @@ public sealed partial class PasteImageModule : IMptModule
               "type": "string",
               "title": "Remote SSH host",
               "description": "An OpenSSH config alias, host name, or user@host destination.",
-              "default": ""
+              "default": "chris"
             },
             "remoteDirectory": {
               "type": "string",
@@ -340,7 +340,7 @@ public sealed partial class PasteImageModule : IMptModule
             throw new InvalidOperationException("The platform clipboard image provider is unavailable.");
         var sshPath = FindOpenSshExecutable() ??
             throw new InvalidOperationException("The system OpenSSH client was not found.");
-        var host = ReadSetting("remoteHost", "");
+        var host = ReadSetting("remoteHost", "chris");
         var configuredDirectory = ReadSetting("remoteDirectory", "/tmp");
         var remoteDirectory = configuredDirectory == "/" ? "/" : configuredDirectory.TrimEnd('/');
         if (!IsValidHost(host) || !IsValidRemoteDirectory(remoteDirectory))
@@ -711,7 +711,7 @@ public sealed partial class PasteImageModule : IMptModule
 
     private static JsonObject DefaultSettings() => new()
     {
-        ["remoteHost"] = "",
+        ["remoteHost"] = "chris",
         ["remoteDirectory"] = "/tmp",
         ["uploadTimeoutSeconds"] = 30,
         ["afterUploadShortcut"] = "Ctrl+Shift+V"

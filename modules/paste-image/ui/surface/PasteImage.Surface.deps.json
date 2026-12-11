@@ -1,16 +1,17 @@
 {
   "runtimeTarget": {
-    "name": ".NETCoreApp,Version=v10.0",
+    "name": ".NETCoreApp,Version=v8.0",
     "signature": ""
   },
   "compilationOptions": {},
   "targets": {
-    ".NETCoreApp,Version=v10.0": {
+    ".NETCoreApp,Version=v8.0": {
       "PasteImage.Surface/1.0.0": {
         "dependencies": {
           "Avalonia": "12.0.5",
-          "MyPowerTools.AvaloniaSdk": "0.2.0",
-          "MyPowerTools.Abstractions": "0.2.0.0"
+          "MyPowerTools.AvaloniaSdk": "0.3.0",
+          "MyPowerTools.ToolSdk": "0.2.0",
+          "MyPowerTools.UI": "0.2.0"
         },
         "runtime": {
           "PasteImage.Surface.dll": {}
@@ -22,57 +23,76 @@
           "MicroCom.Runtime": "0.11.4"
         },
         "runtime": {
-          "lib/net10.0/Avalonia.Base.dll": {
+          "lib/net8.0/Avalonia.Base.dll": {
             "assemblyVersion": "12.0.5.0",
             "fileVersion": "12.0.5.0"
           },
-          "lib/net10.0/Avalonia.Controls.dll": {
+          "lib/net8.0/Avalonia.Controls.dll": {
             "assemblyVersion": "12.0.5.0",
             "fileVersion": "12.0.5.0"
           },
-          "lib/net10.0/Avalonia.DesignerSupport.dll": {
+          "lib/net8.0/Avalonia.DesignerSupport.dll": {
             "assemblyVersion": "0.7.0.0",
             "fileVersion": "0.7.0.0"
           },
-          "lib/net10.0/Avalonia.Dialogs.dll": {
+          "lib/net8.0/Avalonia.Dialogs.dll": {
             "assemblyVersion": "12.0.5.0",
             "fileVersion": "12.0.5.0"
           },
-          "lib/net10.0/Avalonia.Markup.Xaml.dll": {
+          "lib/net8.0/Avalonia.Markup.Xaml.dll": {
             "assemblyVersion": "12.0.5.0",
             "fileVersion": "12.0.5.0"
           },
-          "lib/net10.0/Avalonia.Markup.dll": {
+          "lib/net8.0/Avalonia.Markup.dll": {
             "assemblyVersion": "12.0.5.0",
             "fileVersion": "12.0.5.0"
           },
-          "lib/net10.0/Avalonia.Metal.dll": {
+          "lib/net8.0/Avalonia.Metal.dll": {
             "assemblyVersion": "12.0.5.0",
             "fileVersion": "12.0.5.0"
           },
-          "lib/net10.0/Avalonia.MicroCom.dll": {
+          "lib/net8.0/Avalonia.MicroCom.dll": {
             "assemblyVersion": "12.0.5.0",
             "fileVersion": "12.0.5.0"
           },
-          "lib/net10.0/Avalonia.OpenGL.dll": {
+          "lib/net8.0/Avalonia.OpenGL.dll": {
             "assemblyVersion": "12.0.5.0",
             "fileVersion": "12.0.5.0"
           },
-          "lib/net10.0/Avalonia.Vulkan.dll": {
+          "lib/net8.0/Avalonia.Vulkan.dll": {
             "assemblyVersion": "12.0.5.0",
             "fileVersion": "12.0.5.0"
           },
-          "lib/net10.0/Avalonia.dll": {
+          "lib/net8.0/Avalonia.dll": {
             "assemblyVersion": "12.0.5.0",
             "fileVersion": "12.0.5.0"
           }
         }
       },
+      "Avalonia.HtmlRenderer/12.0.0": {
+        "dependencies": {
+          "Avalonia": "12.0.5"
+        },
+        "runtime": {
+          "lib/net8.0/Avalonia.HtmlRenderer.dll": {
+            "assemblyVersion": "12.0.0.0",
+            "fileVersion": "12.0.0.0"
+          }
+        }
+      },
       "Avalonia.Remote.Protocol/12.0.5": {
         "runtime": {
-          "lib/net10.0/Avalonia.Remote.Protocol.dll": {
+          "lib/net8.0/Avalonia.Remote.Protocol.dll": {
             "assemblyVersion": "12.0.5.0",
             "fileVersion": "12.0.5.0"
+          }
+        }
+      },
+      "Markdig/1.1.2": {
+        "runtime": {
+          "lib/net8.0/Markdig.dll": {
+            "assemblyVersion": "1.1.0.0",
+            "fileVersion": "1.1.2.0"
           }
         }
       },
@@ -84,31 +104,57 @@
           }
         }
       },
-      "MyPowerTools.AvaloniaSdk/0.2.0": {
+      "MyPowerTools.AvaloniaSdk/0.3.0": {
         "dependencies": {
           "Avalonia": "12.0.5",
-          "MyPowerTools.ToolSdk": "0.2.0"
+          "MyPowerTools.ToolSdk": "0.2.0",
+          "ZXing.Net": "0.16.10"
         },
         "runtime": {
-          "MyPowerTools.AvaloniaSdk.dll": {
-            "assemblyVersion": "0.2.0.0",
-            "fileVersion": "0.2.0.0"
+          "lib/net8.0/MyPowerTools.AvaloniaSdk.dll": {
+            "assemblyVersion": "0.3.0.0",
+            "fileVersion": "0.3.0.0"
           }
         }
       },
       "MyPowerTools.ToolSdk/0.2.0": {
         "runtime": {
-          "MyPowerTools.Abstractions.dll": {
+          "lib/net8.0/MyPowerTools.Abstractions.dll": {
             "assemblyVersion": "0.2.0.0",
             "fileVersion": "0.2.0.0"
           }
         }
       },
-      "MyPowerTools.Abstractions/0.2.0.0": {
+      "MyPowerTools.UI/0.2.0": {
+        "dependencies": {
+          "Avalonia": "12.0.5",
+          "Avalonia.HtmlRenderer": "12.0.0",
+          "Markdig": "1.1.2",
+          "MyPowerTools.UI.Primitives": "0.2.0"
+        },
         "runtime": {
-          "MyPowerTools.Abstractions.dll": {
+          "lib/net8.0/MyPowerTools.UI.dll": {
             "assemblyVersion": "0.2.0.0",
             "fileVersion": "0.2.0.0"
+          }
+        }
+      },
+      "MyPowerTools.UI.Primitives/0.2.0": {
+        "dependencies": {
+          "Avalonia": "12.0.5"
+        },
+        "runtime": {
+          "lib/net8.0/MyPowerTools.UI.Primitives.dll": {
+            "assemblyVersion": "0.2.0.0",
+            "fileVersion": "0.2.0.0"
+          }
+        }
+      },
+      "ZXing.Net/0.16.10": {
+        "runtime": {
+          "lib/net8.0/zxing.dll": {
+            "assemblyVersion": "0.16.10.0",
+            "fileVersion": "0.16.10.0"
           }
         }
       }
@@ -127,12 +173,26 @@
       "path": "avalonia/12.0.5",
       "hashPath": "avalonia.12.0.5.nupkg.sha512"
     },
+    "Avalonia.HtmlRenderer/12.0.0": {
+      "type": "package",
+      "serviceable": true,
+      "sha512": "sha512-JWwvZzECMVI4oPzYgZ3wXi6ybG5CgFpdzV1UaFD7nUQKd+sMLk+xy6NceXzoNFjgc+UkLzQKxIrE5tjqki8NCg==",
+      "path": "avalonia.htmlrenderer/12.0.0",
+      "hashPath": "avalonia.htmlrenderer.12.0.0.nupkg.sha512"
+    },
     "Avalonia.Remote.Protocol/12.0.5": {
       "type": "package",
       "serviceable": true,
       "sha512": "sha512-/S4T1uZzXvPpN0Sqs44u3Rl5/qCZHHefRK7xyORONHH1w60IfsfsE5RbwFSku7qmib1DsGZZXxtweJq24ERfbg==",
       "path": "avalonia.remote.protocol/12.0.5",
       "hashPath": "avalonia.remote.protocol.12.0.5.nupkg.sha512"
+    },
+    "Markdig/1.1.2": {
+      "type": "package",
+      "serviceable": true,
+      "sha512": "sha512-mXh6Ah5p/jtryn7o96B2knDDJVgZ775HnFLObcVxuyWcfeHlsI95WUjiJH0m7ZOYGdCLvwRTwMhv023jUZoEAA==",
+      "path": "markdig/1.1.2",
+      "hashPath": "markdig.1.1.2.nupkg.sha512"
     },
     "MicroCom.Runtime/0.11.4": {
       "type": "package",
@@ -141,20 +201,40 @@
       "path": "microcom.runtime/0.11.4",
       "hashPath": "microcom.runtime.0.11.4.nupkg.sha512"
     },
-    "MyPowerTools.AvaloniaSdk/0.2.0": {
-      "type": "project",
-      "serviceable": false,
-      "sha512": ""
+    "MyPowerTools.AvaloniaSdk/0.3.0": {
+      "type": "package",
+      "serviceable": true,
+      "sha512": "sha512-D3e1szZGs4B/uWOyprSBwC8C6RaCCOAvKbiYmw7/VNvAKTfdGPdTJl9prOa0HlJc30FA8UqG5uxORAToQBjOGA==",
+      "path": "mypowertools.avaloniasdk/0.3.0",
+      "hashPath": "mypowertools.avaloniasdk.0.3.0.nupkg.sha512"
     },
     "MyPowerTools.ToolSdk/0.2.0": {
-      "type": "project",
-      "serviceable": false,
-      "sha512": ""
+      "type": "package",
+      "serviceable": true,
+      "sha512": "sha512-7DekB8e6kurDMIcLNrbjayv+w2MX3IEV1KTu1cYyGYZM1A6LqMmK/BK9otQrp8fvXkliihdznEPmqNVBCRjpkA==",
+      "path": "mypowertools.toolsdk/0.2.0",
+      "hashPath": "mypowertools.toolsdk.0.2.0.nupkg.sha512"
     },
-    "MyPowerTools.Abstractions/0.2.0.0": {
-      "type": "reference",
-      "serviceable": false,
-      "sha512": ""
+    "MyPowerTools.UI/0.2.0": {
+      "type": "package",
+      "serviceable": true,
+      "sha512": "sha512-nM7pnJVdi1VyipUEBzWDSjdCpmc2psheSoOm+Ale3KALqO8y3PCEGzu/M+IHRoI3I+ob2v8gllrxE3estx8UyA==",
+      "path": "mypowertools.ui/0.2.0",
+      "hashPath": "mypowertools.ui.0.2.0.nupkg.sha512"
+    },
+    "MyPowerTools.UI.Primitives/0.2.0": {
+      "type": "package",
+      "serviceable": true,
+      "sha512": "sha512-/pEDjYOFrRNaZE1lO1XZooyRqvEAG0L5TOseI6W5Is0ruXSeF8ja916Y/xwz1jx6Stjfa6bOt5EfZMNsouCFZA==",
+      "path": "mypowertools.ui.primitives/0.2.0",
+      "hashPath": "mypowertools.ui.primitives.0.2.0.nupkg.sha512"
+    },
+    "ZXing.Net/0.16.10": {
+      "type": "package",
+      "serviceable": true,
+      "sha512": "sha512-9avtcn21T7Ndcl8PQ1LHR7/wEoCruX1QKKHvO6zBPTsDW9IdvR5vKOmd618AY+DtDWZz8NaFDTkpbZdgaF4l4w==",
+      "path": "zxing.net/0.16.10",
+      "hashPath": "zxing.net.0.16.10.nupkg.sha512"
     }
   }
 }

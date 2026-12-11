@@ -19,7 +19,7 @@ Defaults:
 - remote directory: `/tmp`;
 - timeout: 30 seconds.
 
-Windows uses the Win32 Clipboard and the system OpenSSH client. macOS uses native NSPasteboard and `/usr/bin/ssh`. The host, directory, timeout, upload shortcut, after-upload shortcut, and enabled state can be changed in MyPowerTools settings. Leave the after-upload shortcut empty to disable automatic pasting. OpenSSH authentication stays in the current user's SSH configuration. Batch mode prevents a hidden upload from waiting for an interactive password prompt.
+Windows uses the Win32 Clipboard and the system OpenSSH client. macOS uses native NSPasteboard and `/usr/bin/ssh`. The host, directory, timeout, upload shortcut, after-upload shortcut, and enabled state can be changed in All tools → Paste Image → Settings. If the host is cleared, the Paste Image page shows where to set it instead of building an invalid `:/tmp` destination. Leave the after-upload shortcut empty to disable automatic pasting. OpenSSH authentication stays in the current user's SSH configuration. Batch mode prevents a hidden upload from waiting for an interactive password prompt.
 
 macOS global hotkeys use a blocking Carbon event queue. Automatic pasting additionally requires Accessibility permission for the MyPowerTools Runner helper app; a successful upload still copies the remote path when that permission is missing. Choose an after-upload shortcut appropriate for the destination app (normally `Cmd+V` on macOS). The Shell and command palette also expose the upload action.
 

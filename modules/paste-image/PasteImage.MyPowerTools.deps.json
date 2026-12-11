@@ -1,17 +1,16 @@
 {
   "runtimeTarget": {
-    "name": ".NETCoreApp,Version=v10.0",
+    "name": ".NETCoreApp,Version=v8.0",
     "signature": ""
   },
   "compilationOptions": {},
   "targets": {
-    ".NETCoreApp,Version=v10.0": {
+    ".NETCoreApp,Version=v8.0": {
       "PasteImage.MyPowerTools/1.0.0": {
         "dependencies": {
-          "MyPowerTools.Platform.Abstractions": "0.2.0",
+          "MyPowerTools.Platform.Abstractions": "0.3.0",
           "MyPowerTools.Protocol": "0.2.0",
-          "MyPowerTools.ToolSdk": "0.2.0",
-          "MyPowerTools.Abstractions": "0.2.0.0"
+          "MyPowerTools.ToolSdk": "0.2.0"
         },
         "runtime": {
           "PasteImage.MyPowerTools.dll": {}
@@ -33,11 +32,11 @@
           }
         }
       },
-      "MyPowerTools.Platform.Abstractions/0.2.0": {
+      "MyPowerTools.Platform.Abstractions/0.3.0": {
         "runtime": {
-          "MyPowerTools.Platform.Abstractions.dll": {
-            "assemblyVersion": "0.2.0.0",
-            "fileVersion": "0.2.0.0"
+          "lib/net8.0/MyPowerTools.Platform.Abstractions.dll": {
+            "assemblyVersion": "0.3.0.0",
+            "fileVersion": "0.3.0.0"
           }
         }
       },
@@ -47,7 +46,7 @@
           "Grpc.Core.Api": "2.80.0"
         },
         "runtime": {
-          "MyPowerTools.Protocol.dll": {
+          "lib/net8.0/MyPowerTools.Protocol.dll": {
             "assemblyVersion": "0.2.0.0",
             "fileVersion": "0.2.0.0"
           }
@@ -55,15 +54,7 @@
       },
       "MyPowerTools.ToolSdk/0.2.0": {
         "runtime": {
-          "MyPowerTools.Abstractions.dll": {
-            "assemblyVersion": "0.2.0.0",
-            "fileVersion": "0.2.0.0"
-          }
-        }
-      },
-      "MyPowerTools.Abstractions/0.2.0.0": {
-        "runtime": {
-          "MyPowerTools.Abstractions.dll": {
+          "lib/net8.0/MyPowerTools.Abstractions.dll": {
             "assemblyVersion": "0.2.0.0",
             "fileVersion": "0.2.0.0"
           }
@@ -91,25 +82,26 @@
       "path": "grpc.core.api/2.80.0",
       "hashPath": "grpc.core.api.2.80.0.nupkg.sha512"
     },
-    "MyPowerTools.Platform.Abstractions/0.2.0": {
-      "type": "project",
-      "serviceable": false,
-      "sha512": ""
+    "MyPowerTools.Platform.Abstractions/0.3.0": {
+      "type": "package",
+      "serviceable": true,
+      "sha512": "sha512-AXy73/4iygia8FvzNiIWnjzULRCg1qcBU5SC7yjE8eRJpBIoCfBB0ar0uOoX1tu2ofL7/UI6Zgcx1lpxgh91Ng==",
+      "path": "mypowertools.platform.abstractions/0.3.0",
+      "hashPath": "mypowertools.platform.abstractions.0.3.0.nupkg.sha512"
     },
     "MyPowerTools.Protocol/0.2.0": {
-      "type": "project",
-      "serviceable": false,
-      "sha512": ""
+      "type": "package",
+      "serviceable": true,
+      "sha512": "sha512-5H5+GkDPXgo+rvoFQGtn9lAL4W+8Mpnzx/oMmBt/WXza9b3XC5St/tqkPuVI7lVJXcG1nYIP5vPRl4PY1+tX4w==",
+      "path": "mypowertools.protocol/0.2.0",
+      "hashPath": "mypowertools.protocol.0.2.0.nupkg.sha512"
     },
     "MyPowerTools.ToolSdk/0.2.0": {
-      "type": "project",
-      "serviceable": false,
-      "sha512": ""
-    },
-    "MyPowerTools.Abstractions/0.2.0.0": {
-      "type": "reference",
-      "serviceable": false,
-      "sha512": ""
+      "type": "package",
+      "serviceable": true,
+      "sha512": "sha512-JjmTxrdp9YbsO/bPmXyzWjax+FzsDRaZ9xAARWpb3PCnfzIXXEKSQNjIYhzMCjai0wX2XzN73Pfa7ATTHMG+2Q==",
+      "path": "mypowertools.toolsdk/0.2.0",
+      "hashPath": "mypowertools.toolsdk.0.2.0.nupkg.sha512"
     }
   }
 }

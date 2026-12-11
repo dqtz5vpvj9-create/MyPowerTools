@@ -3,7 +3,7 @@
   "PackageId": "paste-image",
   "Version": "0.1.0",
   "HashManifest": "shared/package.hashes.json",
-  "HashManifestSha256": "3336c5584b9580f0bf0788ea60daa6c4214f4b5836a183c95bbcf3c15051a8bd",
+  "HashManifestSha256": "09811bfc31b8ed28f7f8243117a72afcd791d3df1080c2929aa52f2be0b1d33a",
   "SignatureState": "unsigned-local-trust",
   "Algorithm": "sha256-manifest-local",
   "KeyId": "local-development",

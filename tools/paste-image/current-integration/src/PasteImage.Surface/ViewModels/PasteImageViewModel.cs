@@ -109,7 +109,10 @@ public sealed class PasteImageViewModel : ToolSurfacePageViewModel, IDisposable
             using var document = ParseJsonPayload(response.Output);
             var root = document.RootElement;
             var ready = string.Equals(root.GetProperty("State").GetString(), "running", StringComparison.OrdinalIgnoreCase);
-            var destination = $"{root.GetProperty("remoteHost").GetString()}:{root.GetProperty("remoteDirectory").GetString()}";
+            var host = root.GetProperty("remoteHost").GetString() ?? "";
+            var destination = string.IsNullOrWhiteSpace(host)
+                ? $"未配置远程主机（{root.GetProperty("remoteDirectory").GetString()}）"
+                : $"{host}:{root.GetProperty("remoteDirectory").GetString()}";
             var health = root.GetProperty("Summary").GetString() ?? "状态未知";
             await RunOnUiAsync(() =>
             {

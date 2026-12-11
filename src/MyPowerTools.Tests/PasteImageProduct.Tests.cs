@@ -73,7 +73,7 @@ public sealed class PasteImageProductTests
         Assert.DoesNotContain("System.Drawing", source, StringComparison.Ordinal);
         Assert.Contains("GetClipboardData(NativeMethods.CfBitmap)", windowsClipboard, StringComparison.Ordinal);
         Assert.Contains("SetClipboardData(NativeMethods.CfUnicodeText", windowsClipboard, StringComparison.Ordinal);
-        Assert.Contains("Image.FromHbitmap", windowsClipboard, StringComparison.Ordinal);
+        Assert.Contains("GdipCreateBitmapFromHBITMAP", windowsClipboard, StringComparison.Ordinal);
         Assert.Contains("MacNative.ReadPasteboardPng", macClipboard, StringComparison.Ordinal);
         Assert.Contains("NSPasteboard.generalPasteboard", macNative, StringComparison.Ordinal);
         Assert.Contains("mpt_pasteboard_read_png", macNative, StringComparison.Ordinal);
@@ -118,6 +118,8 @@ public sealed class PasteImageProductTests
 
         Assert.Contains("ObservableCollection<UploadHistoryRow>", viewModel, StringComparison.Ordinal);
         Assert.Contains("context.SubscribeEvents?.Invoke(OnSurfaceEvent)", viewModel, StringComparison.Ordinal);
+        Assert.Contains("All tools → Paste Image → Settings", view, StringComparison.Ordinal);
+        Assert.Contains("未配置远程主机", viewModel, StringComparison.Ordinal);
         Assert.Contains("upload.alert", viewModel, StringComparison.Ordinal);
         Assert.Contains("ItemsSource=\"{Binding History}\"", view, StringComparison.Ordinal);
         Assert.Contains("Func<Action<MptSurfaceEvent>, IDisposable>? SubscribeEvents", sdk, StringComparison.Ordinal);
@@ -156,7 +158,7 @@ public sealed class PasteImageProductTests
             "PasteImage.MyPowerTools",
             "PasteImageModule.cs"));
 
-        Assert.Contains("[\"remoteHost\"] = \"\"", source, StringComparison.Ordinal);
+        Assert.Contains("[\"remoteHost\"] = \"chris\"", source, StringComparison.Ordinal);
         Assert.Contains("[\"remoteDirectory\"] = \"/tmp\"", source, StringComparison.Ordinal);
         Assert.Contains("[\"uploadTimeoutSeconds\"] = 30", source, StringComparison.Ordinal);
         Assert.Contains("[\"afterUploadShortcut\"] = \"Ctrl+Shift+V\"", source, StringComparison.Ordinal);

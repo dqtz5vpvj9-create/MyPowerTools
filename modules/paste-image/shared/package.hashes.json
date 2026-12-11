@@ -11,15 +11,15 @@
     },
     {
       "Path": "PasteImage.MyPowerTools.deps.json",
-      "Sha256": "e8a6f30888aa4b70e7089a05b283d039eaa51c71b118497ad28e720f61f3ce50"
+      "Sha256": "fce791ac721f8c2cc97619d3e7912a57fd607a973eedb9ae4d020bdc7de6e3f1"
     },
     {
       "Path": "PasteImage.MyPowerTools.dll",
-      "Sha256": "3ad4d3e6c5390246c3ca09a46dd336279397c6d35ee75ed15798964b249e85c0"
+      "Sha256": "c08519bc597250df9e2dad0fe0f917cb380096b6662ec6345e81b9e5656ea47e"
     },
     {
       "Path": "PasteImage.MyPowerTools.pdb",
-      "Sha256": "69bde35a56f84e2852827111eb00535d4eeacf9d7aaf7550413e2a569114e945"
+      "Sha256": "095d461fc20bfd901e5b6b7224d49452ef0fcfe0ef6d5724a14f91807beae807"
     },
     {
       "Path": "ui/dashboard-card.json",
@@ -39,39 +39,39 @@
     },
     {
       "Path": "ui/surface/MyPowerTools.Abstractions.deps.json",
-      "Sha256": "fabece70e6e01a8fcb2e895d2e5e4b30a230be6cb9352747363f7f53172587f5"
+      "Sha256": "c84dd695109856f21f7b74c5b72bcbc996df06dc4cac292a0ce32b1351bea3cd"
     },
     {
       "Path": "ui/surface/MyPowerTools.Abstractions.dll",
-      "Sha256": "a0bac9f603376b36ec94437a2f445ddffdf684e2397e4a30006431b0aa3be23a"
+      "Sha256": "fa20d6b1d007e9dd46fbb728c6f734bade5eacc5d1074bd4395cef404a3cdd76"
     },
     {
       "Path": "ui/surface/MyPowerTools.Abstractions.pdb",
-      "Sha256": "3d06d4770fbe50fe7f18a4a648955719e07c24dcd57b5a8d5c40f768724f1e66"
+      "Sha256": "c7794f66f1ea2992900c4517938b92b655cae3a1242d31ab2a9f9353a6b29c91"
     },
     {
       "Path": "ui/surface/MyPowerTools.AvaloniaSdk.deps.json",
-      "Sha256": "a1aa32f0385a689ad63b7421ee4b91c69ba4ff7e5a388a24bba9f9bfba8dfbd6"
+      "Sha256": "6bcbbaeadbcb4079fc1d9458fd85698355daf7a76884542bb8b2adc4ea185c76"
     },
     {
       "Path": "ui/surface/MyPowerTools.AvaloniaSdk.dll",
-      "Sha256": "3cfc6c09c168bb4d6fcb3d8914a746ed7ab1a461b57f2cb52915ceb9656374fe"
+      "Sha256": "26fa15e69658977bc4200ce9f9e2f43d73bdf1eb1c00e767a0f8db53d3683596"
     },
     {
       "Path": "ui/surface/MyPowerTools.AvaloniaSdk.pdb",
-      "Sha256": "c77e6004f03f9f813109317d0b99f9e068eac4fe7502de33f6104561ab39692f"
+      "Sha256": "8b02c87d1ead0b80422acbce8351bd7357d876978d64e5aec866c04adaf29017"
     },
     {
       "Path": "ui/surface/PasteImage.Surface.deps.json",
-      "Sha256": "2f939edb73a6d5b129928e65e8f5a87f4fc5d6ceebf0b19241c259472c9707fe"
+      "Sha256": "b9665b6ed7c197f93eb24d80b4955ac68292c9940d294c588bcbefb6ef244651"
     },
     {
       "Path": "ui/surface/PasteImage.Surface.dll",
-      "Sha256": "d62163a9b49eb40fb2f8bf61747b5f8ac394399906158604a6da6c4db9042194"
+      "Sha256": "dbc9c0dc9e560970617d862d99f4ffc0d92436de2570eec2ffde700c921b2e96"
     },
     {
       "Path": "ui/surface/PasteImage.Surface.pdb",
-      "Sha256": "836aea8dfac7acdc70b1d578ae0023efd1b313acb025865065b50d660e39f3f9"
+      "Sha256": "7ebd3e5eefca1b3878ca6a42a537739c3e52cc3fd4021ce1537bbc4200817d36"
     },
     {
       "Path": "ui/tool.json",
