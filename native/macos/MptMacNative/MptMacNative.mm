@@ -437,7 +437,13 @@ static NSString *MptMenuText(NSString *zh, NSString *en) {
 }
 
 static NSString *MptInstalledAppPath(void) {
-    NSString *path = NSBundle.mainBundle.executablePath.stringByResolvingSymlinksInPath;
+    // Match proc_pidpath's physical path. NSString strips /private from
+    // /private/var even when the executable was opened via a symlink.
+    const char *file = NSBundle.mainBundle.executablePath.fileSystemRepresentation;
+    char resolved[PATH_MAX];
+    if (!file || !realpath(file, resolved)) return nil;
+    NSString *path = [NSFileManager.defaultManager stringWithFileSystemRepresentation:resolved
+                                                                             length:strlen(resolved)];
     if (!path.length) return nil;
     NSRange helpers = [path rangeOfString:@"/Contents/MacOS/Helpers/" options:NSBackwardsSearch];
     if (helpers.location == NSNotFound) return nil;

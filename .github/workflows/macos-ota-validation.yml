@@ -84,7 +84,7 @@ jobs:
         run: |
           python3 scripts/tests/test_measure_macos_idle.py
           probe_dir="$(mktemp -d)"
-          xcrun clang++ -std=c++17 -Wall -Wextra -Werror tests/macos/MemoryFootprint.cpp -o "$probe_dir/footprint-test"
+          xcrun clang++ -std=c++17 -Wall -Wextra -Werror -isystem "$(xcrun --sdk macosx --show-sdk-path)/usr/include/c++/v1" tests/macos/MemoryFootprint.cpp -o "$probe_dir/footprint-test"
           "$probe_dir/footprint-test" "$probe_dir"
           python3 - <<'PY'
           import os, runpy

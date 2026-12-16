@@ -579,8 +579,18 @@ if (-not $SkipNativeBuild) {
     # RID segments and clang arch names disagree for Intel: osx-x64 vs -arch x86_64.
     $clangArch = if ($Architecture -eq 'x64') { 'x86_64' } else { $Architecture }
     $nativeOutput = Join-Path $stageRoot 'libMptMacNative.dylib'
-    Invoke-Native -FilePath 'xcrun' -ArgumentList @(
-        'clang++',
+    $clangArguments = @('clang++')
+    # After a macOS upgrade CLT can leave a partial usr/include/c++/v1
+    # next to clang. In that case clang silently skips the complete SDK copy.
+    $clang = (& xcrun --sdk macosx --find clang++).Trim()
+    $toolHeaders = Join-Path (Split-Path -Parent (Split-Path -Parent $clang)) 'include/c++/v1'
+    if (-not (Test-Path -LiteralPath (Join-Path $toolHeaders 'algorithm') -PathType Leaf)) {
+        $sdkHeaders = Join-Path (& xcrun --sdk macosx --show-sdk-path).Trim() 'usr/include/c++/v1'
+        if (Test-Path -LiteralPath (Join-Path $sdkHeaders 'algorithm') -PathType Leaf) {
+            $clangArguments += @('-isystem', $sdkHeaders)
+        }
+    }
+    $clangArguments += @(
         '-std=c++17',
         '-fobjc-arc',
         '-dynamiclib',
@@ -593,7 +603,8 @@ if (-not $SkipNativeBuild) {
         '-install_name', '@rpath/libMptMacNative.dylib',
         (Join-Path $repoRoot 'native/macos/MptMacNative/MptMacNative.mm'),
         '-o', $nativeOutput
-    ) -Activity 'MptMacNative build'
+    )
+    Invoke-Native -FilePath 'xcrun' -ArgumentList $clangArguments -Activity 'MptMacNative build'
     # DllImport("MptMacNative") resolves against the directory of the executable that loads it,
     # so every host that P/Invokes the library gets its own copy next to its own apphost. That
     # keeps the lookup free of DYLD_* variables, which System Integrity Protection strips from

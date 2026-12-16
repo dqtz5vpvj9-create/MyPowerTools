@@ -1,8 +1,9 @@
 // Exercise the actual menu library in an isolated accessory on a macOS CI runner.
 // The callback is a recorder. It never starts or closes the user's application.
 #import <Cocoa/Cocoa.h>
-#include <cassert>
-#include <cstring>
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
 #include <unistd.h>
 
 extern "C" {
@@ -38,6 +39,10 @@ int main() {
                 for (int i = 0; i < 3; ++i) {
                     [usage.delegate menuNeedsUpdate:usage];
                     // Header, separator, this process, separator, closed indicator.
+                    if (usage.numberOfItems != 5) {
+                        fprintf(stderr, "Probe saw %ld items, header: %s\n", (long)usage.numberOfItems,
+                                usage.itemArray.firstObject.title.UTF8String ?: "(none)");
+                    }
                     assert(usage.numberOfItems == 5);
                     assert([[usage itemAtIndex:0].title containsString:@"MiB"]);
                     NSString *pid = [NSString stringWithFormat:@"%d", getpid()];
