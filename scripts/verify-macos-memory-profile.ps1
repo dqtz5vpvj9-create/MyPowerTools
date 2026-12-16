@@ -52,6 +52,10 @@ foreach ($hostPath in $hosts) {
         $expected = if ($Architecture -eq 'arm64') { 'arm64' } else { 'x86_64' }
         $slices = & /usr/bin/lipo -archs $path
         if ($LASTEXITCODE -ne 0 -or $slices -ne $expected) { throw "Expected a native $expected service manager." }
+        $libraries = & /usr/bin/otool -L $path
+        if ($LASTEXITCODE -ne 0 -or ($libraries | Select-Object -Skip 1 | Where-Object { $_ -match '^\s+/(?!usr/lib/|System/Library/)' })) {
+            throw 'ServiceManager must load only system libraries, with no dependency on a local SDK or Homebrew.'
+        }
         $nativeCount++
         continue
     }
