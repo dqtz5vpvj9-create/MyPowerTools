@@ -66,11 +66,14 @@ try
     // remote commands, devices, user settings or notifications are involved.
     foreach (var operation in new[] { "watch.save", "watch.list" })
     {
+        var json = operation == "watch.save" ? "{\"processes\":[\"" + fixture + "\"]}" : "{}";
+        Console.WriteLine("Checking " + operation);
         var reply = await client.ExecuteCommandAsync(new ExecuteCommandRequest
         {
             ModuleId = monitor, CommandId = monitor + "." + operation,
             InvocationId = Guid.NewGuid().ToString("N"),
-            ArgsJson = operation == "watch.save" ? "{\"processes\":[\"" + fixture + "\"]}" : "{}"
+            TypedArgs = Google.Protobuf.WellKnownTypes.Struct.Parser.ParseJson(json),
+            ArgsJson = json
         }, cancellationToken: token);
         Require(reply.Success && (operation == "watch.save" || reply.Output.Contains(fixture)), operation);
     }
