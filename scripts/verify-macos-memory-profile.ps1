@@ -1,7 +1,8 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$AppBundle,
-    [ValidateSet('arm64', 'x64')][string]$Architecture = 'arm64'
+    [ValidateSet('arm64', 'x64')][string]$Architecture = 'arm64',
+    [switch]$RequireNativeManager
 )
 
 $ErrorActionPreference = 'Stop'
@@ -39,8 +40,21 @@ $hosts = @(
     'Services/doubao-computer-use/DoubaoAgent.Controller.Service',
     'Services/screenease/ScreenEase.Service'
 )
+$nativeCount = 0
 foreach ($hostPath in $hosts) {
     $path = Join-Path $root $hostPath
+    if ($hostPath.EndsWith('/MyPowerTools.ServiceManager') -and
+        ($RequireNativeManager -or ($IsMacOS -and -not (Test-Path -LiteralPath "$path.runtimeconfig.json")))) {
+        if (-not $IsMacOS -or (Test-Path -LiteralPath "$path.runtimeconfig.json") -or
+            (Test-Path -LiteralPath "$path.dll") -or (Get-Item -LiteralPath $path).Length -lt 1MB) {
+            throw 'Missing NativeAOT service manager.'
+        }
+        $expected = if ($Architecture -eq 'arm64') { 'arm64' } else { 'x86_64' }
+        $slices = & /usr/bin/lipo -archs $path
+        if ($LASTEXITCODE -ne 0 -or $slices -ne $expected) { throw "Expected a native $expected service manager." }
+        $nativeCount++
+        continue
+    }
     $config = Get-Content -LiteralPath "$path.runtimeconfig.json" -Raw | ConvertFrom-Json -AsHashtable
     $options = $config.runtimeOptions
     $properties = $options.configProperties
@@ -69,4 +83,4 @@ if (-not [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($owned)).Conta
     throw 'Owned process lifetime support was not compiled into the bundled sidecar.'
 }
 $mib = [Math]::Round(($files | Measure-Object Length -Sum).Sum / 1MB, 2)
-Write-Host "Verified $($hosts.Count) apphosts using one private .NET $version runtime. App code and private runtime = $mib MiB."
+Write-Host "Verified $($hosts.Count - $nativeCount) apphosts sharing .NET $version and $nativeCount NativeAOT helpers. Total = $mib MiB."

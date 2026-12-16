@@ -269,6 +269,7 @@ try {
 import json
 import pathlib
 import sys
+from socketserver import TCPServer
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
@@ -300,7 +301,14 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         pass
 
-ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
+class LoopbackServer(ThreadingHTTPServer):
+    def server_bind(self):
+        # HTTPServer resolves the machine's FQDN, which can take longer than
+        # the fixture deadline when DNS is offline. Only loopback is needed.
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+LoopbackServer(("127.0.0.1", port), Handler).serve_forever()
 '@ | Set-Content -LiteralPath $serverScriptPath -Encoding utf8
 
     Write-Feed -Id "startup-$runId" -Body 'startup backfill'

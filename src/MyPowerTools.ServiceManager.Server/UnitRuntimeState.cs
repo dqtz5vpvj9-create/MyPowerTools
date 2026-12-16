@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace MyPowerTools.ServiceManager.Server;
 
@@ -15,8 +16,11 @@ public sealed record UnitRuntimeState(
     int RestartCount,
     string ProcessStartTimeIso)
 {
-    public string ToJson() => JsonSerializer.Serialize(this);
+    public string ToJson() => JsonSerializer.Serialize(this, UnitStateJsonContext.Default.UnitRuntimeState);
 
     public static UnitRuntimeState? FromJson(string? json)
-        => string.IsNullOrWhiteSpace(json) ? null : JsonSerializer.Deserialize<UnitRuntimeState>(json);
+        => string.IsNullOrWhiteSpace(json) ? null : JsonSerializer.Deserialize(json, UnitStateJsonContext.Default.UnitRuntimeState);
 }
+
+[JsonSerializable(typeof(UnitRuntimeState))]
+internal sealed partial class UnitStateJsonContext : JsonSerializerContext { }

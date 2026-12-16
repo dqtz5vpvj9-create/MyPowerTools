@@ -1,6 +1,7 @@
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 using Microsoft.Extensions.Logging;
 
@@ -169,7 +170,7 @@ public sealed class DaemonProcessConsole : IDisposable
     private static extern bool AllocConsole();
 }
 
-public sealed class JsonlLogWriter : IDisposable
+public sealed partial class JsonlLogWriter : IDisposable
 {
     public const int DefaultMaxMessageChars = 4096;
     public const long DefaultMaxFileBytes = 10L * 1024 * 1024;
@@ -186,11 +187,6 @@ public sealed class JsonlLogWriter : IDisposable
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex PairingLinkPattern = new("mpt://(?:pair|cloud)/[A-Za-z0-9_-]+", RegexOptions.Compiled);
-
-    private static readonly JsonSerializerOptions JsonOptions = new()
-    {
-        PropertyNamingPolicy = null
-    };
 
     private readonly object _gate = new();
     private readonly string _path;
@@ -226,7 +222,7 @@ public sealed class JsonlLogWriter : IDisposable
         var safeMessage = TruncateMessage(Redact(message.TrimEnd()), _maxMessageChars);
         var line = JsonSerializer.Serialize(
             new JsonlHostLogRecord(DateTimeOffset.UtcNow, _moduleId, NormalizeLevel(level), safeMessage),
-            JsonOptions);
+            LogJsonContext.Default.JsonlHostLogRecord);
 
         lock (_gate)
         {
@@ -345,6 +341,9 @@ public sealed class JsonlLogWriter : IDisposable
         sample.Contains(token, StringComparison.OrdinalIgnoreCase);
 
     private sealed record JsonlHostLogRecord(DateTimeOffset Time, string ModuleId, string Level, string Message);
+
+    [JsonSerializable(typeof(JsonlHostLogRecord))]
+    private sealed partial class LogJsonContext : JsonSerializerContext { }
 }
 
 internal sealed class JsonlLogTextWriter : TextWriter

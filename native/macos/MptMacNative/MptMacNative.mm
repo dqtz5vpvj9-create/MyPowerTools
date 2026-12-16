@@ -52,6 +52,26 @@ extern "C" __attribute__((visibility("default"))) void mpt_set_process_name(cons
     }
 }
 
+// Cmd+H and NSRunningApplication.hide leave the Avalonia window visible from
+// the framework's perspective. Listen only for application hide/unhide.
+typedef void (*MptApplicationHiddenChanged)(int);
+extern "C" __attribute__((visibility("default"))) void *mpt_observe_app_hidden(MptApplicationHiddenChanged changed) {
+    if (!NSThread.isMainThread || !NSApp || !changed) return nullptr;
+    NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+    id onHide = [center addObserverForName:NSApplicationDidHideNotification object:NSApp
+                                    queue:nil usingBlock:^(NSNotification *) { changed(1); }];
+    id onShow = [center addObserverForName:NSApplicationDidUnhideNotification object:NSApp
+                                    queue:nil usingBlock:^(NSNotification *) { changed(0); }];
+    changed(NSApp.isHidden ? 1 : 0);
+    return (__bridge_retained void *)@[onHide, onShow];
+}
+
+extern "C" __attribute__((visibility("default"))) void mpt_stop_observing_app_hidden(void *handle) {
+    if (!handle) return;
+    NSArray *tokens = (__bridge_transfer NSArray *)handle;
+    for (id token in tokens) [NSNotificationCenter.defaultCenter removeObserver:token];
+}
+
 extern "C" __attribute__((visibility("default"))) int mpt_set_application_icon(const char *iconPath) {
     @autoreleasepool {
         NSString *path = MptString(iconPath);

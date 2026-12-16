@@ -503,7 +503,7 @@ public sealed class UnitSupervisor : IAsyncDisposable
                     readiness.Address,
                     deadline.Token);
 
-                var payload = JsonSerializer.SerializeToUtf8Bytes(new { command = "ping" });
+                var payload = "{\"command\":\"ping\"}"u8.ToArray();
                 var header = new byte[4];
                 BinaryPrimitives.WriteInt32LittleEndian(header, payload.Length);
                 await stream.WriteAsync(header, deadline.Token);

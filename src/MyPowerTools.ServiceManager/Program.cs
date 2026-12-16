@@ -65,7 +65,12 @@ var eventBus = new UnitEventBus();
 var stateStore = new UnitStateStore(stateRoot);
 var engine = new ServiceManagerEngine(catalog, eventBus, stateStore);
 
+#if NET10_0_OR_GREATER
+// Native macOS helper uses HTTP/2 over a local socket. No TLS, IIS or web assets.
+var builder = WebApplication.CreateSlimBuilder(args);
+#else
 var builder = WebApplication.CreateBuilder(args);
+#endif
 daemonConsole.ConfigureHostLogging(builder.Logging);
 builder.WebHost.SuppressStatusMessages(true);
 builder.Services.AddSingleton(new IpcAuthOptions(ServiceManagerAdminClient.AuthHeaderName, token));

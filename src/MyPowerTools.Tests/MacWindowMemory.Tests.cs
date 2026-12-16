@@ -86,6 +86,28 @@ public sealed class MacWindowMemoryTests
         Assert.Equal(1, trims);
     }
 
+    [Fact]
+    public void ApplicationHideAndWindowMinimizeShareOneTimerAndBothMustClearToRestore()
+    {
+        var callbacks = new List<Action>();
+        var trims = 0;
+        using var memory = new MacWindowMemory(callback =>
+        {
+            callbacks.Add(callback);
+            return new Cancel(() => { });
+        }, () => trims++);
+        memory.SetApplicationHidden(true);
+        memory.SetHidden(true);
+        memory.SetApplicationHidden(false);
+        Assert.Single(callbacks)();
+        Assert.Equal(1, trims);
+        memory.SetHidden(false);
+        memory.SetApplicationHidden(true);
+        memory.SetApplicationHidden(false);
+        callbacks[1]();
+        Assert.Equal(1, trims);
+    }
+
     private sealed class Cancel(Action action) : IDisposable
     {
         public void Dispose() => action();

@@ -259,6 +259,7 @@ $standaloneModules = @(
         SurfaceProject = 'tools/smartbird-thermostat/current-integration/src/SmartBird.Surface/SmartBird.Surface.csproj'
     }
 )
+$nativeManager = $IsMacOS -and -not $SkipNativeBuild -and $MemoryMode -eq 'Extreme'
 foreach ($entry in $projects.GetEnumerator()) {
     $projectPath = Join-Path $repoRoot $entry.Value
     $publishPath = Join-Path $stageRoot $entry.Key
@@ -273,7 +274,12 @@ foreach ($entry in $projects.GetEnumerator()) {
         '-p:DebugType=None',
         '-p:DebugSymbols=false'
     )
-    $publishArguments += Get-MacPublishArguments @macProfile -ExecutableDirectory $executableDirectory
+    $buildNativeManager = $nativeManager -and $entry.Key -eq 'ServiceManager'
+    if ($buildNativeManager) {
+        $publishArguments += @('--self-contained', 'true', '-p:MptMacNativeManager=true')
+    } else {
+        $publishArguments += Get-MacPublishArguments @macProfile -ExecutableDirectory $executableDirectory
+    }
     if ($MemoryMode -eq 'Standard' -and ($entry.Key -eq 'App' -or $entry.Key -eq 'RemoteNotificationsService')) {
         # Single-file apphosts embed managed assemblies and runtime files that
         # codesign treats as unsigned nested code on macOS. Publish the normal
@@ -282,7 +288,9 @@ foreach ($entry in $projects.GetEnumerator()) {
     }
     Write-Host "PUBLISH $($entry.Key): dotnet $($publishArguments -join ' ')"
     Invoke-Native -FilePath 'dotnet' -ArgumentList $publishArguments -Activity "dotnet publish $($entry.Key)"
-    Set-MacMemoryProfile -Directory $publishPath -Mode $MemoryMode
+    if (-not $buildNativeManager) {
+        Set-MacMemoryProfile -Directory $publishPath -Mode $MemoryMode
+    }
 }
 
 # The packaging plists carry a placeholder version. Launch Services, Finder's Get Info and
@@ -317,7 +325,14 @@ Copy-DirectoryContents -Source (Join-Path $stageRoot 'App') -Destination $macRoo
 
 foreach ($helper in $macHelpers) {
     $helperContents = Join-Path (Get-HelperBundleRoot -Helper $helper) 'Contents'
-    Copy-DirectoryContents -Source (Join-Path $stageRoot $helper.Key) -Destination (Join-Path $helperContents 'MacOS')
+    if ($nativeManager -and $helper.Key -eq 'ServiceManager') {
+        # Leave symbols and SDK build metadata in the staging directory.
+        $target = Join-Path $helperContents 'MacOS'
+        New-Item -ItemType Directory -Path $target -Force | Out-Null
+        Copy-Item -LiteralPath (Join-Path $stageRoot "$($helper.Key)/$($helper.Executable)") -Destination $target
+    } else {
+        Copy-DirectoryContents -Source (Join-Path $stageRoot $helper.Key) -Destination (Join-Path $helperContents 'MacOS')
+    }
     Copy-StampedPlist `
         -Source (Join-Path $repoRoot "packaging/macos/Helpers/$($helper.Plist)") `
         -Destination (Join-Path $helperContents 'Info.plist')

@@ -331,7 +331,8 @@ if (-not $SkipCodeSign) {
 }
 
 if ($MemoryMode -eq 'Extreme') {
-    & (Join-Path $PSScriptRoot 'verify-macos-memory-profile.ps1') -AppBundle $appBundle -Architecture $Architecture
+    & (Join-Path $PSScriptRoot 'verify-macos-memory-profile.ps1') -AppBundle $appBundle -Architecture $Architecture `
+        -RequireNativeManager:($IsMacOS -and -not $SkipNativeBuild)
 }
 
 New-Item -ItemType Directory -Path $releaseRoot -Force | Out-Null

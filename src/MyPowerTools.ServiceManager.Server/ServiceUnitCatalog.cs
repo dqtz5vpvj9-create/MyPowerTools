@@ -180,7 +180,7 @@ public sealed class ServiceUnitCatalog
                             var expandedRoot = Expand(rawRoot);
                             if (seenRoots.Add(expandedRoot))
                             {
-                                dataRoots.Add(expandedRoot);
+                                dataRoots.Add(JsonValue.Create(expandedRoot));
                             }
                         }
                     }
@@ -188,7 +188,7 @@ public sealed class ServiceUnitCatalog
 
                 if (seenRoots.Add(toolDataRoot))
                 {
-                    dataRoots.Add(toolDataRoot);
+                    dataRoots.Add(JsonValue.Create(toolDataRoot));
                 }
 
                 node["dataRoots"] = dataRoots;
