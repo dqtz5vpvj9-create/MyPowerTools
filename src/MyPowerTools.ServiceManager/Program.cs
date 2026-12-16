@@ -69,7 +69,11 @@ var payloadRoot = Path.Combine(installRoot, "service-units");
 var catalog = new ServiceUnitCatalog(deployRoot, payloadRoot, dataRoot, installRoot);
 var eventBus = new UnitEventBus();
 var stateStore = new UnitStateStore(stateRoot);
-var engine = new ServiceManagerEngine(catalog, eventBus, stateStore);
+var deployedModules = Path.Combine(Path.GetFullPath(Path.Combine(deployRoot, "..")), "modules");
+var activation = new ComponentActivationPolicy(
+    OperatingSystem.IsMacOS() && Directory.Exists(deployedModules)
+        ? deployedModules : Path.Combine(installRoot, "modules"), stateRoot);
+var engine = new ServiceManagerEngine(catalog, eventBus, stateStore, activation.Allows);
 
 #if NET10_0_OR_GREATER
 // Native macOS helper uses HTTP/2 over a local socket. No TLS, IIS or web assets.

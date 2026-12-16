@@ -369,6 +369,18 @@ public sealed partial class ShellWorkspaceController : IAsyncDisposable
             try
             {
                 var descriptors = await _toolProducts.LoadToolDescriptorsAsync();
+                if (evt.Type == "module.disabled")
+                {
+                    foreach (var tool in descriptors.Where(t => t.State == "disabled" &&
+                                 string.Equals(t.OwnerModuleId, evt.SourceId, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        if (string.Equals(_currentToolId, tool.ToolId, StringComparison.OrdinalIgnoreCase))
+                            await ShowPageAsync(ModulesPage);
+                        if (_dotnetSurfaceLoaderFactory.IsValueCreated)
+                            _dotnetSurfaceLoader.Unload(tool.ToolId);
+                        DisposeCachedWebTools(tool.ToolId);
+                    }
+                }
                 await ReconcileHomeToolsAsync(descriptors);
             }
             catch (Exception ex)

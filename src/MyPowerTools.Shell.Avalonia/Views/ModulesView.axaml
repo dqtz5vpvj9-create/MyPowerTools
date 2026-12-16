@@ -8,32 +8,40 @@
   <StackPanel Margin="{DynamicResource MptPagePadding}" Spacing="{DynamicResource MptSpacingM}">
     <StackPanel Spacing="{DynamicResource MptSpacingXs}">
       <TextBlock Classes="MptPageTitle" Text="{Binding Title}" />
-      <TextBlock Classes="MptPageSubtitle" Text="{Binding Subtitle}" />
+      <TextBlock Classes="MptPageSubtitle" Text="{Binding Subtitle}" TextWrapping="Wrap" />
     </StackPanel>
 
     <TextBlock Classes="MptPageSubtitle"
-               Text="No modules."
+               Text="没有已安装的组件。"
                IsVisible="{Binding IsEmpty}" />
 
     <ItemsControl ItemsSource="{Binding Modules}">
       <ItemsControl.ItemTemplate>
         <DataTemplate x:DataType="vm:ModuleSummaryItemViewModel">
-          <Border Classes="MptModuleCard" Margin="{DynamicResource MptGapBottomL}">
-            <StackPanel Spacing="{DynamicResource MptSpacingS}">
-              <Grid adaptive:MptAdaptiveLayout.StackBelow="600" ColumnDefinitions="*,Auto">
-                <TextBlock Classes="MptSectionTitle" Text="{Binding DisplayName}" />
-                <TextBlock Grid.Column="1" Classes="MptMeta" Text="{Binding State}" />
-              </Grid>
-              <TextBlock Classes="MptPageSubtitle" Text="{Binding Summary}" />
-              <TextBlock Classes="MptMeta" Text="{Binding Identity}" />
-              <TextBlock Classes="MptMeta" Text="{Binding PermissionSummary}" TextWrapping="Wrap" />
-              <StackPanel adaptive:MptAdaptiveLayout.StackBelow="480" Orientation="Horizontal" Spacing="{DynamicResource MptSpacingS}">
-                <controls:MptButton Content="Details" Command="{Binding DetailsCommand}" MinHeight="32" MinWidth="76" />
-                <controls:MptButton Content="Settings" Command="{Binding SettingsCommand}" MinHeight="32" MinWidth="76" />
-                <controls:MptButton Content="Logs" Command="{Binding LogsCommand}" MinHeight="32" MinWidth="76" />
-                <controls:MptButton Content="{Binding ToggleLabel}" Command="{Binding ToggleEnabledCommand}" MinHeight="32" MinWidth="76" />
+          <Border Classes="MptModuleCard" Margin="{DynamicResource MptGapBottomS}">
+            <Grid ColumnDefinitions="*,Auto" ColumnSpacing="{DynamicResource MptSpacingS}">
+              <StackPanel Spacing="{DynamicResource MptSpacingXs}">
+                <TextBlock Classes="MptCardTitle" Text="{Binding DisplayName}" TextWrapping="Wrap" />
+                <TextBlock Classes="MptMeta" Text="{Binding State}" TextWrapping="Wrap" />
+                <TextBlock Classes="MptPageSubtitle" Text="{Binding Summary}" TextWrapping="Wrap"
+                           IsVisible="{Binding Enabled}" />
+                <Expander Header="详情与诊断" HorizontalAlignment="Stretch">
+                  <StackPanel Spacing="{DynamicResource MptSpacingS}">
+                    <TextBlock Classes="MptMeta" Text="{Binding Identity}" TextWrapping="Wrap" />
+                    <TextBlock Classes="MptMeta" Text="{Binding PermissionSummary}" TextWrapping="Wrap" />
+                    <StackPanel adaptive:MptAdaptiveLayout.StackBelow="360" Orientation="Horizontal"
+                                Spacing="{DynamicResource MptSpacingS}">
+                      <controls:MptButton Content="详情" Command="{Binding DetailsCommand}" />
+                      <controls:MptButton Content="设置" Command="{Binding SettingsCommand}" IsEnabled="{Binding Enabled}" />
+                      <controls:MptButton Content="日志" Command="{Binding LogsCommand}" />
+                    </StackPanel>
+                  </StackPanel>
+                </Expander>
               </StackPanel>
-            </StackPanel>
+              <controls:MptButton Grid.Column="1" Content="{Binding ToggleLabel}"
+                                  Command="{Binding ToggleEnabledCommand}" VerticalAlignment="Top"
+                                  MinHeight="34" MinWidth="76" />
+            </Grid>
           </Border>
         </DataTemplate>
       </ItemsControl.ItemTemplate>

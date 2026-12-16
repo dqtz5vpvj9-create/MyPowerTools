@@ -214,6 +214,25 @@ class CpuGateTests(unittest.TestCase):
         self.assertEqual(1, code)
         self.assertIn('Missing required hosts: Enabled.Service', report['issues'])
 
+    def test_component_switch_controls_required_and_forbidden_services(self):
+        path = self.app / 'Contents/MacOS/modules/suite/modules/member/ui/tool.json'
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps(dict(toolId='example', ownerModuleId='suite.member')))
+        state = self.app.parent / 'modules.enabled.json'
+        state.write_text(json.dumps(dict(DefaultMode='allowlist', EnabledModules=[])))
+        options = ('--module-state', str(state))
+        unit = self.units / 'example.json'
+        unit.write_text(json.dumps(dict(toolId='example', exec='Fixture.Service', autostart=True)))
+        self.assertEqual(0, self.run_gate(options)[0])
+        before = processes()
+        before[33] = dict(before[10], name='Fixture.Service')
+        code, report = self.run_gate(options, before=before)
+        self.assertEqual(1, code)
+        self.assertIn('Disabled hosts still running: Fixture.Service', report['issues'])
+        state.write_text(json.dumps(dict(DefaultMode='allowlist', EnabledModules=['SUITE.MEMBER'])))
+        self.assertEqual(1, self.run_gate(options)[0])
+        self.assertEqual(0, self.run_gate(options, before=before)[0])
+
     def test_only_autostart_services_must_be_running(self):
         for autostart in (True, False):
             with self.subTest(autostart=autostart):

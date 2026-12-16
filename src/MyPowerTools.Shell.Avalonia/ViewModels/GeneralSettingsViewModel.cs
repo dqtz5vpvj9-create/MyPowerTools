@@ -16,7 +16,8 @@ public sealed class GeneralSettingsViewModel : ShellPageViewModel
         Func<Task> openSystem,
         DevSourceSyncService? devSource = null,
         IReadOnlyList<GlobalHotkeyViewModel>? globalHotkeys = null,
-        Func<Task>? openShortcuts = null)
+        Func<Task>? openShortcuts = null,
+        Func<Task>? openComponents = null)
         : base("Settings", "Make MyPowerTools work the way you like.", "ready")
     {
         _selectTheme = selectTheme ?? throw new ArgumentNullException(nameof(selectTheme));
@@ -41,6 +42,7 @@ public sealed class GeneralSettingsViewModel : ShellPageViewModel
         _selectedTheme = Themes.FirstOrDefault(choice =>
             string.Equals(choice.Id, selectedTheme, StringComparison.OrdinalIgnoreCase))
             ?? Themes[0];
+        OpenComponentsCommand = new AsyncRelayCommand(openComponents ?? openSystem);
         OpenSystemCommand = new AsyncRelayCommand(openSystem);
         OpenShortcutsCommand = new AsyncRelayCommand(openShortcuts ?? (() => Task.CompletedTask));
         DevSource = devSource is null ? null : new DevSourceSettingsViewModel(devSource);
@@ -111,6 +113,7 @@ public sealed class GeneralSettingsViewModel : ShellPageViewModel
     public string BackgroundHint => OperatingSystem.IsAndroid()
         ? "开启接收等后台任务后，可从通知返回 MyPowerTools 或停止任务。" : "Click the MyPowerTools icon near the clock to reopen it, or right-click it to quit.";
     public IReadOnlyList<ThemeChoiceViewModel> Themes { get; }
+    public ICommand OpenComponentsCommand { get; }
     public ICommand OpenSystemCommand { get; }
     public ICommand OpenShortcutsCommand { get; }
     public DevSourceSettingsViewModel? DevSource { get; }

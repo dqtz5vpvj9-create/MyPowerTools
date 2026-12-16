@@ -16,10 +16,13 @@ public sealed class ServiceManagerEngine : IAsyncDisposable
     private readonly UnitStateStore _stateStore;
     private readonly ConcurrentDictionary<string, UnitSupervisor> _supervisors = new(StringComparer.OrdinalIgnoreCase);
     private readonly SemaphoreSlim _reloadGate = new(1, 1);
+    private readonly Func<string, bool>? _allowsActivation;
     private int _disposed;
 
-    public ServiceManagerEngine(ServiceUnitCatalog catalog, UnitEventBus events, UnitStateStore stateStore)
+    public ServiceManagerEngine(ServiceUnitCatalog catalog, UnitEventBus events, UnitStateStore stateStore,
+        Func<string, bool>? allowsActivation = null)
     {
+        _allowsActivation = allowsActivation;
         _catalog = catalog;
         _events = events;
         _stateStore = stateStore;
@@ -76,7 +79,7 @@ public sealed class ServiceManagerEngine : IAsyncDisposable
         {
             if (!_supervisors.TryGetValue(manifest.Id, out var supervisor))
             {
-                supervisor = new UnitSupervisor(manifest, _events, _stateStore);
+                supervisor = new UnitSupervisor(manifest, _events, _stateStore, _allowsActivation);
                 _supervisors[manifest.Id] = supervisor;
                 activation.Add(supervisor);
                 continue;
@@ -98,12 +101,14 @@ public sealed class ServiceManagerEngine : IAsyncDisposable
         foreach (var supervisor in activation)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (await supervisor.TryReadoptAsync(cancellationToken))
+            var adopted = await supervisor.TryReadoptAsync(cancellationToken);
+            if (!supervisor.ActivationAllowed)
             {
+                if (adopted) await supervisor.StopAsync(cancellationToken);
                 continue;
             }
 
-            if (supervisor.Manifest.Autostart)
+            if (!adopted && supervisor.Manifest.Autostart)
             {
                 await supervisor.StartAsync(cancellationToken);
             }

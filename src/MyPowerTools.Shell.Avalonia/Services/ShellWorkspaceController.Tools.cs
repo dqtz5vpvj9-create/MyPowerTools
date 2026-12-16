@@ -297,6 +297,12 @@ public sealed partial class ShellWorkspaceController
         string routeId,
         ShellCommandFaultContext identity)
     {
+        if (descriptor.State == "disabled")
+        {
+            await ShowPageAsync(ModulesPage);
+            SetStatus($"请先启用 {descriptor.Title}。");
+            return;
+        }
         var toolId = descriptor.ToolId;
         _currentToolRouteId = routeId;
         _navigation.Navigate(ShellRoute.ForTool(toolId, routeId), addToHistory: true);

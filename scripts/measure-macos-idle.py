@@ -164,6 +164,24 @@ def show_snapshot(app, version, output):
     return int(bool(errors))
 
 
+def disabled_tools(app, state_file):
+    if not state_file.is_file():
+        return set()
+    state = json.loads(state_file.read_text(encoding='utf-8-sig'))
+    denied = {name.casefold() for name in state.get('DisabledModules') or []}
+    allowed = {name.casefold() for name in state.get('EnabledModules') or []}
+    opt_in = (state.get('DefaultMode') or '').casefold() == 'allowlist'
+    disabled = set()
+    modules = app / 'Contents/MacOS/modules'
+    for pattern in ('*/ui/tool.json', '*/modules/*/ui/tool.json'):
+        for path in modules.glob(pattern):
+            tool = json.loads(path.read_text(encoding='utf-8-sig'))
+            owner = tool.get('ownerModuleId', '').casefold()
+            if owner and (owner in denied or (opt_in and owner not in allowed)):
+                disabled.add(tool['toolId'].casefold())
+    return disabled
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--app', type=Path, default=Path('/Applications/MyPowerTools.app'))
@@ -178,6 +196,8 @@ def main():
                         help='Separate comparison after explicitly closing the UI. Require Shell to stay absent.')
     parser.add_argument('--footprint', action='store_true',
                         help='Also record physical footprint and wake-up counters using macOS libproc')
+    parser.add_argument('--module-state', type=Path,
+                        default=Path.home() / 'Library/Application Support/MyPowerTools/state/modules.enabled.json')
     parser.add_argument('--required-host', action='append', default=[], help='Host required by an explicitly enabled background task')
     args = parser.parse_args()
     if not args.snapshot and not args.output:
@@ -214,11 +234,22 @@ def main():
         required.discard('MyPowerTools.Shell.Avalonia')
         if any(row['name'] == 'MyPowerTools.Shell.Avalonia' for row in before.values()):
             issues.add('Shell must have exited for the closed UI comparison.')
+    disabled = disabled_tools(app, args.module_state)
+    blocked, enabled = set(), set()
     for path in (app / 'Contents/MacOS/ServiceUnits/units').glob('*.json'):
         manifest = json.loads(path.read_text(encoding='utf-8-sig'))
         name = Path(manifest['exec']).name
-        if manifest.get('autostart', False): required.add(name)
+        if manifest.get('toolId', '').casefold() in disabled:
+            blocked.add(name)
+        else:
+            enabled.add(name)
+            if manifest.get('autostart', False):
+                required.add(name)
     running_names = {row['name'] for row in before.values()}
+    # A shared executable cannot be attributed to a single sibling from its name alone.
+    unexpected = (blocked - enabled) & running_names
+    if unexpected:
+        issues.add('Disabled hosts still running: ' + ', '.join(sorted(unexpected)))
     missing = required - running_names
     if missing:
         issues.add('Missing required hosts: ' + ', '.join(sorted(missing)))

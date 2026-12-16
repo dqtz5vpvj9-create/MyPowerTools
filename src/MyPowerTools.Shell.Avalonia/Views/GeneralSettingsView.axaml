@@ -15,6 +15,16 @@
       <TextBlock Classes="MptPageSubtitle" Text="{Binding Subtitle}" />
     </StackPanel>
 
+    <Border Classes="MptSettingsSection">
+      <StackPanel Spacing="{DynamicResource MptSpacingS}">
+        <TextBlock Classes="MptCardTitle" Text="功能组件" />
+        <TextBlock Classes="MptPageSubtitle" TextWrapping="Wrap"
+                   Text="只开启需要的工具。关闭组件会停止它的后台任务，保留已保存的设置。" />
+        <controls:MptButton Content="管理组件" HorizontalAlignment="Left"
+                            Command="{Binding OpenComponentsCommand}" />
+      </StackPanel>
+    </Border>
+
     <!-- Appearance -->
     <Border Classes="MptSettingsSection">
       <Grid x:Name="AppearanceLayoutGrid"

@@ -22,6 +22,8 @@ namespace MyPowerTools.ServiceManager.Server;
 /// </summary>
 public sealed class UnitSupervisor : IAsyncDisposable
 {
+    private readonly Func<string, bool>? _allowsActivation;
+    internal bool ActivationAllowed => _allowsActivation?.Invoke(ToolId) ?? true;
     private ServiceUnitManifest _manifest;
     private readonly UnitEventBus _events;
     private readonly UnitLogStore _logs;
@@ -40,8 +42,10 @@ public sealed class UnitSupervisor : IAsyncDisposable
     private long _restartGeneration;
     private Task _scheduledRestart = Task.CompletedTask;
 
-    public UnitSupervisor(ServiceUnitManifest manifest, UnitEventBus events, UnitStateStore stateStore)
+    public UnitSupervisor(ServiceUnitManifest manifest, UnitEventBus events, UnitStateStore stateStore,
+        Func<string, bool>? allowsActivation = null)
     {
+        _allowsActivation = allowsActivation;
         _manifest = manifest;
         _events = events;
         _stateStore = stateStore;
@@ -311,6 +315,14 @@ public sealed class UnitSupervisor : IAsyncDisposable
         CancellationToken cancellationToken,
         bool resetRestartBudget = false)
     {
+        // Covers explicit launches, manifest replacements and delayed crash restarts.
+        if (!ActivationAllowed)
+        {
+            _lastError = $"Enable the component for {ToolId} before starting this service.";
+            Transition(ServiceUnitState.Inactive, _lastError);
+            return Snapshot();
+        }
+
         if (_process is not null && IsAlive(_process))
         {
             return Snapshot();

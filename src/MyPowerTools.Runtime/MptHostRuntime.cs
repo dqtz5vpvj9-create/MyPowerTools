@@ -694,14 +694,22 @@ public sealed partial class MptHostRuntime : IAsyncDisposable
 
     public async Task<ModuleDetailSnapshot> SetModuleEnabledAsync(string moduleId, bool enabled, CancellationToken cancellationToken = default)
     {
+        await _catalogRefreshLock.WaitAsync(cancellationToken);
+        try
+        {
+            return await ApplyModuleSwitchAsync(moduleId, enabled);
+        }
+        finally
+        {
+            _catalogRefreshLock.Release();
+        }
+    }
+
+    private async Task<ModuleDetailSnapshot> ApplyModuleSwitchAsync(string moduleId, bool enabled)
+    {
         var module = _packageRegistry.FindModule(moduleId)
             ?? throw new KeyNotFoundException($"Module '{moduleId}' was not found.");
-
-        if (!enabled)
-        {
-            await StopModuleEventStreamAsync(moduleId);
-        }
-
+        // Once committed, finish cleanup even if the RPC client navigates away.
         _moduleStateStore.SetModuleEnabled(moduleId, enabled);
         var nextStatus = enabled ? InitialStatus(module) : DisabledStatus(module);
         lock (_commandGate)
@@ -709,15 +717,26 @@ public sealed partial class MptHostRuntime : IAsyncDisposable
             _warming.Remove(moduleId);
             RecordModuleStatus(module, nextStatus);
             ReplaceDynamicCommands(moduleId, []);
+            if (!enabled) PublishDynamicCommands();
         }
 
+        var failures = new List<Exception>();
+        if (!enabled)
+        {
+            try { await StopModuleEventStreamAsync(moduleId); }
+            catch (Exception error) { failures.Add(error); }
+            try { await DisableModuleResourcesAsync(module, CancellationToken.None); }
+            catch (Exception error) { failures.Add(error); }
+        }
+
+        // On enable the observer should see its service already available.
+        await ApplyServiceSwitchAsync(moduleId, enabled, failures);
         if (enabled)
         {
-            await EnableModuleResourcesAsync(module, cancellationToken);
-        }
-        else
-        {
-            await DisableModuleResourcesAsync(module, cancellationToken);
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(_startupLifetime.Token);
+            deadline.CancelAfter(TimeSpan.FromSeconds(25));
+            try { await EnableModuleResourcesAsync(module, deadline.Token); }
+            catch (OperationCanceledException error) { failures.Add(error); }
         }
 
         lock (_commandGate) _commandIndex.Rebuild(EnabledModules(), _dynamicCommands, _toolRegistry.Tools);
@@ -731,7 +750,59 @@ public sealed partial class MptHostRuntime : IAsyncDisposable
             StartModuleEventStream(moduleId);
         }
 
+        if (failures.Count > 0)
+        {
+            var cleanupFailure = new AggregateException(failures);
+            var message = $"Component setting saved, but resource synchronization failed: {LogRouter.Redact(cleanupFailure.Message)}";
+            _logRouter.Append(module.Module.Manifest.PackageId, moduleId, "error", message);
+            throw new InvalidOperationException(message, cleanupFailure);
+        }
         return GetModuleDetail(moduleId);
+    }
+
+    private async Task ApplyServiceSwitchAsync(string moduleId, bool enabled, List<Exception> failures)
+    {
+        if (!_capabilityProviders.TryGetValue("service.units", out var provider) ||
+            provider is not Sdk.IServiceUnitClientFactory factory) return;
+
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        foreach (var tool in _toolRegistry.Tools.Where(tool =>
+                     string.Equals(tool.OwnerModuleId, moduleId, StringComparison.OrdinalIgnoreCase)))
+        {
+            Sdk.IServiceUnitClient client;
+            IReadOnlyList<Sdk.ServiceUnitSnapshot> units;
+            try
+            {
+                client = factory.ForTool(tool.ToolId);
+                units = await client.ListAsync(deadline.Token);
+            }
+            catch (Exception error)
+            {
+                failures.Add(error);
+                continue;
+            }
+            foreach (var unit in units)
+            {
+                if (!string.Equals(unit.ToolId, tool.ToolId, StringComparison.OrdinalIgnoreCase)) continue;
+                try
+                {
+                    if (!enabled)
+                    {
+                        // Also cancel a pending crash restart when there is no live PID.
+                        var stopped = await client.StopAsync(unit.Id, deadline.Token);
+                        if (stopped.Pid is not null || stopped.State != Sdk.ServiceUnitState.Inactive)
+                            throw new InvalidOperationException($"Service {unit.Id} did not stop.");
+                    }
+                    else if (unit.Autostart && unit.State is Sdk.ServiceUnitState.Inactive or Sdk.ServiceUnitState.Failed)
+                    {
+                        var started = await client.StartAsync(unit.Id, deadline.Token);
+                        if (started.State is Sdk.ServiceUnitState.Inactive or Sdk.ServiceUnitState.Failed)
+                            throw new InvalidOperationException($"Service {unit.Id} did not start.");
+                    }
+                }
+                catch (Exception error) { failures.Add(error); }
+            }
+        }
     }
 
     public void StartModuleEventPump()
@@ -1137,7 +1208,7 @@ public sealed partial class MptHostRuntime : IAsyncDisposable
     {
         var command = _commandIndex.Find(request.CommandId);
         _commandHistory.Add(request, command, "accepted");
-        if (command is null)
+        if (command is null || !_moduleStateStore.IsEnabled(command.ModuleId))
         {
             var failed = new Sdk.CommandExecutionResult(
                 request.InvocationId,
@@ -1438,7 +1509,7 @@ public sealed partial class MptHostRuntime : IAsyncDisposable
 
     private async Task DisableModuleResourcesAsync(RuntimeModuleRecord module, CancellationToken cancellationToken)
     {
-        if (!TryGetTransportRuntime(module, out var runtime))
+        if (!TryGetTransportRuntime(module, out var runtime, forCleanup: true))
         {
             return;
         }
@@ -1463,6 +1534,7 @@ public sealed partial class MptHostRuntime : IAsyncDisposable
             {
                 ["message"] = message
             });
+            throw;
         }
     }
 
@@ -1568,6 +1640,8 @@ public sealed partial class MptHostRuntime : IAsyncDisposable
             _moduleEventPumpCancellations[moduleId] = moduleCancellation;
             try
             {
+                // A concurrent stop can arrive just before the cancellation source is published.
+                if (!_moduleStateStore.IsEnabled(moduleId)) return;
                 var context = CreateModuleContext(module);
                 var cursor = new Sdk.EventCursor(ResolveEventStreamCursor(module));
                 await foreach (var evt in runtime.SubscribeEventsAsync(module, context, cursor, moduleCancellation.Token).WithCancellation(moduleCancellation.Token))
@@ -1578,7 +1652,7 @@ public sealed partial class MptHostRuntime : IAsyncDisposable
 
                 _moduleEventPumpFailures[moduleId] = 0;
                 lastErrorMessage = null;
-                await Task.Delay(TimeSpan.FromSeconds(1), pumpToken);
+                await Task.Delay(TimeSpan.FromSeconds(1), moduleCancellation.Token);
             }
             catch (OperationCanceledException) when (moduleCancellation.IsCancellationRequested || pumpToken.IsCancellationRequested)
             {
@@ -1613,7 +1687,7 @@ public sealed partial class MptHostRuntime : IAsyncDisposable
                     return;
                 }
 
-                await DelayEventPumpRetryAsync(moduleId, pumpToken);
+                await DelayEventPumpRetryAsync(moduleId, moduleCancellation.Token);
             }
             finally
             {
@@ -1825,9 +1899,10 @@ public sealed partial class MptHostRuntime : IAsyncDisposable
         return _cancelledInvocations.ContainsKey(invocationId);
     }
 
-    private bool TryGetTransportRuntime(RuntimeModuleRecord module, out IModuleTransportRuntime runtime)
+    private bool TryGetTransportRuntime(RuntimeModuleRecord module, out IModuleTransportRuntime runtime, bool forCleanup = false)
     {
-        if (module.Entrypoint is not null && _transportRuntimes.TryGetValue(module.Entrypoint.Kind, out runtime!))
+        if ((forCleanup || _moduleStateStore.IsEnabled(module.Module.Manifest.Id)) &&
+            module.Entrypoint is not null && _transportRuntimes.TryGetValue(module.Entrypoint.Kind, out runtime!))
         {
             return true;
         }
@@ -2019,6 +2094,8 @@ public sealed partial class MptHostRuntime : IAsyncDisposable
 
     private void RecordModuleStatus(RuntimeModuleRecord module, MyPowerTools.Abstractions.ModuleStatusSnapshot status)
     {
+        // A late health response cannot re-enable a component.
+        if (status.State != "disabled" && !_moduleStateStore.IsEnabled(module.Module.Manifest.Id)) return;
         status = DetachModuleStatus(status);
         var previousState = module.Status.State;
         _packageRegistry.UpdateStatus(module.Module.Manifest.Id, status);
@@ -2097,7 +2174,7 @@ public sealed partial class MptHostRuntime : IAsyncDisposable
     private IReadOnlyList<RuntimeModuleRecord> EnabledModules()
     {
         return _packageRegistry.Modules
-            .Where(module => module.Status.State != "disabled")
+            .Where(module => module.Status.State != "disabled" && _moduleStateStore.IsEnabled(module.Module.Manifest.Id))
             .ToArray();
     }
 

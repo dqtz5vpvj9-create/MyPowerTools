@@ -17,7 +17,7 @@ public static class ShellPageRefreshRouter
             "module.enabled" or "module.disabled" or "registry.loaded" or "commands.dynamic.refreshed" => new(
                 ReloadCommands: true,
                 ReloadShortcutCatalog: true,
-                ReloadHomeTools: evt.Type == "registry.loaded",
+                ReloadHomeTools: evt.Type is "registry.loaded" or "module.enabled" or "module.disabled",
                 ReloadCurrentPage: currentPage is "Dashboard" or "Modules" or "Packages" or "Diagnostics"
                     or "Tools"),
             "runtime.process.restart" or "runtime.process.policy" or "runtime.process.policy.expired"

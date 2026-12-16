@@ -261,7 +261,7 @@ public sealed record CommandPaletteHistoryItemViewModel(string CommandId, string
 public sealed class ModulesViewModel : ShellPageViewModel
 {
     public ModulesViewModel(IReadOnlyList<ModuleSummaryItemViewModel> modules)
-        : base("Modules", $"{modules.Count} modules", modules.Count == 0 ? "empty" : "ready")
+        : base("功能组件", $"已启用 {modules.Count(m => m.Enabled)} / {modules.Count} · 关闭最后一个使用共享宿主的组件时，宿主也会退出。", modules.Count == 0 ? "empty" : "ready")
     {
         Modules = modules;
     }

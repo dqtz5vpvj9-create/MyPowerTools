@@ -183,7 +183,7 @@ public sealed class HostControlClient : IDisposable
 
     public async Task<HostProto.ModuleDetail> SetModuleEnabledAsync(string moduleId, bool enabled, CancellationToken cancellationToken = default)
     {
-        return await _client.SetModuleEnabledAsync(new HostProto.SetModuleEnabledRequest { ModuleId = moduleId, Enabled = enabled }, deadline: DefaultDeadline(), cancellationToken: cancellationToken);
+        return await _client.SetModuleEnabledAsync(new HostProto.SetModuleEnabledRequest { ModuleId = moduleId, Enabled = enabled }, deadline: DefaultDeadline(60), cancellationToken: cancellationToken);
     }
 
     public async Task<HostProto.ListCommandsResponse> ListCommandsAsync(string query = "", CancellationToken cancellationToken = default)

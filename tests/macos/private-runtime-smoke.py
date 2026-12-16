@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Exercise the packaged CLI and an isolated, empty gRPC host on a macOS builder."""
+import json
 import os
 from pathlib import Path
 import platform
@@ -23,7 +24,23 @@ def check_single_manager(root, work):
         return subprocess.Popen([*command, 'test.' + uuid.uuid4().hex], cwd=work, env=env,
                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
 
+    # Two isolated services share the same executable. Only the enabled one may run.
+    state = data / 'state'
+    state.mkdir(parents=True)
+    (state / 'modules.enabled.json').write_text(json.dumps(
+        dict(DefaultMode='allowlist', EnabledModules=['suite.on'], DisabledModules=[])))
+    units = work / 'units/units'
+    units.mkdir(parents=True)
+    for name in ('off', 'on'):
+        ui = work / 'modules/suite/modules' / name / 'ui'
+        ui.mkdir(parents=True)
+        (ui / 'tool.json').write_text(json.dumps(dict(toolId=name, ownerModuleId='suite.' + name)))
+        (units / (name + '.json')).write_text(json.dumps(dict(
+            id='fixture.' + name, toolId=name, exec='/usr/bin/touch',
+            arguments=[str(work / name)], autostart=True, restartPolicy=dict(maxRestarts=0))))
+
     for attempt in range(2):
+        (work / 'on').unlink(missing_ok=True)
         owner = launch()
         try:
             deadline = time.monotonic() + 15
@@ -31,6 +48,10 @@ def check_single_manager(root, work):
                 time.sleep(0.05)
             if not sock.is_socket() or owner.poll() is not None:
                 raise RuntimeError('Manager did not acquire the isolated endpoint.')
+            while not (work / 'on').exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            if not (work / 'on').exists() or (work / 'off').exists():
+                raise RuntimeError('Incorrect component activation during reconciliation.')
             inode = sock.stat().st_ino
             duplicate = launch()
             try:
@@ -46,6 +67,9 @@ def check_single_manager(root, work):
                 owner.wait(timeout=8)
             # Force a fresh bind during recovery while keeping the ownership file.
             sock.unlink(missing_ok=True)
+    if (work / 'off').exists():
+        raise RuntimeError('Disabled component started after recovery.')
+    print('Component switches verified on manager startup and recovery.')
     print('Manager socket ownership and recovery after an abrupt exit verified.')
 
 

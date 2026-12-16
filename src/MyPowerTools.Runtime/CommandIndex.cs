@@ -85,7 +85,7 @@ public sealed class CommandIndex
 
         if (dynamicCommands is not null)
         {
-            foreach (var command in dynamicCommands)
+            foreach (var command in dynamicCommands.Where(item => activeModuleIds.Contains(item.ModuleId)))
             {
                 AddOrReplace(command);
             }

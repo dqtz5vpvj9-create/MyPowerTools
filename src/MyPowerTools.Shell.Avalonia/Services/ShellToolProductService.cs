@@ -82,7 +82,7 @@ public sealed class ShellToolProductService
 
     public static bool IsVisibleInProduct(HostProto.ToolDescriptor tool)
     {
-        return !string.Equals(tool.Availability, "paused", StringComparison.OrdinalIgnoreCase);
+        return tool.State != "disabled" && !string.Equals(tool.Availability, "paused", StringComparison.OrdinalIgnoreCase);
     }
 
     public async Task<HostProto.ToolDescriptor> LoadToolAsync(string toolId, CancellationToken cancellationToken = default)

@@ -141,10 +141,14 @@ public sealed partial class ShellWorkspaceController
         return _contentHost.Content as ExternalSdkToolView;
     }
 
-    private void DisposeCachedWebTools()
+    private void DisposeCachedWebTools(string? toolId = null)
     {
         foreach (var page in _cachedWebTools.Values.ToArray())
         {
+            if (toolId is not null && !string.Equals(toolId, page.ToolId, StringComparison.OrdinalIgnoreCase))
+                continue;
+            _cachedWebTools.Remove(page.Key);
+            if (page.Key == _activeWebToolKey) _activeWebToolKey = null;
             try
             {
                 SetWebSessionActive(page.Session, false);
@@ -155,7 +159,11 @@ public sealed partial class ShellWorkspaceController
             _webSurfaceHost?.Children.Remove(page.View);
             page.ViewModel.Dispose();
         }
-        _cachedWebTools.Clear();
+        if (toolId is not null)
+        {
+            if (_activeWebToolKey is null && _webSurfaceHost is not null) _webSurfaceHost.IsVisible = false;
+            return;
+        }
         _activeWebToolKey = null;
         if (_webSurfaceHost is not null)
         {

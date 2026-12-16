@@ -818,17 +818,26 @@ public sealed class GrpcIpcModuleRuntime : IModuleTransportRuntime, IModuleTrans
                 return;
             }
 
-            await host.DisposeModuleAsync(module.Module.Manifest.Id, cancellationToken);
-            if (_initializedModules.TryGetValue(poolKey, out var modules))
+            try
             {
-                modules.Remove(module.Module.Manifest.Id);
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                timeout.CancelAfter(TimeSpan.FromSeconds(10));
+                await host.DisposeModuleAsync(module.Module.Manifest.Id, timeout.Token);
             }
-
-            var anyEnabledModuleStillUsesPool = _initializedModules.TryGetValue(poolKey, out var remaining) &&
-                remaining.Any(id => enabledModuleIds.Contains(id));
-            if (!anyEnabledModuleStillUsesPool)
+            finally
             {
-                await RemoveHostCoreAsync(poolKey, host);
+                // Even a disconnected or hung sidecar must release its last pool reference.
+                if (_initializedModules.TryGetValue(poolKey, out var modules))
+                {
+                    modules.Remove(module.Module.Manifest.Id);
+                }
+
+                var anyEnabledModuleStillUsesPool = _initializedModules.TryGetValue(poolKey, out var remaining) &&
+                    remaining.Any(id => enabledModuleIds.Contains(id));
+                if (!anyEnabledModuleStillUsesPool)
+                {
+                    await RemoveHostCoreAsync(poolKey, host);
+                }
             }
         }
         finally

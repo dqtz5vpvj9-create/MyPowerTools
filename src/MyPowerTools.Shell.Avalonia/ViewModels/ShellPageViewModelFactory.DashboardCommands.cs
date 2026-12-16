@@ -200,7 +200,7 @@ public static partial class ShellPageViewModelFactory
                     module.Enabled,
                     $"{module.PackageId} · {module.ModuleId}",
                     $"{permissionSummary} · Requirements: {module.Requirements.Count}",
-                    module.Enabled ? "Disable" : "Enable",
+                    module.Enabled ? "停用" : "启用",
                     hasElevatedPermissions,
                     new AsyncRelayCommand(() => showDetails?.Invoke(module.ModuleId) ?? Task.CompletedTask),
                     new AsyncRelayCommand(() => showSettings?.Invoke(module.ModuleId) ?? Task.CompletedTask),

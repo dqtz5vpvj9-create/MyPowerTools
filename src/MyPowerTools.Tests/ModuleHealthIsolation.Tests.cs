@@ -6,6 +6,7 @@ using MyPowerTools.Runtime;
 using ModuleContext = MyPowerTools.Abstractions.ModuleContext;
 using ModuleStatusSnapshot = MyPowerTools.Abstractions.ModuleStatusSnapshot;
 using SettingsSchemaDocument = MyPowerTools.Abstractions.SettingsSchemaDocument;
+using SettingsValidationResult = MyPowerTools.Abstractions.SettingsValidationResult;
 using SettingsPatch = MyPowerTools.Abstractions.SettingsPatch;
 using SettingsSnapshotDocument = MyPowerTools.Abstractions.SettingsSnapshotDocument;
 using MptCommandDescriptor = MyPowerTools.Abstractions.MptCommandDescriptor;
@@ -41,7 +42,15 @@ public sealed class ModuleHealthIsolationTests
             Assert.NotEmpty(runtime.GetDashboardSnapshot().Cards);
             Assert.False(runtime.StartupCommandCompletion.IsCompleted);
 
-            if (action == "disable") await runtime.SetModuleEnabledAsync(id, false);
+            if (action == "disable")
+            {
+                await runtime.SetModuleEnabledAsync(id, false);
+                await runtime.GetSettingsSchemaAsync(id, CancellationToken.None);
+                var saved = await runtime.UpdateSettingsWithApplyAsync(new SettingsPatch(
+                    id, runtime.GetSettings(id).Revision, new JsonObject { ["example"] = true }), CancellationToken.None);
+                Assert.True(saved.Snapshot.Values["example"]!.GetValue<bool>());
+                Assert.Equal(0, transport.SettingsCalls);
+            }
             if (action == "reload") runtime.Load(modules);
             if (action == "quit")
             {
@@ -73,6 +82,7 @@ public sealed class ModuleHealthIsolationTests
         public string? Blocked { get; private set; }
         public int BlockedCalls { get; private set; }
         public int LateLists { get; private set; }
+        public int SettingsCalls { get; private set; }
 
         public async ValueTask<ModuleStatusSnapshot?> GetStatusAsync(RuntimeModuleRecord module,
             ModuleContext context, CancellationToken cancellationToken)
@@ -98,7 +108,18 @@ public sealed class ModuleHealthIsolationTests
 
         public ValueTask<SettingsSchemaDocument> GetSettingsSchemaAsync(RuntimeModuleRecord module,
             ModuleContext context, CancellationToken token)
-            => ValueTask.FromResult(new SettingsSchemaDocument(module.Module.Manifest.Id, "{}"));
+        {
+            SettingsCalls++;
+            return ValueTask.FromResult(new SettingsSchemaDocument(module.Module.Manifest.Id, "{}"));
+        }
+
+        public ValueTask<SettingsValidationResult> ValidateSettingsAsync(RuntimeModuleRecord module,
+            ModuleContext context, SettingsPatch patch, CancellationToken token)
+        {
+            SettingsCalls++;
+            return ValueTask.FromResult(new SettingsValidationResult(true, []));
+        }
+
         public ValueTask<CommandExecutionResult> ExecuteCommandAsync(RuntimeModuleRecord module, ModuleContext context,
             CommandRequest request, CancellationToken cancellationToken) => throw new InvalidOperationException();
     }

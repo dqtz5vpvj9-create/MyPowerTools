@@ -100,7 +100,8 @@ public sealed partial class ShellWorkspaceController
                 () => ShowPageAsync(SystemPage),
                 // Developer source sync is a build-tooling feature; only dev runtimes surface it.
                 ShellRuntimeIdentityResolver.Resolve(AppContext.BaseDirectory).IsDevelopment ? _devSource : null,
-                openShortcuts: () => ShowPageAsync(ShortcutsPage))
+                openShortcuts: () => ShowPageAsync(ShortcutsPage),
+                openComponents: () => ShowPageAsync(ModulesPage))
         });
         SetStatus("Settings opened.");
         return Task.CompletedTask;
