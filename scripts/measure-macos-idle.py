@@ -15,8 +15,7 @@ REQUIRED = {'MyPowerTools.Shell.Avalonia', 'MyPowerTools.Runner', 'MyPowerTools.
 
 
 class RusageInfoV0(ctypes.Structure):
-    # Darwin sys/resource.h, RUSAGE_INFO_V0. Request exactly the buffer version
-    # declared here so that newer kernels leave the end of the buffer intact.
+    # Prefix common to the Darwin sys/resource.h resource usage structures.
     _fields_ = [('uuid', ctypes.c_uint8 * 16)] + [
         (name, ctypes.c_uint64) for name in (
             'user_time', 'system_time', 'package_idle_wakeups', 'interrupt_wakeups',
@@ -24,17 +23,54 @@ class RusageInfoV0(ctypes.Structure):
             'start_abstime', 'exit_abstime')]
 
 
+class RusageInfoV1(RusageInfoV0):
+    # sys/resource.h adds cumulative counters for children reaped by this PID.
+    _fields_ = [(name, ctypes.c_uint64) for name in (
+        'child_user_time', 'child_system_time', 'child_package_idle_wakeups',
+        'child_interrupt_wakeups', 'child_pageins', 'child_elapsed_abstime')]
+
+
+@functools.lru_cache(maxsize=1)
+def seconds_per_tick():
+    # CPU time is in Mach absolute time units, not nanoseconds on Apple Silicon.
+    info = (ctypes.c_uint32 * 2)()
+    timebase = ctypes.CDLL('/usr/lib/libSystem.B.dylib').mach_timebase_info
+    timebase.argtypes = (ctypes.POINTER(ctypes.c_uint32),)
+    timebase.restype = ctypes.c_int
+    if timebase(info) or not info[0] or not info[1]:
+        raise OSError('mach_timebase_info failed')
+    return info[0] / info[1] / 1e9
+
+
+def reaped_children(start, end, pid, issues):
+    if start is None or end is None or not start.start_abstime or start.start_abstime != end.start_abstime:
+        return None
+    changes = [getattr(end, key) - getattr(start, key) for key in (
+        'child_user_time', 'child_system_time', 'child_elapsed_abstime',
+        'child_interrupt_wakeups', 'child_package_idle_wakeups')]
+    if min(changes) < 0:
+        issues.add(f'PID {pid}: child resource counters decreased.')
+        return None
+    user, system, elapsed, interrupts, idle = changes
+    if any(changes):
+        # Keep the same no-churn requirement even when a child lived entirely
+        # between ps snapshots. Reaping accounts CPU at exit, not at launch.
+        issues.add(f'Process group changed: PID {pid} reaped one or more children.')
+    seconds = (user + system) * seconds_per_tick() if user or system else 0.0
+    return dict(cpu_seconds=seconds, interrupt_wakeups=interrupts, package_idle_wakeups=idle)
+
+
 @functools.lru_cache(maxsize=1)
 def libproc_usage():
     fn = ctypes.CDLL('/usr/lib/libproc.dylib', use_errno=True).proc_pid_rusage
-    fn.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.POINTER(RusageInfoV0))
+    fn.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.POINTER(RusageInfoV1))
     fn.restype = ctypes.c_int
     return fn
 
 
 def read_usage(pid):
-    usage = RusageInfoV0()
-    if libproc_usage()(pid, 0, ctypes.byref(usage)) != 0:
+    usage = RusageInfoV1()
+    if libproc_usage()(pid, 1, ctypes.byref(usage)) != 0:
         raise OSError(ctypes.get_errno(), 'proc_pid_rusage failed')
     return usage
 
@@ -168,7 +204,7 @@ def main():
     ready_before = runner_ready(app)
     before = snapshot(app)
     usage_errors = set()
-    first_usage = sample_usage(before, usage_errors) if args.footprint else {}
+    first_usage = sample_usage(before, usage_errors)
     last_usage = first_usage
     started = time.monotonic()
     previous, previous_time = before, started
@@ -197,12 +233,24 @@ def main():
         interval = dict(elapsed_seconds=round(now - started, 3),
                         cpu_percent=round(cpu / (now - previous_time) * 100, 3),
                         rss_kib=sum(row['rss_kib'] for row in after.values()))
+        prior_usage, last_usage = last_usage, sample_usage(after, usage_errors)
+        for pid, usage in last_usage.items():
+            if not usage.start_abstime or usage.exit_abstime:
+                issues.add(f'PID {pid} was starting or exiting.')
+            elif pid in first_usage and usage.start_abstime != first_usage[pid].start_abstime:
+                issues.add(f'PID {pid} was reused during measurement.')
+        reaped = [reaped_children(prior_usage.get(pid), u, pid, issues)
+                  for pid, u in last_usage.items()]
+        # A child visible at an interval boundary can be charged its whole
+        # lifetime at exit. Keep that interval explicitly partial on churn.
+        if set(previous) == set(after) and all(d is not None for d in reaped):
+            extra = math.fsum(d['cpu_seconds'] for d in reaped)
+            interval.update(cpu_percent=round((cpu + extra) / (now - previous_time) * 100, 3),
+                            reaped_child_cpu_percent=round(extra / (now - previous_time) * 100, 3))
+        else:
+            interval['reaped_child_cpu_percent'] = None
         if args.footprint:
-            last_usage = sample_usage(after, usage_errors)
             interval['physical_footprint_bytes'] = total_footprint(after, last_usage)
-            for pid, usage in last_usage.items():
-                if pid in first_usage and usage.start_abstime != first_usage[pid].start_abstime:
-                    issues.add(f'PID {pid} was reused during measurement.')
         intervals.append(interval)
         previous, previous_time = after, now
     elapsed = previous_time - started
@@ -223,10 +271,24 @@ def main():
                        footprint_change_bytes=end.physical_footprint - start.physical_footprint,
                        interrupt_wakeups=end.interrupt_wakeups - start.interrupt_wakeups,
                        package_idle_wakeups=end.package_idle_wakeups - start.package_idle_wakeups)
+    # Use only processes that survived the whole window for the aggregate.
+    # A process born and reaped inside it contributes exactly once through its
+    # surviving parent, even when several interval snapshots observed it alive.
+    children = {pid: reaped_children(first_usage.get(pid), last_usage.get(pid), pid, issues)
+                for pid in cpu_percent}
+    complete = (not usage_errors and set(before) == set(after)
+                and all(d is not None for d in children.values()))
+    if not complete:
+        issues.add('Incomplete child CPU accounting. Repeat with a stable process group.')
+    child_cpu_percent = (math.fsum(d['cpu_seconds'] for d in children.values()) / elapsed * 100
+                         if complete else None)
+    for row in processes:
+        row['reaped_children'] = children[row['pid']] if complete else None
     # Rounding each host before aggregation can hide an over-budget result.
     # Keep the decision at full precision; tolerate only floating-point noise
     # at the exact limit, not the three-decimal display rounding.
-    total = math.fsum(cpu_percent.values())
+    resident = math.fsum(cpu_percent.values())
+    total = resident + (child_cpu_percent or 0.0)
     if total > args.budget and not math.isclose(total, args.budget, rel_tol=1e-12):
         issues.add(f'Combined CPU {total:.9g}% exceeds the {args.budget:g}% single-core budget.')
     diagnostic = args.duration < 120 or args.warmup < 60 or args.budget > 1
@@ -235,7 +297,9 @@ def main():
     result = dict(schema_version=1, app_version=app_version, os=platform.mac_ver()[0], architecture=platform.machine(),
                   measured_at=time.strftime('%Y-%m-%dT%H:%M:%S%z'), elapsed_seconds=elapsed,
                   warmup_seconds=args.warmup, budget_percent=args.budget,
-                  total_cpu_percent=round(total, 3), processes=processes, intervals=intervals,
+                  total_cpu_percent=round(total, 3), resident_cpu_percent=round(resident, 3),
+                  reaped_child_cpu_percent=round(child_cpu_percent, 3) if complete else None,
+                  accounting_errors=sorted(usage_errors), processes=processes, intervals=intervals,
                   host_control_ready_before=ready_before, host_control_ready_after=ready_after,
                   shell_closed=args.shell_closed,
                   cpu_gate_passed=not issues, issues=sorted(issues),

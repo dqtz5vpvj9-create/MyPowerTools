@@ -59,6 +59,9 @@ class CpuGateTests(unittest.TestCase):
         probe = mock.patch.object(gate, 'runner_ready', return_value=True)
         self.ready = probe.start()
         self.addCleanup(probe.stop)
+        usage = mock.patch.object(gate, 'read_usage', side_effect=lambda pid: gate.RusageInfoV1(start_abstime=pid))
+        usage.start()
+        self.addCleanup(usage.stop)
 
     def run_gate(self, options=(), before=None, after=None):
         before = processes() if before is None else before
@@ -83,7 +86,7 @@ class CpuGateTests(unittest.TestCase):
 
     def test_snapshot_sorts_physical_memory_skips_probes_and_cannot_pass_cpu_gate(self):
         def usage(pid):
-            return gate.RusageInfoV0(start_abstime=pid, physical_footprint=pid * 1048576)
+            return gate.RusageInfoV1(start_abstime=pid, physical_footprint=pid * 1048576)
         with mock.patch.object(gate, 'read_usage', side_effect=usage):
             code, report = self.run_gate(('--snapshot',))
         self.assertEqual(0, code)
@@ -93,7 +96,7 @@ class CpuGateTests(unittest.TestCase):
         self.ready.assert_not_called()
 
     def test_snapshot_rejects_incomplete_and_changing_groups(self):
-        with mock.patch.object(gate, 'read_usage', return_value=gate.RusageInfoV0(
+        with mock.patch.object(gate, 'read_usage', return_value=gate.RusageInfoV1(
                 start_abstime=10, physical_footprint=1024)):
             for before, after in [({}, {}), (processes(), {}), ({}, processes())]:
                 code, report = self.run_gate(('--snapshot',), before, after)
@@ -107,7 +110,7 @@ class CpuGateTests(unittest.TestCase):
     def test_snapshot_runs_without_a_file_and_timed_test_requires_an_output(self):
         with mock.patch.object(gate.platform, 'system', return_value='Darwin'), \
                 mock.patch.object(gate, 'snapshot', return_value=processes()), \
-                mock.patch.object(gate, 'read_usage', return_value=gate.RusageInfoV0(
+                mock.patch.object(gate, 'read_usage', return_value=gate.RusageInfoV1(
                     start_abstime=1, physical_footprint=1048576)), \
                 mock.patch('sys.argv', [str(SCRIPT), '--app', str(self.app), '--snapshot']), \
                 contextlib.redirect_stdout(io.StringIO()) as out:
@@ -159,7 +162,7 @@ class CpuGateTests(unittest.TestCase):
             before[pid] = dict(before[10], pid=pid, parent=10, name='MPTAndroidTools.Runtime')
         def usage(pid):
             sample = (probe.call_count - 1) // len(before)
-            return gate.RusageInfoV0(start_abstime=pid, physical_footprint=2048 + sample,
+            return gate.RusageInfoV1(start_abstime=pid, physical_footprint=2048 + sample,
                                      package_idle_wakeups=sample, interrupt_wakeups=sample * 2)
         with mock.patch.object(gate, 'read_usage', side_effect=usage) as probe:
             code, report = self.run_gate(('--footprint',), before=before)
@@ -177,13 +180,14 @@ class CpuGateTests(unittest.TestCase):
         with mock.patch.object(gate, 'read_usage', side_effect=PermissionError('unavailable')):
             code, report = self.run_gate(('--footprint',))
         self.assertEqual(1, code)
-        self.assertTrue(report['cpu_gate_passed'])
+        self.assertFalse(report['cpu_gate_passed'])
+        self.assertIsNone(report['reaped_child_cpu_percent'])
         self.assertIsNone(report['final_physical_footprint_bytes'])
         self.assertEqual(3, len(report['footprint_errors']))
 
     def test_same_pid_with_different_start_time_is_not_a_stable_process(self):
         with mock.patch.object(gate, 'read_usage',
-                               side_effect=lambda pid: gate.RusageInfoV0(start_abstime=probe.call_count)) as probe:
+                               side_effect=lambda pid: gate.RusageInfoV1(start_abstime=probe.call_count)) as probe:
             code, report = self.run_gate(('--footprint',))
         self.assertEqual(1, code)
         self.assertFalse(report['cpu_gate_passed'])
@@ -221,6 +225,45 @@ class CpuGateTests(unittest.TestCase):
                 self.assertEqual(int(autostart), code)
                 self.assertEqual(autostart, 'Missing required hosts: Fixture.Service' in report['issues'])
 
+    def test_reaped_child_between_snapshots_counts_once_and_rejects_unstable_run(self):
+        # CPU registers at reap time. The child itself is missing from every ps sample.
+        for options in ((), ('--footprint',)):
+            with self.subTest(options=options):
+                def usage(pid):
+                    ended = pid == 10 and probe.call_count > 3
+                    return gate.RusageInfoV1(start_abstime=pid, child_user_time=24000000 if ended else 0,
+                                               child_system_time=6000000 if ended else 0,
+                                               child_interrupt_wakeups=8 if ended else 0)
+                with mock.patch.object(gate, 'read_usage', side_effect=usage) as probe, \
+                        mock.patch.object(gate, 'seconds_per_tick', return_value=125 / 3 / 1e9):
+                    code, report = self.run_gate(options, after=processes((0.12, 0, 0)))
+                self.assertEqual(1, code)
+                self.assertEqual(0.1, report['resident_cpu_percent'])
+                self.assertEqual(1.042, report['reaped_child_cpu_percent'])
+                self.assertEqual(1.142, report['total_cpu_percent'])
+                self.assertEqual(8, report['processes'][0]['reaped_children']['interrupt_wakeups'])
+                self.assertEqual(25, report['intervals'][0]['reaped_child_cpu_percent'])
+                self.assertEqual(0, report['intervals'][1]['reaped_child_cpu_percent'])
+                self.assertTrue(any('reaped' in x for x in report['issues']))
+                self.assertTrue(any('exceeds' in x for x in report['issues']))
+
+    def test_existing_children_counters_are_baselines_and_decreases_are_not_idle(self):
+        first = gate.RusageInfoV1(start_abstime=1, child_user_time=555)
+        issues = set()
+        self.assertEqual(0, gate.reaped_children(first, first, 11, issues)['cpu_seconds'])
+        self.assertFalse(issues)
+        self.assertIsNone(gate.reaped_children(first, gate.RusageInfoV1(start_abstime=1), 11, issues))
+        self.assertTrue(issues)
+
+    def test_even_a_cheap_reaped_child_is_churn(self):
+        def usage(pid):
+            return gate.RusageInfoV1(start_abstime=pid, child_elapsed_abstime=int(probe.call_count > 3))
+        with mock.patch.object(gate, 'read_usage', side_effect=usage) as probe:
+            code, report = self.run_gate()
+        self.assertEqual(1, code)
+        self.assertFalse(report['cpu_gate_passed'])
+        self.assertEqual(0, report['total_cpu_percent'])
+
     def test_process_churn_fails(self):
         after = processes()
         after[20] = dict(after[10], pid=20, name='New.Service')
@@ -255,6 +298,30 @@ class CpuGateTests(unittest.TestCase):
                             gate.main()
                         self.assertEqual(2, raised.exception.code)
                         sleep.assert_not_called()
+
+
+class ChildAccountingTests(unittest.TestCase):
+    @unittest.skipUnless(gate.platform.system() == 'Darwin', 'requires Darwin resource counters')
+    def test_kernel_child_time_matches_getrusage(self):
+        import os
+        import resource
+        import subprocess
+        import sys
+
+        def child_cpu():
+            usage = resource.getrusage(resource.RUSAGE_CHILDREN)
+            return usage.ru_utime + usage.ru_stime
+
+        start = gate.read_usage(os.getpid())
+        before = child_cpu()
+        subprocess.run([sys.executable, '-I', '-c', 'sum(i * i for i in range(200000))'], check=True)
+        delta = child_cpu() - before
+        end = gate.read_usage(os.getpid())
+        issues = set()
+        child = gate.reaped_children(start, end, os.getpid(), issues)
+        self.assertGreater(delta, 0)
+        self.assertAlmostEqual(delta, child['cpu_seconds'], delta=0.0001)
+        self.assertTrue(any('reaped' in issue for issue in issues))
 
 
 class SnapshotTests(unittest.TestCase):
