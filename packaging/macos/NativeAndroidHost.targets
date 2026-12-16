@@ -1,0 +1,15 @@
+<Project>
+  <!-- Imported before framework inference for this one macOS package build.
+       Project references and independent tool releases keep their own TFMs. -->
+  <PropertyGroup Condition="'$(MSBuildProjectName)' == 'AndroidTools.Runtime' And
+                            ('$(RuntimeIdentifier)' == 'osx-arm64' Or '$(RuntimeIdentifier)' == 'osx-x64')">
+    <TargetFramework>net10.0</TargetFramework>
+    <PublishAot>true</PublishAot>
+    <ServerGarbageCollection>false</ServerGarbageCollection>
+    <IlcSingleThreaded>true</IlcSingleThreaded>
+    <OptimizationPreference>Size</OptimizationPreference>
+    <!-- The existing adapter persists the process watch list through System.Text.Json.
+         Verify the write and read path in AndroidHostProbe on the actual binary. -->
+    <JsonSerializerIsReflectionEnabledByDefault>true</JsonSerializerIsReflectionEnabledByDefault>
+  </PropertyGroup>
+</Project>

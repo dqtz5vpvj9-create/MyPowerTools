@@ -1,7 +1,8 @@
 <Project>
   <!-- These three managed entry points share only the launch-time memory policy.
        The independent service does not participate in the Runner lifetime pipe. -->
-  <ItemGroup Condition="('$(RuntimeIdentifier)' == 'osx-arm64' Or '$(RuntimeIdentifier)' == 'osx-x64') And
+  <ItemGroup Condition="'$(PublishAot)' != 'true' And
+                        ('$(RuntimeIdentifier)' == 'osx-arm64' Or '$(RuntimeIdentifier)' == 'osx-x64') And
                         ('$(AssemblyName)' == 'MyPowerTools.Runner' Or
                          '$(AssemblyName)' == 'RemoteNotifications.Service' Or
                          '$(AssemblyName)' == 'MPTAndroidTools.Runtime')">

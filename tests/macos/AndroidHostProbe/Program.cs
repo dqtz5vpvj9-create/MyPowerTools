@@ -59,6 +59,7 @@ try
         var schema = await client.GetSettingsSchemaAsync(new GetSettingsSchemaRequest { ModuleId = id }, cancellationToken: token);
         Require(status.ModuleId == id && commands.Commands.Count > 0 && settings.ModuleId == id && schema.ModuleId == id,
             id + " status, catalog and settings");
+        if (id == catalog) Require(commands.Commands.Count > 2, "bundled command catalog");
         Console.WriteLine($"{id} commands={commands.Commands.Count}");
     }
 

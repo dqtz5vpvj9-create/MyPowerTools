@@ -43,18 +43,18 @@ $hosts = @(
 $nativeCount = 0
 foreach ($hostPath in $hosts) {
     $path = Join-Path $root $hostPath
-    if ($hostPath.EndsWith('/MyPowerTools.ServiceManager') -and
+    if ((Split-Path -Leaf $hostPath) -in @('MyPowerTools.ServiceManager', 'MPTAndroidTools.Runtime') -and
         ($RequireNativeManager -or ($IsMacOS -and -not (Test-Path -LiteralPath "$path.runtimeconfig.json")))) {
         if (-not $IsMacOS -or (Test-Path -LiteralPath "$path.runtimeconfig.json") -or
             (Test-Path -LiteralPath "$path.dll") -or (Get-Item -LiteralPath $path).Length -lt 1MB) {
-            throw 'Missing NativeAOT service manager.'
+            throw "Missing NativeAOT host at $path."
         }
         $expected = if ($Architecture -eq 'arm64') { 'arm64' } else { 'x86_64' }
         $slices = & /usr/bin/lipo -archs $path
-        if ($LASTEXITCODE -ne 0 -or $slices -ne $expected) { throw "Expected a native $expected service manager." }
+        if ($LASTEXITCODE -ne 0 -or $slices -ne $expected) { throw "Expected a native $expected executable at $path." }
         $libraries = & /usr/bin/otool -L $path
         if ($LASTEXITCODE -ne 0 -or ($libraries | Select-Object -Skip 1 | Where-Object { $_ -match '^\s+/(?!usr/lib/|System/Library/)' })) {
-            throw 'ServiceManager must load only system libraries, with no dependency on a local SDK or Homebrew.'
+            throw "$hostPath must load only system libraries, with no dependency on a local SDK or Homebrew."
         }
         $nativeCount++
         continue
@@ -90,7 +90,8 @@ foreach ($hostPath in $hosts) {
     }
 }
 $owned = Join-Path $root "modules/android-tools-suite/macos/$Architecture/MPTAndroidTools.Runtime.dll"
-if (-not [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($owned)).Contains('OwnedSidecar')) {
+if ((Test-Path -LiteralPath $owned) -and
+    -not [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($owned)).Contains('OwnedSidecar')) {
     throw 'Owned process lifetime support was not compiled into the bundled sidecar.'
 }
 $mib = [Math]::Round(($files | Measure-Object Length -Sum).Sum / 1MB, 2)

@@ -333,6 +333,17 @@ if (-not $SkipCodeSign) {
 if ($MemoryMode -eq 'Extreme') {
     & (Join-Path $PSScriptRoot 'verify-macos-memory-profile.ps1') -AppBundle $appBundle -Architecture $Architecture `
         -RequireNativeManager:($IsMacOS -and -not $SkipNativeBuild)
+    if ($IsMacOS -and -not $SkipNativeBuild) {
+        $probe = Join-Path $repoRoot 'tests/macos/AndroidHostProbe/AndroidHostProbe.csproj'
+        $hostExecutable = Join-Path $macRoot "modules/android-tools-suite/macos/$Architecture/MPTAndroidTools.Runtime"
+        $machine = (& /usr/bin/uname -m).Trim()
+        if (($machine -eq 'arm64' -and $Architecture -eq 'arm64') -or
+            ($machine -eq 'x86_64' -and $Architecture -eq 'x64')) {
+            Invoke-Native -FilePath 'dotnet' -ArgumentList @(
+                'run', '--project', $probe, '--configuration', 'Release', '--', $hostExecutable
+            ) -Activity 'verify bundled Android module discovery, settings, events and lifecycle'
+        }
+    }
 }
 
 New-Item -ItemType Directory -Path $releaseRoot -Force | Out-Null

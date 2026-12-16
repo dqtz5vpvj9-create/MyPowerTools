@@ -4,6 +4,8 @@ This is a default release requirement for the low-memory, battery-device edition
 
 ## Required scenarios
 
+The Extreme build on macOS compiles ServiceManager and the Android Tools host with .NET 10 NativeAOT. Managed hosts share the private runtime. The Android host still runs separately and serves both enabled modules. On the target architecture the publish script runs `tests/macos/AndroidHostProbe` in a temporary data directory. A valid build must load the bundled command catalog, exercise both modules, persist a test watch list, deliver an event and exit with its owner. For a cross-build, run that probe and `tests/macos/private-runtime-smoke.py` on the target Mac before installation.
+
 The Extreme package hosts the native menu bar in Runner. On login it can start with no window process. An ordinary hide or minimize must retain the live window. The separate Settings option **关闭窗口时退出界面进程** is opt-in. With that option, closing the window ends only the UI and reopening starts a fresh window. Unsaved input is discarded on explicit close. Use ⌘H or minimize to keep a draft.
 
 For a paired comparison keep the same enabled tools and Runner PID. Open the installed app and hide it for the standard test. Then explicitly close the UI and repeat with `--shell-closed`. That flag requires the UI to remain absent. Check the menu bar, global shortcuts, a fresh window, live notifications, history and manual refresh after reopening. Both measurements require a successful `MyPowerTools.Cli runner ping` before and after the timed interval. Exclude measurements with blocked startup or broken modules from savings claims. The comparison supplements the standard test.

@@ -429,8 +429,8 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 if ($MemoryMode -eq 'Extreme') {
-    # The standalone package has to carry its own runtime. Only the copy staged
-    # for this app can depend on the private frameworks. Replace before signing.
+    # Keep the standalone package intact. Compile the app's shared module
+    # host natively on macOS and use the private frameworks for cross-builds.
     $relativeHost = "macos/$Architecture"
     $hostDestination = Join-Path $macRoot "modules/android-tools-suite/$relativeHost"
     $androidStage = Join-Path $stageRoot 'AndroidRuntime'
@@ -441,14 +441,25 @@ if ($MemoryMode -eq 'Extreme') {
         "-p:CustomAfterMicrosoftCommonTargets=$repoRoot/packaging/macos/OwnedSidecar.targets",
         '-p:MptOwnedSidecar=MPTAndroidTools.Runtime',
         '--output', $androidStage, '-p:DebugType=None', '-p:DebugSymbols=false'
-    ) + (Get-MacPublishArguments @macProfile -ExecutableDirectory $hostDestination)
+    )
+    if ($nativeManager) {
+        $androidArguments += @('--self-contained', 'true',
+            "-p:BeforeTargetFrameworkInferenceTargets=$repoRoot/packaging/macos/NativeAndroidHost.targets")
+    } else {
+        $androidArguments += Get-MacPublishArguments @macProfile -ExecutableDirectory $hostDestination
+    }
     Invoke-Native -FilePath 'dotnet' -ArgumentList $androidArguments -Activity 'publish macOS Android Tools host'
-    Set-MacMemoryProfile -Directory $androidStage -Mode $MemoryMode
+    if (-not $nativeManager) { Set-MacMemoryProfile -Directory $androidStage -Mode $MemoryMode }
     $packagedHost = (Resolve-Path -LiteralPath (Join-Path $moduleStage $relativeHost)).ProviderPath
     $stagePrefix = [IO.Path]::GetFullPath($moduleStage) + [IO.Path]::DirectorySeparatorChar
     if (-not $packagedHost.StartsWith($stagePrefix, [StringComparison]::Ordinal)) { throw 'Unexpected module stage.' }
     Remove-Item -LiteralPath $packagedHost -Recurse -Force
-    Copy-DirectoryContents -Source $androidStage -Destination $packagedHost
+    if ($nativeManager) {
+        New-Item -ItemType Directory -Path $packagedHost -Force | Out-Null
+        Copy-Item -LiteralPath (Join-Path $androidStage 'MPTAndroidTools.Runtime') -Destination $packagedHost
+    } else {
+        Copy-DirectoryContents -Source $androidStage -Destination $packagedHost
+    }
 }
 
 $surfaceProject = Join-Path $repoRoot 'tools/remote-notifications/current-integration/src/RemoteNotifications.Surface/RemoteNotifications.Surface.csproj'
