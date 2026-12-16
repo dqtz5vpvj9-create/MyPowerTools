@@ -43,7 +43,7 @@ pwsh ./scripts/publish-macos.ps1 -Architecture arm64 -Configuration Release -Mem
 
 极致版的工作站 GC、节省内存级别 9、关闭虚拟内存保留和共享运行时随包生效。界面开关只控制窗口缓存与隐藏后的回收。需要恢复标准运行时布局时，通过仓库脚本构建并安装 `-MemoryMode Standard` 包。请保留原有数据目录和用户启用的任务。
 
-在 Mac 上完整构建极致版时，使用微软官方 .NET 10 SDK（验证版本 10.0.405）和 Xcode Command Line Tools。独立的 ServiceManager 使用 .NET 10 NativeAOT，其余九个入口使用同一份私有运行时。构建过程会检查原生程序的库路径，避免依赖构建机上的 Homebrew。托管交叉检查使用十个托管入口。完整包还要在 Mac 上执行 `scripts/verify-remote-notifications-macos-production.ps1 -AppBundle <完整路径>`，使用隔离数据验证拉取、手动刷新、消息去重、服务接管和故障恢复。
+在 Mac 上完整构建极致版时，使用微软官方 .NET 10 SDK（验证版本 10.0.405）和 Xcode Command Line Tools。独立的 ServiceManager、Android 工具宿主和通知服务使用 .NET 10 NativeAOT，其余七个入口共享一份私有运行时。构建过程会检查原生程序的库路径，避免依赖构建机上的 Homebrew。托管交叉检查使用十个托管入口。构建机与目标架构相同时，签名后的完整包会自动执行 `scripts/verify-remote-notifications-macos-production.ps1`，使用隔离数据验证拉取、手动刷新、消息去重、服务接管和故障恢复。交叉构建要在目标 Mac 上补跑该脚本，传入 `-AppBundle <完整路径>`。隔离进程的占用单独记录，安装版仍需实测。
 
 Runner 对包内 Android gRPC 宿主使用所有者管道。正常空闲时子进程等待读取事件，Runner 异常退出时写端关闭，所属宿主随之退出。独立通知服务继续由 ServiceManager 管理。构建机通过 `python3 tests/macos/private-runtime-smoke.py artifacts/publish/macos-arm64/MyPowerTools.app` 检查 CLI 和隔离的空 gRPC 服务。
 

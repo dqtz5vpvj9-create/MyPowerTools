@@ -332,7 +332,7 @@ if (-not $SkipCodeSign) {
 
 if ($MemoryMode -eq 'Extreme') {
     & (Join-Path $PSScriptRoot 'verify-macos-memory-profile.ps1') -AppBundle $appBundle -Architecture $Architecture `
-        -RequireNativeManager:($IsMacOS -and -not $SkipNativeBuild)
+        -RequireNativeHelpers:($IsMacOS -and -not $SkipNativeBuild)
     if ($IsMacOS -and -not $SkipNativeBuild) {
         $probe = Join-Path $repoRoot 'tests/macos/AndroidHostProbe/AndroidHostProbe.csproj'
         $hostExecutable = Join-Path $macRoot "modules/android-tools-suite/macos/$Architecture/MPTAndroidTools.Runtime"
@@ -342,6 +342,22 @@ if ($MemoryMode -eq 'Extreme') {
             Invoke-Native -FilePath 'dotnet' -ArgumentList @(
                 'run', '--project', $probe, '--configuration', 'Release', '--', $hostExecutable
             ) -Activity 'verify bundled Android module discovery, settings, events and lifecycle'
+            if (-not $SkipCodeSign) {
+                # The service uses reflection for its JSON contracts. Require a complete
+                # signed pull, history, manual refresh and recovery on the shipped worker.
+                # Isolate the fixture's data root and short Unix sockets in a child shell.
+                $previousTmp = $env:TMPDIR
+                try {
+                    $env:TMPDIR = '/tmp/'
+                    Invoke-Native -FilePath 'pwsh' -ArgumentList @(
+                        '-NoLogo', '-NoProfile', '-NonInteractive', '-File',
+                        (Join-Path $PSScriptRoot 'verify-remote-notifications-macos-production.ps1'),
+                        '-AppBundle', $appBundle
+                    ) -Activity 'verify published notification delivery, history and service supervision'
+                } finally {
+                    $env:TMPDIR = $previousTmp
+                }
+            }
         }
     }
 }

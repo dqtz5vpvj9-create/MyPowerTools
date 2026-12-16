@@ -1,0 +1,17 @@
+<Project>
+  <!-- Only the service that ships in the Extreme Mac app is compiled here.
+       Keep its JSON contracts, including the private persistence types and
+       anonymous IPC replies used by the existing .NET 8 worker. -->
+  <PropertyGroup Condition="'$(MSBuildProjectName)' == 'RemoteNotifications.Service' And
+                            ('$(RuntimeIdentifier)' == 'osx-arm64' Or '$(RuntimeIdentifier)' == 'osx-x64')">
+    <TargetFramework>net10.0</TargetFramework>
+    <PublishAot>true</PublishAot>
+    <ServerGarbageCollection>false</ServerGarbageCollection>
+    <IlcSingleThreaded>true</IlcSingleThreaded>
+    <OptimizationPreference>Size</OptimizationPreference>
+    <JsonSerializerIsReflectionEnabledByDefault>true</JsonSerializerIsReflectionEnabledByDefault>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(PublishAot)' == 'true' And '$(MSBuildProjectName)' == 'RemoteNotifications.Service'">
+    <TrimmerRootAssembly Include="RemoteNotifications.Service" />
+  </ItemGroup>
+</Project>

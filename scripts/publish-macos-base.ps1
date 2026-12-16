@@ -259,7 +259,7 @@ $standaloneModules = @(
         SurfaceProject = 'tools/smartbird-thermostat/current-integration/src/SmartBird.Surface/SmartBird.Surface.csproj'
     }
 )
-$nativeManager = $IsMacOS -and -not $SkipNativeBuild -and $MemoryMode -eq 'Extreme'
+$nativeHelpers = $IsMacOS -and -not $SkipNativeBuild -and $MemoryMode -eq 'Extreme'
 foreach ($entry in $projects.GetEnumerator()) {
     $projectPath = Join-Path $repoRoot $entry.Value
     $publishPath = Join-Path $stageRoot $entry.Key
@@ -274,13 +274,17 @@ foreach ($entry in $projects.GetEnumerator()) {
         '-p:DebugType=None',
         '-p:DebugSymbols=false'
     )
-    $buildNativeManager = $nativeManager -and $entry.Key -eq 'ServiceManager'
+    $buildNativeManager = $nativeHelpers -and $entry.Key -eq 'ServiceManager'
+    $buildNativeWorker = $nativeHelpers -and $entry.Key -eq 'RemoteNotificationsService'
     if ($buildNativeManager) {
         $publishArguments += @('--self-contained', 'true', '-p:MptMacNativeManager=true')
+    } elseif ($buildNativeWorker) {
+        $publishArguments += @('--self-contained', 'true',
+            "-p:BeforeTargetFrameworkInferenceTargets=$repoRoot/packaging/macos/NativeNotificationHost.targets")
     } else {
         $publishArguments += Get-MacPublishArguments @macProfile -ExecutableDirectory $executableDirectory
     }
-    if ($MemoryMode -eq 'Extreme' -and $entry.Key -in @('Runner', 'RemoteNotificationsService')) {
+    if ($MemoryMode -eq 'Extreme' -and -not $buildNativeWorker -and $entry.Key -in @('Runner', 'RemoteNotificationsService')) {
         $publishArguments += "-p:CustomAfterMicrosoftCommonTargets=$repoRoot/packaging/macos/OwnedSidecar.targets"
     }
     if ($MemoryMode -eq 'Standard' -and ($entry.Key -eq 'App' -or $entry.Key -eq 'RemoteNotificationsService')) {
@@ -291,7 +295,7 @@ foreach ($entry in $projects.GetEnumerator()) {
     }
     Write-Host "PUBLISH $($entry.Key): dotnet $($publishArguments -join ' ')"
     Invoke-Native -FilePath 'dotnet' -ArgumentList $publishArguments -Activity "dotnet publish $($entry.Key)"
-    if (-not $buildNativeManager) {
+    if (-not ($buildNativeManager -or $buildNativeWorker)) {
         Set-MacMemoryProfile -Directory $publishPath -Mode $MemoryMode
     }
 }
@@ -328,7 +332,7 @@ Copy-DirectoryContents -Source (Join-Path $stageRoot 'App') -Destination $macRoo
 
 foreach ($helper in $macHelpers) {
     $helperContents = Join-Path (Get-HelperBundleRoot -Helper $helper) 'Contents'
-    if ($nativeManager -and $helper.Key -eq 'ServiceManager') {
+    if ($nativeHelpers -and $helper.Key -in @('ServiceManager', 'RemoteNotificationsService')) {
         # Leave symbols and SDK build metadata in the staging directory.
         $target = Join-Path $helperContents 'MacOS'
         New-Item -ItemType Directory -Path $target -Force | Out-Null
@@ -442,19 +446,19 @@ if ($MemoryMode -eq 'Extreme') {
         '-p:MptOwnedSidecar=MPTAndroidTools.Runtime',
         '--output', $androidStage, '-p:DebugType=None', '-p:DebugSymbols=false'
     )
-    if ($nativeManager) {
+    if ($nativeHelpers) {
         $androidArguments += @('--self-contained', 'true',
             "-p:BeforeTargetFrameworkInferenceTargets=$repoRoot/packaging/macos/NativeAndroidHost.targets")
     } else {
         $androidArguments += Get-MacPublishArguments @macProfile -ExecutableDirectory $hostDestination
     }
     Invoke-Native -FilePath 'dotnet' -ArgumentList $androidArguments -Activity 'publish macOS Android Tools host'
-    if (-not $nativeManager) { Set-MacMemoryProfile -Directory $androidStage -Mode $MemoryMode }
+    if (-not $nativeHelpers) { Set-MacMemoryProfile -Directory $androidStage -Mode $MemoryMode }
     $packagedHost = (Resolve-Path -LiteralPath (Join-Path $moduleStage $relativeHost)).ProviderPath
     $stagePrefix = [IO.Path]::GetFullPath($moduleStage) + [IO.Path]::DirectorySeparatorChar
     if (-not $packagedHost.StartsWith($stagePrefix, [StringComparison]::Ordinal)) { throw 'Unexpected module stage.' }
     Remove-Item -LiteralPath $packagedHost -Recurse -Force
-    if ($nativeManager) {
+    if ($nativeHelpers) {
         New-Item -ItemType Directory -Path $packagedHost -Force | Out-Null
         Copy-Item -LiteralPath (Join-Path $androidStage 'MPTAndroidTools.Runtime') -Destination $packagedHost
     } else {

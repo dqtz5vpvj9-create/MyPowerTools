@@ -472,6 +472,17 @@ LoopbackServer(("127.0.0.1", port), Handler).serve_forever()
         $signedRequests[-1].connection -eq $signedRequests[-2].connection -and
         ($signedRequests[-1].at - $signedRequests[-2].at) -gt 5
     Add-Record 'http-connection-reused-after-idle' $reused 'same accepted TCP socket across an idle gap over five seconds'
+    # Use the same Darwin counter as the real-device idle gate. These are
+    # isolated test processes, so never report this as an installed idle total.
+    $usageScript = Join-Path $PSScriptRoot 'measure-macos-idle.py'
+    $probe = @'
+import runpy, sys
+usage = runpy.run_path(sys.argv[1])['read_usage']
+for label, pid in zip(('worker', 'manager'), sys.argv[2:]):
+    mib = usage(int(pid)).physical_footprint / 1048576
+    print(f'Isolated fixture {label} after delivery: {mib:.2f} MiB')
+'@
+    Invoke-Native $python @('-c', $probe, $usageScript, "$firstPid", "$($managerProcess.Id)") 'measure isolated hosts'
 
     $offlinePath = [IO.Path]::ChangeExtension($feedPath, '.offline')
     try {
