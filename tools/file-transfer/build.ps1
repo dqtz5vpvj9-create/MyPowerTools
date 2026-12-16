@@ -16,7 +16,7 @@ $staging = Join-Path $PSScriptRoot 'artifacts/package.staging'
 $surface = Join-Path $staging 'ui/surface'
 $module = Join-Path $repo 'modules/file-transfer'
 
-$dotnetCommand = Get-Command 'dotnet' -CommandType Application -ErrorAction SilentlyContinue
+$dotnetCommand = Get-Command 'dotnet' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
 $dotnet = if ($dotnetCommand) { $dotnetCommand.Source } else { Join-Path $HOME '.dotnet/dotnet' }
 if (-not (Test-Path -LiteralPath $dotnet -PathType Leaf)) {
     throw 'The dotnet host was not found. Add it to PATH, or set DOTNET_ROOT.'
