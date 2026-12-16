@@ -7,6 +7,46 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
+
+
+def check_single_manager(root, work):
+    """A competing login helper must not replace a live local socket."""
+    path = root / 'Helpers/MyPowerTools ServiceManager.app/Contents/MacOS/MyPowerTools.ServiceManager'
+    sock = work / 'manager.sock'
+    data = work / 'manager-data'
+    env = dict(os.environ, HOME=str(work), MPT_DATA_ROOT=str(data), TMPDIR=str(work) + '/')
+    command = [path, '--data-root', data, '--install-root', work, '--deploy-root', work / 'units',
+               '--endpoint-address', sock, '--instance-name']
+
+    def launch():
+        return subprocess.Popen([*command, 'test.' + uuid.uuid4().hex], cwd=work, env=env,
+                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+
+    for attempt in range(2):
+        owner = launch()
+        try:
+            deadline = time.monotonic() + 15
+            while not sock.is_socket() and owner.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.05)
+            if not sock.is_socket() or owner.poll() is not None:
+                raise RuntimeError('Manager did not acquire the isolated endpoint.')
+            inode = sock.stat().st_ino
+            duplicate = launch()
+            try:
+                if duplicate.wait(timeout=8) != 2 or owner.poll() is not None or sock.stat().st_ino != inode:
+                    raise RuntimeError('Competing manager disturbed the live socket.')
+            finally:
+                if duplicate.poll() is None:
+                    duplicate.kill()
+                    duplicate.wait(timeout=8)
+        finally:
+            if owner.poll() is None:
+                owner.kill()
+                owner.wait(timeout=8)
+            # Force a fresh bind during recovery while keeping the ownership file.
+            sock.unlink(missing_ok=True)
+    print('Manager socket ownership and recovery after an abrupt exit verified.')
 
 
 def main(bundle):
@@ -17,6 +57,7 @@ def main(bundle):
     # Keep the socket path below Darwin's sockaddr_un limit and off the real IPC path.
     with tempfile.TemporaryDirectory(prefix='mpt-', dir='/tmp') as folder:
         work = Path(folder)
+        check_single_manager(root, work)
         env = dict(os.environ, DOTNET_ROOT=str(work / 'missing-dotnet'),
                    DOTNET_ROOT_ARM64=str(work / 'missing-arm64'), DOTNET_ROOT_X64=str(work / 'missing-x64'),
                    DOTNET_HOST_TRACE='1', DOTNET_HOST_TRACEFILE=str(work / 'cli.trace'))

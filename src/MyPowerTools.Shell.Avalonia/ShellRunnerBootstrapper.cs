@@ -79,7 +79,10 @@ public static class ShellRunnerBootstrapper
             return new ShellRunnerBootstrapResult("missing", "Runner executable was not found.");
         }
 
-        Process.Start(runner);
+        if (!await MacHostStartup.OwnedByLaunchdAsync(runner, cancellationToken).ConfigureAwait(false))
+        {
+            using var child = Process.Start(runner);
+        }
         var deadline = DateTimeOffset.UtcNow.AddSeconds(8);
         while (DateTimeOffset.UtcNow < deadline)
         {

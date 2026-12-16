@@ -45,9 +45,6 @@ var endpoint = string.IsNullOrWhiteSpace(endpointAddress)
         platform.OperatingSystem == "windows" ? IpcTransport.NamedPipe : IpcTransport.UnixDomainSocket,
         endpointAddress);
 
-// Separate auth material from HostControl; both live under the same data root.
-var token = ServiceManagerAdminClient.SharedTokenStore.GetOrCreateToken(dataRoot);
-
 var instanceName = GetOption(args, "--instance-name") ?? "MyPowerTools.ServiceManager";
 using var guard = SingleInstanceGuard.Acquire(instanceName);
 if (!guard.OwnsInstance)
@@ -56,6 +53,15 @@ if (!guard.OwnsInstance)
     return 2;
 }
 
+// A restored window and the login job can be in separate named-mutex
+// namespaces. Take ownership before touching the socket or starting any units.
+using var endpointOwner = OperatingSystem.IsMacOS() ? OwnMacEndpoint(endpoint.Address) : null;
+if (OperatingSystem.IsMacOS() && endpointOwner is null)
+{
+    Console.WriteLine("MyPowerTools.ServiceManager endpoint already has an owner.");
+    return 2;
+}
+var token = ServiceManagerAdminClient.SharedTokenStore.GetOrCreateToken(dataRoot);
 var stateRoot = Path.Combine(dataRoot, "state");
 Directory.CreateDirectory(stateRoot);
 
@@ -126,6 +132,21 @@ finally
 }
 
 return 0;
+
+static FileStream? OwnMacEndpoint(string address)
+{
+    // Keep the lock inode. The OS releases the open handle even after a crash.
+    var path = Path.GetFullPath(address) + ".owner";
+    Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+    try
+    {
+        return new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+    }
+    catch (IOException) when (File.Exists(path))
+    {
+        return null;
+    }
+}
 
 static string? GetOption(string[] args, string name)
 {

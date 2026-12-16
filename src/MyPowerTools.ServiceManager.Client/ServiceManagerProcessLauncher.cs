@@ -96,7 +96,14 @@ public static class ServiceManagerProcessLauncher
 
         try
         {
-            Process.Start(startInfo);
+            if (!await MacHostStartup.OwnedByLaunchdAsync(startInfo, cancellationToken).ConfigureAwait(false))
+            {
+                using var child = Process.Start(startInfo);
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception ex)
         {
@@ -154,6 +161,10 @@ public static class ServiceManagerProcessLauncher
             startInfo.ArgumentList.Add(endpoint.Address);
             startInfo.ArgumentList.Add("--instance-name");
             startInfo.ArgumentList.Add($"MyPowerTools.ServiceManager.{Math.Abs(endpoint.Address.GetHashCode(StringComparison.Ordinal))}");
+        }
+        else
+        {
+            MacHostStartup.UseBundledUnits(startInfo, fullRoot);
         }
 
         DotNetRuntimeEnvironment.ConfigureChildProcess(startInfo, fullRoot);

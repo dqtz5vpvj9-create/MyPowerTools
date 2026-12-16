@@ -38,7 +38,10 @@ public static class ShellServiceManagerBootstrapper
 
         try
         {
-            Process.Start(startInfo);
+            if (!await MacHostStartup.OwnedByLaunchdAsync(startInfo, cancellationToken).ConfigureAwait(false))
+            {
+                using var child = Process.Start(startInfo);
+            }
         }
         catch (Exception ex)
         {
@@ -187,20 +190,15 @@ public static class ShellServiceManagerBootstrapper
         startInfo.ArgumentList.Add(dataRoot);
         startInfo.ArgumentList.Add("--install-root");
         startInfo.ArgumentList.Add(workingDirectory);
-        // Match the macOS LaunchAgent when the Shell recovers a stopped manager.
-        // Windows packages use the per-user catalog and a .exe entry point.
-        var serviceUnits = Path.Combine(workingDirectory, "ServiceUnits");
-        if (Path.GetFileName(exePath) == "MyPowerTools.ServiceManager" &&
-            Directory.Exists(Path.Combine(serviceUnits, "units")))
-        {
-            startInfo.ArgumentList.Add("--deploy-root");
-            startInfo.ArgumentList.Add(serviceUnits);
-        }
         var customEndpoint = Environment.GetEnvironmentVariable(ServiceManagerAdminClient.EndpointEnvironmentVariable);
         if (!string.IsNullOrWhiteSpace(customEndpoint))
         {
             startInfo.ArgumentList.Add("--endpoint-address");
             startInfo.ArgumentList.Add(customEndpoint);
+        }
+        else
+        {
+            MacHostStartup.UseBundledUnits(startInfo, workingDirectory);
         }
         return startInfo;
     }
