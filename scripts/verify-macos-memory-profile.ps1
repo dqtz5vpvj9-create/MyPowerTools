@@ -73,6 +73,13 @@ foreach ($hostPath in $hosts) {
         $properties['MyPowerTools.OwnerPipeExecutable'] -ne 'MPTAndroidTools.Runtime') {
         throw 'Missing owner pipe configuration on Runner.'
     }
+    if ((Split-Path -Leaf $path) -in @('MyPowerTools.Runner', 'RemoteNotifications.Service', 'MPTAndroidTools.Runtime')) {
+        $managed = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes("$path.dll"))
+        if (-not $managed.Contains('MacBackgroundMemory')) { throw "Missing startup trim in $hostPath." }
+        if (-not $hostPath.EndsWith('/MPTAndroidTools.Runtime') -and $managed.Contains('OwnedSidecar')) {
+            throw "Unexpected ownership pipe in $hostPath."
+        }
+    }
     # The .NET apphost stores a search-location byte, a reserved byte, then a
     # NUL-terminated relative path. 0x02 selects exclusively AppRelative.
     $relative = [IO.Path]::GetRelativePath((Split-Path -Parent $path), $dotnet).Replace('\', '/')

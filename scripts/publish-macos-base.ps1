@@ -280,6 +280,9 @@ foreach ($entry in $projects.GetEnumerator()) {
     } else {
         $publishArguments += Get-MacPublishArguments @macProfile -ExecutableDirectory $executableDirectory
     }
+    if ($MemoryMode -eq 'Extreme' -and $entry.Key -in @('Runner', 'RemoteNotificationsService')) {
+        $publishArguments += "-p:CustomAfterMicrosoftCommonTargets=$repoRoot/packaging/macos/OwnedSidecar.targets"
+    }
     if ($MemoryMode -eq 'Standard' -and ($entry.Key -eq 'App' -or $entry.Key -eq 'RemoteNotificationsService')) {
         # Single-file apphosts embed managed assemblies and runtime files that
         # codesign treats as unsigned nested code on macOS. Publish the normal

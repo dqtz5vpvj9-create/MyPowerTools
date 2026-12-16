@@ -1,4 +1,12 @@
 <Project>
+  <!-- These three managed entry points share only the launch-time memory policy.
+       The independent service does not participate in the Runner lifetime pipe. -->
+  <ItemGroup Condition="('$(RuntimeIdentifier)' == 'osx-arm64' Or '$(RuntimeIdentifier)' == 'osx-x64') And
+                        ('$(AssemblyName)' == 'MyPowerTools.Runner' Or
+                         '$(AssemblyName)' == 'RemoteNotifications.Service' Or
+                         '$(AssemblyName)' == 'MPTAndroidTools.Runtime')">
+    <Compile Include="$(MSBuildThisFileDirectory)MacBackgroundMemory.cs" Link="MacBackgroundMemory.cs" />
+  </ItemGroup>
   <!-- Only the selected app-bundled gRPC host participates. Project references,
        standalone tool packages and independently managed services stay separate. -->
   <ItemGroup Condition="'$(MptOwnedSidecar)' != '' And '$(MptOwnedSidecar)' == '$(AssemblyName)' And

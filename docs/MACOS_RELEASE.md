@@ -47,6 +47,8 @@ pwsh ./scripts/publish-macos.ps1 -Architecture arm64 -Configuration Release -Mem
 
 Runner 对包内 Android gRPC 宿主使用所有者管道。正常空闲时子进程等待读取事件，Runner 异常退出时写端关闭，所属宿主随之退出。独立通知服务继续由 ServiceManager 管理。构建机通过 `python3 tests/macos/private-runtime-smoke.py artifacts/publish/macos-arm64/MyPowerTools.app` 检查 CLI 和隔离的空 gRPC 服务。
 
+极致版在 Runner、Android 宿主和独立通知服务启动 35 秒后观察 6 秒的分配量。托管内存达到 8 MiB、期间分配少于 1 MiB、线程池无排队任务且 GC 处于普通模式时，执行一次压缩回收。繁忙时跳过，后续没有定时回收。
+
 ### 标准包
 
 Apple Silicon：

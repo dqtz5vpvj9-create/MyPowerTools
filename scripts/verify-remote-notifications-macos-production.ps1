@@ -269,6 +269,8 @@ try {
 import json
 import pathlib
 import sys
+import time
+import uuid
 from socketserver import TCPServer
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
@@ -278,17 +280,30 @@ feed_path = pathlib.Path(sys.argv[2])
 request_log = pathlib.Path(sys.argv[3])
 
 class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def setup(self):
+        super().setup()
+        # A new handler is created per accepted socket, not per request.
+        self.connection_id = uuid.uuid4().hex
+
     def do_GET(self):
         parsed = urlparse(self.path)
         query = parse_qs(parsed.query)
         with request_log.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps({"path": parsed.path, "query": query}) + "\n")
+            handle.write(json.dumps({"path": parsed.path, "signed": bool(query.get("sig") and query.get("channel")),
+                                     "connection": self.connection_id, "at": time.monotonic()}) + "\n")
+        if feed_path.with_suffix(".offline").exists():
+            self.close_connection = True
+            return
         if parsed.path != "/pull":
             self.send_response(404)
+            self.send_header("Content-Length", "0")
             self.end_headers()
             return
         if not query.get("sig") or not query.get("channel"):
             self.send_response(401)
+            self.send_header("Content-Length", "0")
             self.end_headers()
             return
         body = json.dumps(json.loads(feed_path.read_text(encoding="utf-8-sig"))).encode("utf-8")
@@ -435,7 +450,10 @@ LoopbackServer(("127.0.0.1", port), Handler).serve_forever()
     Add-Record 'service-owned-banner-dispatched' $bannerStored "records=$(@(Read-NotificationRecords).Count)"
     Add-Record 'banner-targets-exact-message' ($bannerStored -and $activationUri -like "*$liveId*") $activationUri
 
+    # Exceed the usual five-second idle gap without relying on response headers.
+    # This isolated fixture has a long automatic interval so only our requests run.
     $recordsBeforeReplay = @(Read-NotificationRecords).Count
+    Start-Sleep -Seconds 6
     $null = Send-WorkerCommand $workerSocket @{ command = 'poll' }
     $recordsAfterReplay = @(Read-NotificationRecords).Count
     $historyCopies = @(Read-History | Where-Object { $_.id -eq $liveId }).Count
@@ -447,9 +465,29 @@ LoopbackServer(("127.0.0.1", port), Handler).serve_forever()
         @(Get-Content -LiteralPath $requestLogPath | Where-Object { $_ } | ForEach-Object { $_ | ConvertFrom-Json })
     } else { @() }
     $signedRequests = @($requests | Where-Object {
-        $_.path -eq '/pull' -and $null -ne $_.query.sig -and $null -ne $_.query.channel
+        $_.path -eq '/pull' -and $_.signed
     })
     Add-Record 'signed-pull-observed' ($signedRequests.Count -ge 2) "count=$($signedRequests.Count)"
+    $reused = $signedRequests.Count -ge 2 -and
+        $signedRequests[-1].connection -eq $signedRequests[-2].connection -and
+        ($signedRequests[-1].at - $signedRequests[-2].at) -gt 5
+    Add-Record 'http-connection-reused-after-idle' $reused 'same accepted TCP socket across an idle gap over five seconds'
+
+    $offlinePath = [IO.Path]::ChangeExtension($feedPath, '.offline')
+    try {
+        [IO.File]::WriteAllText($offlinePath, 'disconnect loopback fixture only')
+        $offlinePoll = Send-WorkerCommand $workerSocket @{ command = 'poll' }
+        Add-Record 'temporary-disconnect-observed' ($offlinePoll.data.connectionState -ne 'ok') 'server closed the test connection'
+        Add-Record 'disconnect-preserves-history' (@(Read-History | Where-Object { $_.id -eq $liveId }).Count -eq 1) $liveId
+    }
+    finally {
+        Remove-Item -LiteralPath $offlinePath -Force -ErrorAction SilentlyContinue
+    }
+    $onlineId = "online-$runId"
+    Write-Feed -Id $onlineId -Body 'manual refresh after reconnect'
+    $onlinePoll = Send-WorkerCommand $workerSocket @{ command = 'poll' }
+    Add-Record 'manual-refresh-after-disconnect' ($onlinePoll.ok -and $onlinePoll.data.connectionState -eq 'ok' -and
+        @(Read-History | Where-Object { $_.id -eq $onlineId }).Count -eq 1) $onlineId
 
     Stop-Manager $managerProcess
     $managerProcess = Start-Manager
