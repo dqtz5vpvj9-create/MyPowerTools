@@ -32,7 +32,8 @@ public sealed class ServiceManagerGrpcService : SM.ServiceManager.ServiceManager
         }
 
         ServiceUnitState? filter = request.State == SM.UnitState.Unspecified ? null : MapToEngine(request.State);
-        var units = _engine.List(CallerToolId(context), filter).Select(ToProto).ToList();
+        var visible = await _engine.ListAsync(CallerToolId(context), filter, context.CancellationToken);
+        var units = visible.Select(ToProto).ToList();
         return new ListUnitsResponse { Units = { units } };
     }
 

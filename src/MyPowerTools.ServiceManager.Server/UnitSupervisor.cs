@@ -468,7 +468,36 @@ public sealed class UnitSupervisor : IAsyncDisposable
         return Snapshot();
     }
 
-    private async Task<(bool Ready, string Message)> WaitForReadinessAsync(CancellationToken cancellationToken)
+    // Slow Mac logins can outlast the initial socket deadline. On an explicit
+    // status request, try a single bounded ping of the same, still-live child.
+    // No recurring timer, automatic restart or new work for healthy units.
+    public async Task RefreshReadinessIfDegradedAsync(CancellationToken cancellationToken = default)
+    {
+        if (_state != ServiceUnitState.Degraded ||
+            !string.Equals(_manifest.EffectiveReadiness.Kind, "unix-socket", StringComparison.OrdinalIgnoreCase) ||
+            !await _gate.WaitAsync(0, cancellationToken).ConfigureAwait(false))
+            return;
+
+        try
+        {
+            if (_disposed || _stopping || _state != ServiceUnitState.Degraded ||
+                _process is not { } process || !IsAlive(process) ||
+                !string.Equals(_manifest.EffectiveReadiness.Kind, "unix-socket", StringComparison.OrdinalIgnoreCase))
+                return;
+
+            var result = await WaitForReadinessAsync(cancellationToken, singleAttempt: true).ConfigureAwait(false);
+            if (!result.Ready || !IsAlive(process)) return;
+            _lastError = null;
+            Transition(ServiceUnitState.Active, $"ready after startup delay, pid {process.Id}");
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    private async Task<(bool Ready, string Message)> WaitForReadinessAsync(
+        CancellationToken cancellationToken, bool singleAttempt = false)
     {
         var readiness = _manifest.EffectiveReadiness;
         if (string.Equals(readiness.Kind, "none", StringComparison.OrdinalIgnoreCase) ||
@@ -490,6 +519,7 @@ public sealed class UnitSupervisor : IAsyncDisposable
         }
 
         var timeout = readiness.Timeout > TimeSpan.Zero ? readiness.Timeout : TimeSpan.FromSeconds(5);
+        if (singleAttempt) timeout = TimeSpan.FromMilliseconds(300);
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         deadline.CancelAfter(timeout);
         Exception? lastError = null;
@@ -534,6 +564,7 @@ public sealed class UnitSupervisor : IAsyncDisposable
             catch (Exception ex)
             {
                 lastError = ex;
+                if (singleAttempt) break;
                 try
                 {
                     await Task.Delay(TimeSpan.FromMilliseconds(100), deadline.Token);

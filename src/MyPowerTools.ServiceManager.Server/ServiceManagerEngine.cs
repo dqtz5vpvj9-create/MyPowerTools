@@ -211,7 +211,7 @@ public sealed class ServiceManagerEngine : IAsyncDisposable
         }
     }
 
-    public IReadOnlyList<ServiceUnitSnapshot> List(string? callerToolId = null, ServiceUnitState? stateFilter = null)
+    private IEnumerable<UnitSupervisor> VisibleUnits(string? callerToolId)
     {
         var query = _supervisors.Values.AsEnumerable();
         if (!string.IsNullOrEmpty(callerToolId))
@@ -219,7 +219,24 @@ public sealed class ServiceManagerEngine : IAsyncDisposable
             query = query.Where(s => string.Equals(s.ToolId, callerToolId, StringComparison.OrdinalIgnoreCase));
         }
 
-        var snapshots = query.Select(s => s.Snapshot());
+        return query;
+    }
+
+    public async Task<IReadOnlyList<ServiceUnitSnapshot>> ListAsync(
+        string? callerToolId, ServiceUnitState? stateFilter, CancellationToken cancellationToken)
+    {
+        var units = VisibleUnits(callerToolId).ToArray();
+        await Task.WhenAll(units.Select(unit => unit.RefreshReadinessIfDegradedAsync(cancellationToken)));
+        return Snapshots(units, stateFilter);
+    }
+
+    public IReadOnlyList<ServiceUnitSnapshot> List(string? callerToolId = null, ServiceUnitState? stateFilter = null)
+        => Snapshots(VisibleUnits(callerToolId), stateFilter);
+
+    private static IReadOnlyList<ServiceUnitSnapshot> Snapshots(
+        IEnumerable<UnitSupervisor> units, ServiceUnitState? stateFilter)
+    {
+        var snapshots = units.Select(s => s.Snapshot());
         if (stateFilter is not null)
         {
             snapshots = snapshots.Where(s => s.State == stateFilter.Value);
@@ -242,6 +259,7 @@ public sealed class ServiceManagerEngine : IAsyncDisposable
     {
         var supervisor = await RequireSupervisorWithReloadAsync(unitId, cancellationToken);
         EnsureScope(supervisor, callerToolId);
+        await supervisor.RefreshReadinessIfDegradedAsync(cancellationToken);
         return supervisor.Snapshot();
     }
 
