@@ -39,7 +39,7 @@ pwsh ./scripts/build-sdk.ps1 -Configuration Release
 pwsh ./scripts/publish-macos.ps1 -Architecture arm64 -Configuration Release -MemoryMode Extreme -Channel local -AllowUnsigned
 ```
 
-`Standard` 保留常规独立运行时布局。`Extreme` 将 .NET 和 ASP.NET Core 10 的私有运行时各保留一份，位于 `Contents/MacOS/dotnet-runtime`。包内程序通过各自的相对路径定位这份运行时。使用 [微软支持的 macOS 版本](https://github.com/dotnet/core/blob/main/release-notes/10.0/supported-os.md) 做正式验收。安装前执行签名和布局验证，发布脚本自动调用 `scripts/verify-macos-memory-profile.ps1`。
+`Standard` 保留常规独立运行时布局。`Extreme` 将 .NET 和 ASP.NET Core 10 的私有运行时各保留一份，位于 `Contents/Resources/dotnet-runtime`。发布脚本对原生库单独签名，包内程序通过相对路径定位这份运行时。使用 [微软支持的 macOS 版本](https://github.com/dotnet/core/blob/main/release-notes/10.0/supported-os.md) 做正式验收。安装前执行签名和布局验证，发布脚本自动调用 `scripts/verify-macos-memory-profile.ps1`。
 
 极致版的工作站 GC、节省内存级别 9、关闭虚拟内存保留和共享运行时随包生效。界面开关只控制窗口缓存与隐藏后的回收。需要恢复标准运行时布局时，通过仓库脚本构建并安装 `-MemoryMode Standard` 包。请保留原有数据目录和用户启用的任务。
 

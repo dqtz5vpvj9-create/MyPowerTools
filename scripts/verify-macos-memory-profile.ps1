@@ -6,8 +6,8 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path -LiteralPath (Join-Path $AppBundle 'Contents/MacOS')).ProviderPath
-$dotnet = Join-Path $root 'dotnet-runtime'
-$files = @(Get-ChildItem -LiteralPath $root -File -Recurse)
+$dotnet = Join-Path (Split-Path -Parent $root) 'Resources/dotnet-runtime'
+$files = @(Get-ChildItem -LiteralPath $root, $dotnet -File -Recurse)
 $fxr = @($files | Where-Object Name -eq 'libhostfxr.dylib')
 if ($fxr.Count -ne 1) { throw "Expected one hostfxr, found $($fxr.Count)." }
 $version = $fxr[0].Directory.Name
@@ -69,4 +69,4 @@ if (-not [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($owned)).Conta
     throw 'Owned process lifetime support was not compiled into the bundled sidecar.'
 }
 $mib = [Math]::Round(($files | Measure-Object Length -Sum).Sum / 1MB, 2)
-Write-Host "Verified $($hosts.Count) apphosts using one private .NET $version runtime. Contents/MacOS = $mib MiB."
+Write-Host "Verified $($hosts.Count) apphosts using one private .NET $version runtime. App code and private runtime = $mib MiB."

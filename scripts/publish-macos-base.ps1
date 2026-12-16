@@ -694,6 +694,11 @@ if (-not $SkipCodeSign) {
         ) -Activity "codesign $($helper.Bundle)"
     }
 
+    if ($MemoryMode -eq 'Extreme') {
+        $nativeRuntime = Get-SignableFiles -Root (Join-Path $resourcesRoot 'dotnet-runtime') |
+            Where-Object { $_.Extension -eq '.dylib' -or $_.Name -eq 'createdump' }
+        Invoke-CodeSignPasses -Files @($nativeRuntime)
+    }
     Invoke-CodeSignPasses -Files (Get-SignableFiles `
         -Root $macRoot `
         -ExcludePrefix ($helpersRoot + [System.IO.Path]::DirectorySeparatorChar))

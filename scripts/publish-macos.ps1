@@ -216,6 +216,11 @@ function Sign-AppBundle {
         ) -Activity "codesign $($helperBundle.Name)"
     }
 
+    if ($MemoryMode -eq 'Extreme') {
+        $nativeRuntime = Get-SignableFiles -Root (Join-Path $resourcesRoot 'dotnet-runtime') |
+            Where-Object { $_.Extension -eq '.dylib' -or $_.Name -eq 'createdump' }
+        Invoke-CodeSignPasses -Files @($nativeRuntime) -Identity $Identity -EntitlementsPath $entitlements
+    }
     Invoke-NativeLibrarySign -ExecutableRoot $macRoot -Identity $Identity
     Invoke-CodeSignPasses `
         -Files (Get-SignableFiles `

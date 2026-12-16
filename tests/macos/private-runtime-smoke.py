@@ -23,7 +23,8 @@ def main(bundle):
         subprocess.run([root / 'Cli/MyPowerTools.Cli', '--help'], cwd=work, env=env,
                        check=True, timeout=30, stdout=subprocess.DEVNULL)
         trace = (work / 'cli.trace').read_text()
-        if str(root / 'dotnet-runtime') not in trace or 'libcoreclr.dylib' not in trace:
+        if not any('Resources/dotnet-runtime' in line and 'libcoreclr.dylib' in line
+                   for line in trace.splitlines()):
             raise RuntimeError('The CLI did not trace a private runtime launch.')
         sidecar = root / f'modules/android-tools-suite/macos/{arch}/MPTAndroidTools.Runtime'
         sock = work / 'smoke.sock'

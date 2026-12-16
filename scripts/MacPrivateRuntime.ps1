@@ -14,7 +14,10 @@ function Install-MacPrivateRuntime {
     & dotnet msbuild $project -nologo -restore -target:StagePrivateRuntime "-p:RuntimeIdentifier=$Rid" `
         "-p:BaseIntermediateOutputPath=$obj/" "-p:RuntimeStage=$Stage"
     if ($LASTEXITCODE -ne 0) { throw "Could not resolve the $Rid private runtime." }
-    $destination = Join-Path $MacRoot 'dotnet-runtime'
+    # In Contents/MacOS codesign interprets Microsoft.NETCore.App and
+    # Microsoft.AspNetCore.App as nested application bundles. Keep the runtime
+    # tree in Resources and sign its native libraries before sealing the app.
+    $destination = Join-Path (Split-Path -Parent $MacRoot) 'Resources/dotnet-runtime'
     $packs = @{}
     foreach ($line in Get-Content -LiteralPath (Join-Path $Stage 'packs.txt')) {
         $framework, $version, $package = $line.Split('|', 3)
@@ -58,7 +61,8 @@ function Get-MacPublishArguments {
     if ($Mode -eq 'Standard') { return @('--self-contained', 'true') }
     $template = Join-Path $Stage 'apphost'
     if (-not (Test-Path -LiteralPath $template -PathType Leaf)) { throw 'Missing private apphost template.' }
-    $relative = [IO.Path]::GetRelativePath($ExecutableDirectory, (Join-Path $MacRoot 'dotnet-runtime')).Replace('\', '/')
+    $runtime = Join-Path (Split-Path -Parent $MacRoot) 'Resources/dotnet-runtime'
+    $relative = [IO.Path]::GetRelativePath($ExecutableDirectory, $runtime).Replace('\', '/')
     # Existing projects still target net8.0. Only the SDK 9+ apphost supports AppRelative.
     # No environment or global fallback, including when the user has a newer SDK installed.
     return @(
