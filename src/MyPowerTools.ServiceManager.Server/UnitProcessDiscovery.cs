@@ -98,8 +98,14 @@ internal static class UnitProcessDiscovery
             return LinuxCommandMatches(process, manifest);
         }
 
-        // macOS exposes another process's argument vector only to a privileged caller, so the
-        // resolved image path is as specific as this platform gets.
+        // Several live units (including a verification fixture) can share the same signed
+        // .app executable. Never adopt or retire a different socket owner by path alone.
+        if (OperatingSystem.IsMacOS())
+        {
+            return DirectImageMatches(process, manifest.Exec) &&
+                   MacUnitArguments.Matches(process.Id, manifest.Arguments);
+        }
+
         return DirectImageMatches(process, manifest.Exec);
     }
 
