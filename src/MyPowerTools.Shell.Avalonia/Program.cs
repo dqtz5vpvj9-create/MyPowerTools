@@ -133,6 +133,8 @@ internal static class Program
     {
         var builder = AppBuilder.Configure<App>()
             .UsePlatformDetect();
+        if (MacWindowMemory.Enabled)
+            builder = builder.With(new SkiaOptions { MaxGpuResourceSizeBytes = MacWindowMemory.GpuCacheBytes });
         if (OperatingSystem.IsMacOS())
         {
             builder = builder.With(new FontManagerOptions

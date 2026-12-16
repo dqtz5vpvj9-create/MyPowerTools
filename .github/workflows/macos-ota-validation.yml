@@ -1,9 +1,15 @@
 name: macOS OTA validation
 
 on:
+  push:
+    branches: ['perf/macos-extreme-memory-*']
   pull_request:
     paths:
       - "scripts/*macos*.ps1"
+      - "scripts/MacPrivateRuntime.ps1"
+      - "scripts/measure-macos-idle.py"
+      - "scripts/tests/test_measure_macos_idle.py"
+      - "tests/macos/*.py"
       - "scripts/ed25519.cs"
       - "scripts/new-ota-*.ps1"
       - "src/MyPowerTools.Cli/**"
@@ -30,7 +36,7 @@ permissions:
 
 jobs:
   validate:
-    runs-on: macos-14
+    runs-on: macos-15
     # A hung publish or codesign used to hold a macOS runner for the 6-hour default.
     timeout-minutes: 45
     env:
@@ -70,6 +76,15 @@ jobs:
         shell: pwsh
         run: New-Item -ItemType Directory -Path artifacts/sdk/nuget -Force | Out-Null
 
+      - name: Check idle measurement and native footprint sampling
+        run: |
+          python3 scripts/tests/test_measure_macos_idle.py
+          python3 - <<'PY'
+          import os, runpy
+          sample = runpy.run_path('scripts/measure-macos-idle.py')['read_usage'](os.getpid())
+          assert sample.physical_footprint > 0 and sample.start_abstime > 0
+          PY
+
       - name: Build SDK bundles
         shell: pwsh
         run: pwsh -NoLogo -NoProfile -NonInteractive -File scripts/build-sdk.ps1
@@ -79,7 +94,7 @@ jobs:
         run: >-
           dotnet test src/MyPowerTools.Tests/MyPowerTools.Tests.csproj
           --configuration Debug
-          --filter "FullyQualifiedName~MacOtaCompletionTests|FullyQualifiedName~MacReleaseSyncTests|FullyQualifiedName~OtaFeedLayoutTests|FullyQualifiedName~OtaUpdaterLocatorTests|FullyQualifiedName~MacOtaApplyScriptTests|FullyQualifiedName~MacInstallerAppTests"
+          --filter "FullyQualifiedName~MacOtaCompletionTests|FullyQualifiedName~MacReleaseSyncTests|FullyQualifiedName~OtaFeedLayoutTests|FullyQualifiedName~OtaUpdaterLocatorTests|FullyQualifiedName~MacOtaApplyScriptTests|FullyQualifiedName~MacInstallerAppTests|FullyQualifiedName~MacWindowMemoryTests"
 
       - name: Publish signed macOS OTA candidate
         shell: pwsh
@@ -87,10 +102,15 @@ jobs:
           pwsh -NoLogo -NoProfile -NonInteractive
           -File scripts/publish-macos.ps1
           -Architecture arm64
+          -MemoryMode ${{ github.event_name == 'push' && 'Extreme' || 'Standard' }}
           -Configuration Release
           -CodeSignIdentity '-'
           -Channel local
           -AllowUnsigned
+
+      - name: Verify the Extreme private runtime and sidecar lifetime
+        if: github.event_name == 'push'
+        run: python3 tests/macos/private-runtime-smoke.py artifacts/publish/macos-arm64/MyPowerTools.app
 
       - name: Verify bundle and OTA assets
         shell: pwsh

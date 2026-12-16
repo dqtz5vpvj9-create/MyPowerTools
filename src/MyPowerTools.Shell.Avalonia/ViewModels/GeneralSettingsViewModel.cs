@@ -8,6 +8,7 @@ public sealed class GeneralSettingsViewModel : ShellPageViewModel
     private readonly Func<string, Task> _selectTheme;
     private ThemeChoiceViewModel _selectedTheme;
     private string _themeApplyStatus = "";
+    private string? _memoryError;
 
     public GeneralSettingsViewModel(
         string selectedTheme,
@@ -59,6 +60,30 @@ public sealed class GeneralSettingsViewModel : ShellPageViewModel
     public bool HasGlobalHotkeys => GlobalHotkeys.Count > 0;
     public string GlobalHotkeyStatusText { get; }
 
+    public bool ShowMacMemoryMode => OperatingSystem.IsMacOS();
+    public bool MacMemoryMode
+    {
+        get => MacWindowMemory.Enabled;
+        set
+        {
+            if (!ShowMacMemoryMode || value == MacMemoryMode) return;
+            try
+            {
+                MacMemoryPreference.Current.Save(value);
+                _memoryError = null;
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            {
+                _memoryError = $"无法保存设置，已保留原有选项。{error.Message}";
+            }
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(MacMemoryHint));
+        }
+    }
+    public string MacMemoryHint => _memoryError ?? (MacMemoryMode
+        ? "隐藏或最小化 20 秒后释放绘图缓存，保留当前页面和后台任务。"
+        : "保留常规绘图缓存，减少恢复窗口时的重新绘制。")
+        + " GPU 缓存上限在下次启动时生效。";
     public string BackgroundDescription => OperatingSystem.IsAndroid()
         ? "在工具中开启需要的后台任务。" : "Closing the window doesn't quit MyPowerTools. Your tools keep working in the background.";
     public string BackgroundLocation => OperatingSystem.IsAndroid() ? "运行通知" : "Find it in the notification area";

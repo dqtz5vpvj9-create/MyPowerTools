@@ -30,6 +30,7 @@ public sealed partial class MainWindow : Window
     private int _windowClosed;
     private int _suppressInitialPresentation;
     private readonly bool _trayAvailable;
+    private MacWindowMemory? _macMemory;
     private string? _bootstrapFailureMessage;
 
     public MainWindow()
@@ -92,6 +93,13 @@ public sealed partial class MainWindow : Window
             WebSurfaceOcclusion = _webSurfaceOcclusion
         };
         Content = _chrome;
+
+        if (OperatingSystem.IsMacOS())
+        {
+            MacMemoryPreference.Current.Changed += ApplyMemoryPreference;
+            PropertyChanged += OnMemoryVisibilityChanged;
+            ApplyMemoryPreference();
+        }
 
         KeyDown += OnShellKeyDown;
         Opened += OnWindowOpened;

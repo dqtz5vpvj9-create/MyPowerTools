@@ -13,6 +13,8 @@ param(
     [string]$Architecture = 'arm64',
     [ValidateSet('Debug', 'Release')]
     [string]$Configuration = 'Release',
+    [ValidateSet('Standard', 'Extreme')]
+    [string]$MemoryMode = 'Standard',
     [string]$Version = '',
     [string]$OutputRoot = '',
     [string]$CodeSignIdentity = '-',
@@ -26,6 +28,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'MacPrivateRuntime.ps1')
 $ProgressPreference = 'SilentlyContinue'
 $repoRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $artifactsRoot = [IO.Path]::GetFullPath((Join-Path $repoRoot 'artifacts'))
@@ -238,6 +241,7 @@ if (-not (Test-Path -LiteralPath $baseScript -PathType Leaf)) {
 }
 $baseParameters = @{
     Architecture = $Architecture
+    MemoryMode = $MemoryMode
     Configuration = $Configuration
     OutputRoot = $OutputRoot
     CodeSignIdentity = $CodeSignIdentity
@@ -271,18 +275,20 @@ $cliOutput = Join-Path $macRoot 'Cli'
 if (Test-Path -LiteralPath $cliOutput) {
     Remove-Item -LiteralPath $cliOutput -Recurse -Force
 }
-Invoke-Native -FilePath 'dotnet' -ArgumentList @(
+$runtimeStage = Join-Path $artifactsRoot "macos-stage/$runtimeIdentifier/PrivateRuntime"
+$cliArguments = @(
     'publish',
     (Join-Path $repoRoot 'src/MyPowerTools.Cli/MyPowerTools.Cli.csproj'),
     '--configuration', $Configuration,
     '--runtime', $runtimeIdentifier,
-    '--self-contained', 'true',
     '--output', $cliOutput,
     '--nologo',
     '-p:PublishSingleFile=false',
     '-p:DebugType=None',
     '-p:DebugSymbols=false'
-) -Activity 'publish macOS CLI'
+) + (Get-MacPublishArguments -Mode $MemoryMode -Stage $runtimeStage -MacRoot $macRoot -ExecutableDirectory $cliOutput)
+Invoke-Native -FilePath 'dotnet' -ArgumentList $cliArguments -Activity 'publish macOS CLI'
+Set-MacMemoryProfile -Directory $cliOutput -Mode $MemoryMode
 
 $scriptsDestination = Join-Path $resourcesRoot 'scripts'
 New-Item -ItemType Directory -Path $scriptsDestination -Force | Out-Null
@@ -317,6 +323,10 @@ if (-not $SkipCodeSign) {
         throw 'codesign requires macOS. Use -SkipCodeSign for managed cross-publish validation.'
     }
     Sign-AppBundle -BundlePath $appBundle -Identity $CodeSignIdentity
+}
+
+if ($MemoryMode -eq 'Extreme') {
+    & (Join-Path $PSScriptRoot 'verify-macos-memory-profile.ps1') -AppBundle $appBundle -Architecture $Architecture
 }
 
 New-Item -ItemType Directory -Path $releaseRoot -Force | Out-Null
@@ -388,6 +398,7 @@ if ([bool]$feedResult.Signed) {
 
 [ordered]@{
     appBundle = $appBundle
+    memoryMode = $MemoryMode
     runtimeIdentifier = $runtimeIdentifier
     version = $productVersion
     channel = $Channel

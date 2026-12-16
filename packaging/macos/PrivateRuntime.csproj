@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <!-- Resolve both framework packs and a matching, app-relative capable host from
+       the SDK. No code is compiled and no global .NET installation is needed at run time. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <SelfContained>true</SelfContained>
+    <UseAppHost>true</UseAppHost>
+    <EnableDefaultItems>false</EnableDefaultItems>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+  <Target Name="StagePrivateRuntime" DependsOnTargets="ResolveFrameworkReferences;_GetAppHostPaths">
+    <Error Condition="'$(RuntimeIdentifier)' != 'osx-arm64' And '$(RuntimeIdentifier)' != 'osx-x64'"
+           Text="An explicit macOS runtime identifier is required." />
+    <Error Condition="'$(RuntimeStage)' == '' Or !Exists('$(AppHostSourcePath)')"
+           Text="Missing staging directory or macOS apphost template." />
+    <Copy SourceFiles="$(AppHostSourcePath)" DestinationFiles="$(RuntimeStage)/apphost" />
+    <WriteLinesToFile File="$(RuntimeStage)/packs.txt" Overwrite="true" Encoding="UTF-8"
+                      Lines="@(ResolvedRuntimePack->'%(FrameworkName)|%(NuGetPackageVersion)|%(PackageDirectory)')" />
+  </Target>
+</Project>

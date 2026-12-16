@@ -419,9 +419,32 @@ public sealed partial class MainWindow
         ApplyWindowsChrome();
     }
 
+    private void ApplyMemoryPreference()
+    {
+        if (MacWindowMemory.Enabled)
+        {
+            _macMemory ??= MacWindowMemory.Create();
+            _macMemory.SetHidden(!IsVisible || WindowState == WindowState.Minimized);
+        }
+        else
+        {
+            _macMemory?.Dispose();
+            _macMemory = null;
+        }
+    }
+
+    private void OnMemoryVisibilityChanged(object? sender, AvaloniaPropertyChangedEventArgs args)
+    {
+        if (args.Property == IsVisibleProperty || args.Property == WindowStateProperty)
+            _macMemory?.SetHidden(!IsVisible || WindowState == WindowState.Minimized);
+    }
+
     private void OnWindowClosed(object? sender, EventArgs args)
     {
         Interlocked.Exchange(ref _windowClosed, 1);
+        if (OperatingSystem.IsMacOS()) MacMemoryPreference.Current.Changed -= ApplyMemoryPreference;
+        PropertyChanged -= OnMemoryVisibilityChanged;
+        _macMemory?.Dispose();
         KeyDown -= OnShellKeyDown;
         Opened -= OnWindowOpened;
         ActualThemeVariantChanged -= OnActualThemeVariantChanged;

@@ -572,6 +572,16 @@ public sealed class GrpcIpcModuleHost : IAsyncDisposable
         psi.Environment["MPT_ENDPOINT_TRANSPORT"] = endpoint.Transport.ToString();
         psi.Environment["MPT_ENDPOINT_ADDRESS"] = endpoint.Address;
         psi.Environment["MPT_HOST_PROCESS_ID"] = Environment.ProcessId.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        // The macOS bundle opts a particular owned gRPC host into this protocol.
+        // The runner holds the write end for the lifetime of the child. An OS
+        // process exit also releases it when normal host disposal cannot run.
+        if (OperatingSystem.IsMacOS() &&
+            AppContext.GetData("MyPowerTools.OwnerPipeExecutable") is string ownerPipeExecutable &&
+            string.Equals(Path.GetFileName(psi.FileName), ownerPipeExecutable, StringComparison.Ordinal))
+        {
+            psi.RedirectStandardInput = true;
+            psi.Environment["MPT_HOST_LIFETIME"] = "stdin";
+        }
 
         foreach (var arg in entrypoint.Args)
         {

@@ -446,6 +446,13 @@
       "retention": { "mode": "count", "keep": 1 }
     },
     {
+      "path": "macos-stage",
+      "class": "scratch",
+      "producer": "scripts/publish-macos-base.ps1",
+      "purpose": "Per-architecture host builds, private runtime inputs and macOS bundle staging.",
+      "retention": { "mode": "age", "maxAgeDays": 7 }
+    },
+    {
       "path": "publish/macos-installer-*",
       "class": "output",
       "producer": "scripts/publish-macos-installer.ps1 (also via scripts/publish-macos.ps1)",

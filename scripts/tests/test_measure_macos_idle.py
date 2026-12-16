@@ -82,6 +82,42 @@ class CpuGateTests(unittest.TestCase):
                 self.assertEqual(expected == 0, report['cpu_gate_passed'])
                 self.assertEqual(percent, report['total_cpu_percent'])
 
+    def test_footprint_distinguishes_rss_and_counts_wakeups_and_all_android_hosts(self):
+        before = processes()
+        for pid in (13, 14):
+            before[pid] = dict(before[10], pid=pid, parent=10, name='MPTAndroidTools.Runtime')
+        def usage(pid):
+            sample = (probe.call_count - 1) // len(before)
+            return gate.RusageInfoV0(start_abstime=pid, physical_footprint=2048 + sample,
+                                     package_idle_wakeups=sample, interrupt_wakeups=sample * 2)
+        with mock.patch.object(gate, 'read_usage', side_effect=usage) as probe:
+            code, report = self.run_gate(('--footprint',), before=before)
+        self.assertEqual(0, code)
+        self.assertEqual([13, 14], report['android_runtime_pids'])
+        self.assertEqual(5 * 2048, report['initial_physical_footprint_bytes'])
+        self.assertEqual(5 * 2072, report['final_physical_footprint_bytes'])
+        self.assertEqual(5 * 1024, report['intervals'][-1]['rss_kib'])
+        self.assertEqual(24, report['processes'][-1]['footprint_change_bytes'])
+        self.assertEqual(24, report['processes'][-1]['package_idle_wakeups'])
+        self.assertEqual(48, report['processes'][-1]['interrupt_wakeups'])
+        self.assertEqual(10, report['processes'][-1]['parent'])
+
+    def test_incomplete_footprint_is_never_reported_as_zero_or_a_successful_run(self):
+        with mock.patch.object(gate, 'read_usage', side_effect=PermissionError('unavailable')):
+            code, report = self.run_gate(('--footprint',))
+        self.assertEqual(1, code)
+        self.assertTrue(report['cpu_gate_passed'])
+        self.assertIsNone(report['final_physical_footprint_bytes'])
+        self.assertEqual(3, len(report['footprint_errors']))
+
+    def test_same_pid_with_different_start_time_is_not_a_stable_process(self):
+        with mock.patch.object(gate, 'read_usage',
+                               side_effect=lambda pid: gate.RusageInfoV0(start_abstime=probe.call_count)) as probe:
+            code, report = self.run_gate(('--footprint',))
+        self.assertEqual(1, code)
+        self.assertFalse(report['cpu_gate_passed'])
+        self.assertNotIn('interrupt_wakeups', report['processes'][0])
+
     def test_gate_compares_unrounded_combined_cpu(self):
         # ps supplies hundredths of a CPU second; monotonic time is fractional.
         # 1.30 / 129.99 * 100 is over 1%, but rounding each host first gives 1%.

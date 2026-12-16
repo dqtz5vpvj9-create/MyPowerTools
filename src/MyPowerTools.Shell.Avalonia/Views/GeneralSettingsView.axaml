@@ -89,6 +89,12 @@
                          TextWrapping="Wrap" />
             </StackPanel>
           </Border>
+          <StackPanel IsVisible="{Binding ShowMacMemoryMode}"
+                      Spacing="{DynamicResource MptSpacingXs}">
+            <controls:MptCheckBox Content="极致省内存"
+                                  IsChecked="{Binding MacMemoryMode, Mode=TwoWay}" />
+            <TextBlock Classes="MptMeta" Text="{Binding MacMemoryHint}" TextWrapping="Wrap" />
+          </StackPanel>
         </StackPanel>
       </Border>
 

@@ -4,6 +4,8 @@ param(
     [string]$Architecture = 'arm64',
     [ValidateSet('Debug', 'Release')]
     [string]$Configuration = 'Release',
+    [ValidateSet('Standard', 'Extreme')]
+    [string]$MemoryMode = 'Standard',
     [string]$OutputRoot = '',
     [string]$CodeSignIdentity = '-',
     [switch]$SkipNativeBuild,
@@ -12,6 +14,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'MacPrivateRuntime.ps1')
 $repoRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $artifactsRoot = [System.IO.Path]::GetFullPath((Join-Path $repoRoot 'artifacts'))
 $runtimeIdentifier = "osx-$Architecture"
@@ -199,6 +202,12 @@ if (Test-Path -LiteralPath $appBundle) {
 }
 New-Item -ItemType Directory -Path $stageRoot, $macRoot, $resourcesRoot, $helpersRoot -Force | Out-Null
 
+$runtimeStage = Join-Path $stageRoot 'PrivateRuntime'
+$macProfile = @{ Mode = $MemoryMode; Stage = $runtimeStage; MacRoot = $macRoot }
+if ($MemoryMode -eq 'Extreme') {
+    Install-MacPrivateRuntime -Stage $runtimeStage -MacRoot $macRoot -Rid $runtimeIdentifier
+}
+
 $projects = [ordered]@{
     App = 'src/MyPowerTools.App/MyPowerTools.App.csproj'
     Shell = 'src/MyPowerTools.Shell.Avalonia/MyPowerTools.Shell.Avalonia.csproj'
@@ -253,16 +262,19 @@ $standaloneModules = @(
 foreach ($entry in $projects.GetEnumerator()) {
     $projectPath = Join-Path $repoRoot $entry.Value
     $publishPath = Join-Path $stageRoot $entry.Key
+    $executableDirectory = if ($entry.Key -eq 'App') { $macRoot } else {
+        Get-HelperExecutableRoot -Helper ($macHelpers | Where-Object Key -eq $entry.Key)
+    }
     $publishArguments = @(
         'publish', $projectPath,
         '--configuration', $Configuration,
         '--runtime', $runtimeIdentifier,
-        '--self-contained', 'true',
         '--output', $publishPath,
         '-p:DebugType=None',
         '-p:DebugSymbols=false'
     )
-    if ($entry.Key -eq 'App' -or $entry.Key -eq 'RemoteNotificationsService') {
+    $publishArguments += Get-MacPublishArguments @macProfile -ExecutableDirectory $executableDirectory
+    if ($MemoryMode -eq 'Standard' -and ($entry.Key -eq 'App' -or $entry.Key -eq 'RemoteNotificationsService')) {
         # Single-file apphosts embed managed assemblies and runtime files that
         # codesign treats as unsigned nested code on macOS. Publish the normal
         # apphost + DLL layout so signing succeeds.
@@ -270,6 +282,7 @@ foreach ($entry in $projects.GetEnumerator()) {
     }
     Write-Host "PUBLISH $($entry.Key): dotnet $($publishArguments -join ' ')"
     Invoke-Native -FilePath 'dotnet' -ArgumentList $publishArguments -Activity "dotnet publish $($entry.Key)"
+    Set-MacMemoryProfile -Directory $publishPath -Mode $MemoryMode
 }
 
 # The packaging plists carry a placeholder version. Launch Services, Finder's Get Info and
@@ -397,6 +410,29 @@ if ($LASTEXITCODE -ne 0) {
     throw "Remote Notifications module build failed with exit code $LASTEXITCODE"
 }
 
+if ($MemoryMode -eq 'Extreme') {
+    # The standalone package has to carry its own runtime. Only the copy staged
+    # for this app can depend on the private frameworks. Replace before signing.
+    $relativeHost = "macos/$Architecture"
+    $hostDestination = Join-Path $macRoot "modules/android-tools-suite/$relativeHost"
+    $androidStage = Join-Path $stageRoot 'AndroidRuntime'
+    $androidProject = Join-Path $repoRoot 'tools/remote-notifications/current-integration/src/AndroidTools.Runtime/AndroidTools.Runtime.csproj'
+    $androidArguments = @(
+        'publish', $androidProject, '--configuration', $Configuration, '--runtime', $runtimeIdentifier,
+        "-p:RuntimeIdentifiers=$runtimeIdentifier", "-p:MyPowerToolsRepoRoot=$repoRoot",
+        "-p:CustomAfterMicrosoftCommonTargets=$repoRoot/packaging/macos/OwnedSidecar.targets",
+        '-p:MptOwnedSidecar=MPTAndroidTools.Runtime',
+        '--output', $androidStage, '-p:DebugType=None', '-p:DebugSymbols=false'
+    ) + (Get-MacPublishArguments @macProfile -ExecutableDirectory $hostDestination)
+    Invoke-Native -FilePath 'dotnet' -ArgumentList $androidArguments -Activity 'publish macOS Android Tools host'
+    Set-MacMemoryProfile -Directory $androidStage -Mode $MemoryMode
+    $packagedHost = (Resolve-Path -LiteralPath (Join-Path $moduleStage $relativeHost)).ProviderPath
+    $stagePrefix = [IO.Path]::GetFullPath($moduleStage) + [IO.Path]::DirectorySeparatorChar
+    if (-not $packagedHost.StartsWith($stagePrefix, [StringComparison]::Ordinal)) { throw 'Unexpected module stage.' }
+    Remove-Item -LiteralPath $packagedHost -Recurse -Force
+    Copy-DirectoryContents -Source $androidStage -Destination $packagedHost
+}
+
 $surfaceProject = Join-Path $repoRoot 'tools/remote-notifications/current-integration/src/RemoteNotifications.Surface/RemoteNotifications.Surface.csproj'
 Invoke-Native -FilePath 'dotnet' -ArgumentList @(
     'build', $surfaceProject,
@@ -471,12 +507,14 @@ foreach ($service in @(
 )) {
     $projectRoot = Join-Path $repoRoot "tools/$($service.Tool)/current-integration/src/$($service.Project)"
     $destination = Join-Path $macRoot "Services/$($service.Tool)"
-    Invoke-Native -FilePath 'dotnet' -ArgumentList @(
+    $serviceArguments = @(
         'publish', (Join-Path $projectRoot "$($service.Project).csproj"),
         '--configuration', $Configuration, '--runtime', $runtimeIdentifier,
-        '--self-contained', 'true', '--output', $destination,
+        '--output', $destination,
         '-p:DebugType=None', '-p:DebugSymbols=false', '-p:PublishSingleFile=false'
-    ) -Activity "publish macOS $($service.Project)"
+    ) + (Get-MacPublishArguments @macProfile -ExecutableDirectory $destination)
+    Invoke-Native -FilePath 'dotnet' -ArgumentList $serviceArguments -Activity "publish macOS $($service.Project)"
+    Set-MacMemoryProfile -Directory $destination -Mode $MemoryMode
     $manifestText = (Get-Content -LiteralPath (Join-Path $projectRoot 'unit-manifest.json') -Raw).
         Replace('%LOCALAPPDATA%', '~/Library/Application Support')
     $manifest = $manifestText | ConvertFrom-Json -AsHashtable

@@ -114,6 +114,12 @@ public static class ShellServiceManagerBootstrapper
     {
         var appRoot = ShellRunnerBootstrapper.FindApplicationRoot(AppContext.BaseDirectory);
         var releaseExe = Path.Combine(appRoot, "ServiceManager", ShellRunnerBootstrapper.ExecutableName("MyPowerTools.ServiceManager"));
+        if (OperatingSystem.IsMacOS())
+        {
+            var helper = Path.Combine(appRoot, "Helpers", "MyPowerTools ServiceManager.app",
+                "Contents", "MacOS", "MyPowerTools.ServiceManager");
+            if (File.Exists(helper)) releaseExe = helper;
+        }
         if (File.Exists(releaseExe))
         {
             var releaseStartInfo = CreateStartInfo(releaseExe, appRoot);
@@ -181,6 +187,15 @@ public static class ShellServiceManagerBootstrapper
         startInfo.ArgumentList.Add(dataRoot);
         startInfo.ArgumentList.Add("--install-root");
         startInfo.ArgumentList.Add(workingDirectory);
+        // Match the macOS LaunchAgent when the Shell recovers a stopped manager.
+        // Windows packages use the per-user catalog and a .exe entry point.
+        var serviceUnits = Path.Combine(workingDirectory, "ServiceUnits");
+        if (Path.GetFileName(exePath) == "MyPowerTools.ServiceManager" &&
+            Directory.Exists(Path.Combine(serviceUnits, "units")))
+        {
+            startInfo.ArgumentList.Add("--deploy-root");
+            startInfo.ArgumentList.Add(serviceUnits);
+        }
         var customEndpoint = Environment.GetEnvironmentVariable(ServiceManagerAdminClient.EndpointEnvironmentVariable);
         if (!string.IsNullOrWhiteSpace(customEndpoint))
         {
