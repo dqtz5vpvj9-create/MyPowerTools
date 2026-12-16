@@ -6,6 +6,8 @@ This is a default release requirement for the low-memory, battery-device edition
 
 Open Settings → 功能组件 → 管理组件. Disable a component, then repeat after reopening the application. Keep the user’s existing choices during measurement. Use a separate test data directory to exercise switch transitions. A disabled component should have no dedicated worker, active module event stream, registered shortcut or retained tool page. The shared Runner retains catalog information and saved choices. A shared Android host remains available while a sibling needs it. An active callback that fails to drain may require a Runner restart. Do not report zero bytes for the shared host.
 
+Use `MyPowerTools.Cli module list --include-disabled` to inspect the running profile and `module enable <id>` or `module disable <id>` to change it. Explicit `--data-root` or `--modules` selects offline editing. Run `python3 tests/macos/component-switches.py /Applications/MyPowerTools.app` to test shared Android host creation and disposal with a temporary profile and isolated IPC endpoints.
+
 Verify that the disabled service stays down on login, manual start and crash recovery. Re-enabling a component restores only units whose manifests declare autostart. Measure both states using the same tools and display conditions. The timed gate reads the installed user's modules.enabled.json or the file supplied by `--module-state`. It checks disabled services with unique executable names. For a shared executable, verify unit identity and module disposal separately. Inspect the manager's unit state and PID before and after each change.
 
 ## Required scenarios

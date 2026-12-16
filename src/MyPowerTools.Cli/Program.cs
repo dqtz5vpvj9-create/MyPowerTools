@@ -891,6 +891,48 @@ static int RunnerProcess(string[] args)
 static int Module(string[] args, string root)
 {
     var subcommand = args.FirstOrDefault() ?? "list";
+    // Explicit roots are isolated packages (e.g. CI). Never route them to the desktop.
+    if (!HasFlag(args, "--modules") && !HasFlag(args, "--data-root") &&
+        subcommand is "list" or "enable" or "disable")
+    {
+        var id = GetPositionalArgs(args.Skip(1).ToArray()).FirstOrDefault();
+        if (subcommand != "list" && string.IsNullOrWhiteSpace(id))
+        {
+            Console.Error.WriteLine("mpt module <enable|disable> <module-id>");
+            return 2;
+        }
+        using var client = HostControlClient.ForDefaultEndpoint();
+        try
+        {
+            if (subcommand == "list")
+            {
+                var response = client.ListModulesAsync().GetAwaiter().GetResult();
+                foreach (var item in response.Modules.OrderBy(m => m.DisplayName, StringComparer.OrdinalIgnoreCase))
+                {
+                    if (!item.Enabled && !HasFlag(args, "--include-disabled")) continue;
+                    Console.WriteLine($"{item.ModuleId} {(item.Enabled ? "enabled" : "disabled")} {item.State} - {item.DisplayName}");
+                }
+            }
+            else
+            {
+                var enable = subcommand == "enable";
+                var detail = client.SetModuleEnabledAsync(id!, enable).GetAwaiter().GetResult();
+                Console.WriteLine($"{id}: {(enable ? "enabled" : "disabled")} ({detail.State})");
+            }
+            return 0;
+        }
+        catch (Exception ex) when (ex is Grpc.Core.RpcException or OperationCanceledException or IOException)
+        {
+            // An RPC may have committed before the connection failed. Never retry a write offline.
+            if (subcommand == "list")
+            {
+                Console.Error.WriteLine("Runner unavailable. Showing saved component settings only.");
+                return ModuleList(args.Skip(1).ToArray(), root);
+            }
+            Console.Error.WriteLine($"Could not confirm the component change. Check Runner and list again. {ex.Message}");
+            return 1;
+        }
+    }
     return subcommand switch
     {
         "list" => ModuleList(args.Skip(1).ToArray(), root),
@@ -930,7 +972,10 @@ static int ModuleEnable(string[] args, string root, bool enabled)
         return 2;
     }
 
-    var runtime = CreateRuntime(GetOption(args, "--data-root"));
+    // An offline profile edit must not initialize a tool in a temporary CLI process.
+    var dataRoot = GetOption(args, "--data-root");
+    var paths = string.IsNullOrWhiteSpace(dataRoot) ? RuntimePaths.CreateDefault() : RuntimePaths.Create(dataRoot);
+    var runtime = new MptHostRuntime(new PackageReader(), PlatformId.Current(), paths);
     try
     {
         runtime.Load(GetPackageRoot(args, root));
@@ -1451,6 +1496,7 @@ static int Help(int exitCode = 0)
     Console.WriteLine("                    Uses the running Runner; MPT_DATA_ROOT and MPT_ENDPOINT_ADDRESS set defaults.");
     Console.WriteLine("  run               <command-id>");
     Console.WriteLine("  module            list|enable|disable <module-id> [--include-disabled]");
+    Console.WriteLine("                    Uses the running Runner. --modules or --data-root selects an offline profile.");
     Console.WriteLine("  service           list|status|start|stop|restart|reload|shutdown [unit-id]");
     Console.WriteLine("  runner ping       Check the running HostControl endpoint without starting a host.");
     Console.WriteLine("  runner autostart  [status|enable|disable] [--id <id>] [--dry-run]");
