@@ -11,6 +11,7 @@ on:
       - "scripts/tests/test_measure_macos_idle.py"
       - "tests/macos/*.py"
       - "tests/macos/*.cpp"
+      - "tests/macos/*.mm"
       - "tests/macos/AndroidHostProbe/**"
       - "native/macos/MptMacNative/**"
       - "scripts/ed25519.cs"
@@ -116,7 +117,9 @@ jobs:
 
       - name: Verify the Extreme private runtime and sidecar lifetime
         if: github.event_name == 'push'
-        run: python3 tests/macos/private-runtime-smoke.py artifacts/publish/macos-arm64/MyPowerTools.app
+        run: |
+          python3 tests/macos/private-runtime-smoke.py artifacts/publish/macos-arm64/MyPowerTools.app
+          python3 tests/macos/runner-menu-smoke.py artifacts/publish/macos-arm64/MyPowerTools.app
 
       - name: Verify bundle and OTA assets
         shell: pwsh
