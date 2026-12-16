@@ -122,6 +122,8 @@ function Send-WorkerCommand {
         [Net.Sockets.ProtocolType]::Unspecified)
     try {
         $socket.Connect([Net.Sockets.UnixDomainSocketEndPoint]::new($SocketPath))
+        $socket.ReceiveTimeout = 30000
+        $socket.SendTimeout = 30000
         $stream = [Net.Sockets.NetworkStream]::new($socket, $false)
         try {
             $payload = [Text.Encoding]::UTF8.GetBytes(($Command | ConvertTo-Json -Compress -Depth 5))
@@ -553,6 +555,22 @@ for label, pid in zip(('worker', 'manager'), sys.argv[2:]):
     Add-Record 'restart-banner-targets-exact-message' `
         ($recoveryBannerStored -and $recoveryActivationUri -like "*$recoveryId*") `
         $recoveryActivationUri
+
+    # The IPC inject response contains a different set of value types from
+    # the poll response. Exercise it in the isolated record-only fixture.
+    $injected = Send-WorkerCommand $workerSocket @{
+        command = 'inject'
+        title = 'Mac packaging test'
+        message = "Isolated IPC fixture $runId"
+    }
+    Require-Record 'inject-result-received' `
+        ($injected.ok -and $injected.data.injected -and $injected.data.historyCount -gt 0) 'injection returned a typed reply'
+    $injectedId = [string]$injected.data.messageId
+    Add-Record 'injected-message-in-history' `
+        (@(Read-History | Where-Object { $_.id -eq $injectedId }).Count -eq 1) $injectedId
+    $status = Send-WorkerCommand $workerSocket @{ command = 'state' }
+    Add-Record 'state-after-injection' `
+        ($status.ok -and $status.data.injectCount -ge 1) 'status includes the isolated test delivery'
 
     $failed = @($records | Where-Object { -not $_.passed })
     Save-Evidence -Passed ($failed.Count -eq 0)

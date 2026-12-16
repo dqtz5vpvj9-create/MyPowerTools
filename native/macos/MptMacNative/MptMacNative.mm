@@ -608,6 +608,7 @@ static NSImage *MptQuotaImage(NSInteger remainingPercent, NSString *toolTip) {
             self.memoryMenu = [[NSMenu alloc] initWithTitle:title];
             self.memoryMenu.autoenablesItems = NO;
             self.memoryMenu.delegate = self;
+            [self.memoryMenu addItemWithTitle:MptMenuText(@"正在读取…", @"Reading…") action:nil keyEquivalent:@""].enabled = NO;
             usage.submenu = self.memoryMenu;
             usage.enabled = YES;
             continue;

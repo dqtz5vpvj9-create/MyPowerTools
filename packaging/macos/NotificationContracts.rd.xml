@@ -1,0 +1,24 @@
+<Directives>
+  <Application>
+    <Assembly Name="System.Text.Json">
+      <!-- System.Text.Json in .NET 10 builds short-constructor converters for
+           anonymous IPC envelopes even on write. Reference arguments share
+           native generic code. These value-type positions cover the worker's
+           owner record, ping/poll response, inject result and UI activation. -->
+      <Type Name="System.Text.Json.Serialization.Converters.SmallObjectWithParameterizedConstructorConverter`5[[System.Object,System.Private.CoreLib],[System.Int32,System.Private.CoreLib],[System.Object,System.Private.CoreLib],[System.Object,System.Private.CoreLib],[System.Object,System.Private.CoreLib]]" Dynamic="Required All" />
+      <Type Name="System.Text.Json.Serialization.Converters.SmallObjectWithParameterizedConstructorConverter`5[[System.Object,System.Private.CoreLib],[System.Boolean,System.Private.CoreLib],[System.Object,System.Private.CoreLib],[System.Object,System.Private.CoreLib],[System.Object,System.Private.CoreLib]]" Dynamic="Required All" />
+      <Type Name="System.Text.Json.Serialization.Converters.SmallObjectWithParameterizedConstructorConverter`5[[System.Object,System.Private.CoreLib],[System.Boolean,System.Private.CoreLib],[System.Object,System.Private.CoreLib],[System.Int32,System.Private.CoreLib],[System.Int32,System.Private.CoreLib]]" Dynamic="Required All" />
+      <Type Name="System.Text.Json.Serialization.Converters.SmallObjectWithParameterizedConstructorConverter`5[[System.Object,System.Private.CoreLib],[System.Object,System.Private.CoreLib],[System.Boolean,System.Private.CoreLib],[System.Boolean,System.Private.CoreLib],[System.Object,System.Private.CoreLib]]" Dynamic="Required All" />
+      <Type Name="System.Text.Json.Serialization.Converters.SmallObjectWithParameterizedConstructorConverter`5[[System.Object,System.Private.CoreLib],[System.Object,System.Private.CoreLib],[System.Object,System.Private.CoreLib],[System.Object,System.Private.CoreLib],[System.Object,System.Private.CoreLib]]" Dynamic="Required All" />
+    </Assembly>
+    <Assembly Name="MyPowerTools.Abstractions">
+      <Type Name="MyPowerTools.Abstractions.ToolActivationRequest" Dynamic="Required All" />
+    </Assembly>
+    <Assembly Name="System.Private.CoreLib">
+      <!-- These lists are constructed by the JSON reader as well as by the worker. -->
+      <Type Name="System.Collections.Generic.List`1[[System.String,System.Private.CoreLib]]" Dynamic="Required All" />
+      <Type Name="System.Collections.Generic.List`1[[RemoteNotifications.Surface.Services.RemoteNotificationRecord,RemoteNotifications.Service]]" Dynamic="Required All" />
+      <Type Name="System.Collections.Generic.List`1[[RemoteNotifications.Surface.Services.RemoteNotificationHttpPoller+PullNotification,RemoteNotifications.Service]]" Dynamic="Required All" />
+    </Assembly>
+  </Application>
+</Directives>

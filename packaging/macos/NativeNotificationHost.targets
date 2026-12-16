@@ -13,5 +13,8 @@
   </PropertyGroup>
   <ItemGroup Condition="'$(PublishAot)' == 'true' And '$(MSBuildProjectName)' == 'RemoteNotifications.Service'">
     <TrimmerRootAssembly Include="RemoteNotifications.Service" />
+    <!-- Rooting the worker alone doesn't instantiate the value-type JSON
+         converters used by the module initializer and command replies. -->
+    <RdXmlFile Include="$(MSBuildThisFileDirectory)NotificationContracts.rd.xml" />
   </ItemGroup>
 </Project>
