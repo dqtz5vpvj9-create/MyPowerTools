@@ -10,6 +10,12 @@ internal sealed class MacMemoryPreference
     private readonly string _path;
 
     internal static MacMemoryPreference Current => Instance.Value;
+    private static readonly Lazy<MacMemoryPreference> ExitWhenClosed = new(() => new(
+        Path.Combine(HostControlAuthTokenStore.DefaultDataRoot(), "state", "mac-exit-ui-on-close"),
+        fallback: false));
+    internal static MacMemoryPreference ClosePreference => ExitWhenClosed.Value;
+    internal static bool ShouldExitOnClose =>
+        OperatingSystem.IsMacOS() && IsCompactBundle && Current.Enabled && ClosePreference.Enabled;
     internal static bool IsCompactBundle =>
         AppContext.TryGetSwitch("MyPowerTools.MacExtremeMemory", out var enabled) && enabled;
     internal static bool DefaultEnabled(bool compactBundle, long memoryBytes) =>

@@ -63,7 +63,8 @@ public sealed class ShellResidentLifecycleTests
 
         MyPowerTools.Shell.Avalonia.ShellRealScreenshotWriter.RunHeadlessCheck(() =>
         {
-            var window = new MyPowerTools.Shell.Avalonia.MainWindow();
+            var exitOnClose = false;
+            var window = new MyPowerTools.Shell.Avalonia.MainWindow { ExitOnClose = () => exitOnClose };
             // Exercise the real resident-window lifecycle without connecting a test to
             // the user's Runner or initializing any installed tools.
             typeof(MyPowerTools.Shell.Avalonia.MainWindow)
@@ -108,11 +109,24 @@ public sealed class ShellResidentLifecycleTests
                         Avalonia.Input.RawInputModifiers.None, Avalonia.Input.PhysicalKey.Enter, null);
                     Assert.Equal(cycle + 1, invocations);
                 }
+                exitOnClose = true;
+                window.Hide();
+                Assert.Equal(0, detached);
+                window.Show();
+                window.WindowState = Avalonia.Controls.WindowState.Minimized;
+                Assert.Equal(0, detached);
+                window.WindowState = Avalonia.Controls.WindowState.Normal;
+                Assert.Equal("updated while hidden", draft.Text);
+                window.Close();
+                Assert.Equal(1, detached);
             }
             finally
             {
-                window.AllowPermanentClose();
-                window.Close();
+                if (detached == 0)
+                {
+                    window.AllowPermanentClose();
+                    window.Close();
+                }
             }
             Assert.Equal(1, detached);
         });

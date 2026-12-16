@@ -728,10 +728,29 @@ static int Runner(string[] args, string root)
     var subcommand = args.FirstOrDefault() ?? "autostart";
     return subcommand switch
     {
+        "ping" => RunnerPing(),
         "autostart" => RunnerAutostart(args.Skip(1).ToArray(), root),
         "process" => RunnerProcess(args.Skip(1).ToArray()),
         _ => Help()
     };
+}
+
+static int RunnerPing()
+{
+    try
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        using var client = HostControlClient.ForDefaultEndpoint();
+        var response = client.PingAsync(deadline.Token).GetAwaiter().GetResult();
+        if (response.State != "running") return 1;
+        Console.WriteLine("running");
+        return 0;
+    }
+    catch (Exception ex) when (ex is Grpc.Core.RpcException or OperationCanceledException or IOException)
+    {
+        Console.Error.WriteLine("Runner HostControl did not respond.");
+        return 1;
+    }
 }
 
 static int RunnerAutostart(string[] args, string root)
@@ -1433,6 +1452,7 @@ static int Help(int exitCode = 0)
     Console.WriteLine("  run               <command-id>");
     Console.WriteLine("  module            list|enable|disable <module-id> [--include-disabled]");
     Console.WriteLine("  service           list|status|start|stop|restart|reload|shutdown [unit-id]");
+    Console.WriteLine("  runner ping       Check the running HostControl endpoint without starting a host.");
     Console.WriteLine("  runner autostart  [status|enable|disable] [--id <id>] [--dry-run]");
     Console.WriteLine("  runner process    <restart|pause|resume> <transport-kind> <pool-key>");
     Console.WriteLine();

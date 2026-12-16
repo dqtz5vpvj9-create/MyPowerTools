@@ -47,6 +47,10 @@ public sealed partial class MptHostRuntime : IAsyncDisposable
     private readonly ConcurrentDictionary<string, int> _moduleEventPumpFailures = new(StringComparer.OrdinalIgnoreCase);
     private CancellationTokenSource? _moduleEventPumpCancellation;
     private readonly SemaphoreSlim _catalogRefreshLock = new(1, 1);
+    private readonly object _commandGate = new();
+    private readonly CancellationTokenSource _startupLifetime = new();
+    private readonly Dictionary<string, Task<ModuleCommands>> _warming = new(StringComparer.OrdinalIgnoreCase);
+    private Task _startupCompletion = Task.CompletedTask;
     private int _disposed;
     private readonly HttpClient _httpClient = new()
     {
@@ -87,7 +91,10 @@ public sealed partial class MptHostRuntime : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
-        Interlocked.Exchange(ref _disposed, 1);
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        await _startupLifetime.CancelAsync();
+        await _startupCompletion;
+        _startupLifetime.Dispose();
         await StopModuleEventPumpAsync();
         _catalogRefreshLock.Dispose();
         _httpClient.Dispose();
@@ -107,6 +114,7 @@ public sealed partial class MptHostRuntime : IAsyncDisposable
 
     public void Load(string packageRoot, IEnumerable<string>? developmentToolRoots = null)
     {
+        lock (_commandGate) _warming.Clear();
         _packageRoot = Path.GetFullPath(packageRoot);
         if (developmentToolRoots is not null)
         {
@@ -262,10 +270,31 @@ public sealed partial class MptHostRuntime : IAsyncDisposable
         }
     }
 
-    public async Task<int> RefreshDynamicCommandsAsync(CancellationToken cancellationToken)
+    public Task<int> RefreshDynamicCommandsAsync(CancellationToken cancellationToken)
+        => IndexCommandsAsync(null, cancellationToken);
+
+    /// <summary>
+    /// Give each enabled module a short head start. A slow discovery keeps its original
+    /// lifetime and transport budget. No second invocation or periodic retry is scheduled.
+    /// Used once, before Runner starts accepting requests.
+    /// </summary>
+    public Task<int> WarmStartupCommandsAsync(TimeSpan headStart)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(headStart, TimeSpan.Zero);
+        return IndexCommandsAsync(headStart, _startupLifetime.Token);
+    }
+
+    internal Task StartupCommandCompletion => _startupCompletion;
+
+    private sealed record ModuleCommands(RuntimeModuleRecord Module, Sdk.ModuleStatusSnapshot? Status,
+        IReadOnlyList<Sdk.MptCommandDescriptor> Commands);
+
+    private async Task<int> IndexCommandsAsync(TimeSpan? headStart, CancellationToken cancellationToken)
     {
         ExpireProcessPolicies();
+        lock (_commandGate) _warming.Clear();
         var commands = new List<Sdk.MptCommandDescriptor>();
+        var pending = new List<Task<ModuleCommands>>();
         foreach (var module in EnabledModules().ToArray())
         {
             if (!TryGetTransportRuntime(module, out var runtime))
@@ -273,41 +302,97 @@ public sealed partial class MptHostRuntime : IAsyncDisposable
                 continue;
             }
 
-            var context = CreateModuleContext(module);
-            try
+            var discovery = DiscoverCommandsAsync(module, runtime, cancellationToken);
+            if (headStart is { } delay && !discovery.IsCompleted)
             {
-                await ApplyPersistedSettingsIfPresentAsync(module, runtime, context, cancellationToken);
-                var status = await runtime.GetStatusAsync(module, context, cancellationToken);
-                if (status is not null)
+                try
                 {
-                    RecordModuleStatus(module, status);
+                    await discovery.WaitAsync(delay, cancellationToken);
                 }
+                catch (TimeoutException) when (!discovery.IsFaulted)
+                {
+                    var id = module.Module.Manifest.Id;
+                    lock (_commandGate) _warming[id] = discovery;
+                    _logRouter.Append(module.Module.Manifest.PackageId, id, "info",
+                        "Module discovery is continuing in the background.");
+                    pending.Add(discovery);
+                    continue;
+                }
+            }
 
-                var moduleCommands = await runtime.ListCommandsAsync(module, context, cancellationToken);
-                foreach (var command in moduleCommands)
-                {
-                    commands.Add(NormalizeDynamicCommand(module, command));
-                }
-            }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-            {
-                throw;
-            }
-            catch (Exception ex)
-            {
-                var message = LogRouter.Redact(ex.Message);
-                RecordModuleStatus(module, Degraded(module, message));
-                _logRouter.Append(module.Module.Manifest.PackageId, module.Module.Manifest.Id, "error", message);
-            }
+            var result = await discovery;
+            if (result.Status is not null) RecordModuleStatus(module, result.Status);
+            commands.AddRange(result.Commands);
         }
 
-        _dynamicCommands = commands;
+        lock (_commandGate)
+        {
+            _dynamicCommands = commands;
+            PublishDynamicCommands();
+            if (pending.Count != 0)
+                _startupCompletion = Task.WhenAll(pending.Select(FinishStartupDiscoveryAsync));
+        }
+        return commands.Count;
+    }
+
+    private async Task<ModuleCommands> DiscoverCommandsAsync(RuntimeModuleRecord module,
+        IModuleTransportRuntime runtime, CancellationToken cancellationToken)
+    {
+        var context = CreateModuleContext(module);
+        try
+        {
+            await ApplyPersistedSettingsIfPresentAsync(module, runtime, context, cancellationToken);
+            var status = await runtime.GetStatusAsync(module, context, cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+            var active = _packageRegistry.FindModule(module.Module.Manifest.Id);
+            if (active is null || !ReferenceEquals(active.Module, module.Module) || active.Status.State == "disabled")
+                return new(module, null, []);
+            var items = await runtime.ListCommandsAsync(module, context, cancellationToken);
+            return new(module, status, items.Select(item => NormalizeDynamicCommand(module, item)).ToArray());
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            var message = LogRouter.Redact(ex.Message);
+            _logRouter.Append(module.Module.Manifest.PackageId, module.Module.Manifest.Id, "error", message);
+            return new(module, Degraded(module, message), []);
+        }
+    }
+
+    private async Task FinishStartupDiscoveryAsync(Task<ModuleCommands> discovery)
+    {
+        try
+        {
+            var result = await discovery.WaitAsync(_startupLifetime.Token);
+            var id = result.Module.Module.Manifest.Id;
+            lock (_commandGate)
+            {
+                // A reload or explicit disable supersedes the outstanding discovery.
+                if (_disposed != 0 || !_warming.TryGetValue(id, out var current) || current != discovery)
+                    return;
+                _warming.Remove(id);
+                if (result.Status is not null) RecordModuleStatus(result.Module, result.Status);
+                ReplaceDynamicCommands(id, result.Commands);
+                PublishDynamicCommands();
+            }
+        }
+        catch (OperationCanceledException) when (_startupLifetime.IsCancellationRequested) { }
+        catch (Exception ex)
+        {
+            _logRouter.Append("runner", "runner", "error", $"Startup discovery failed: {LogRouter.Redact(ex.Message)}");
+        }
+    }
+
+    private void PublishDynamicCommands()
+    {
         _commandIndex.Rebuild(EnabledModules(), _dynamicCommands, _toolRegistry.Tools);
         _eventBus.Publish("runner", "commands.dynamic.refreshed", new JsonObject
         {
             ["commandCount"] = _dynamicCommands.Count
         });
-        return _dynamicCommands.Count;
     }
 
     public IReadOnlyList<PackageSummarySnapshot> ListPackages(bool includeDisabled)
@@ -619,10 +704,12 @@ public sealed partial class MptHostRuntime : IAsyncDisposable
 
         _moduleStateStore.SetModuleEnabled(moduleId, enabled);
         var nextStatus = enabled ? InitialStatus(module) : DisabledStatus(module);
-        RecordModuleStatus(module, nextStatus);
-        _dynamicCommands = _dynamicCommands
-            .Where(command => !string.Equals(command.ModuleId, moduleId, StringComparison.OrdinalIgnoreCase))
-            .ToArray();
+        lock (_commandGate)
+        {
+            _warming.Remove(moduleId);
+            RecordModuleStatus(module, nextStatus);
+            ReplaceDynamicCommands(moduleId, []);
+        }
 
         if (enabled)
         {
@@ -633,7 +720,7 @@ public sealed partial class MptHostRuntime : IAsyncDisposable
             await DisableModuleResourcesAsync(module, cancellationToken);
         }
 
-        _commandIndex.Rebuild(EnabledModules(), _dynamicCommands, _toolRegistry.Tools);
+        lock (_commandGate) _commandIndex.Rebuild(EnabledModules(), _dynamicCommands, _toolRegistry.Tools);
         var evt = _eventBus.Publish(moduleId, enabled ? "module.enabled" : "module.disabled", new JsonObject
         {
             ["enabled"] = enabled
@@ -1381,10 +1468,13 @@ public sealed partial class MptHostRuntime : IAsyncDisposable
 
     private void ReplaceDynamicCommands(string moduleId, IReadOnlyList<Sdk.MptCommandDescriptor> commands)
     {
-        _dynamicCommands = _dynamicCommands
-            .Where(command => !string.Equals(command.ModuleId, moduleId, StringComparison.OrdinalIgnoreCase))
-            .Concat(commands)
-            .ToArray();
+        lock (_commandGate)
+        {
+            _dynamicCommands = _dynamicCommands
+                .Where(command => !string.Equals(command.ModuleId, moduleId, StringComparison.OrdinalIgnoreCase))
+                .Concat(commands)
+                .ToArray();
+        }
     }
 
     private void StartModuleEventStream(string moduleId)
@@ -1690,7 +1780,9 @@ public sealed partial class MptHostRuntime : IAsyncDisposable
         catch (Exception ex)
         {
             var message = $"Persisted settings apply failed: {LogRouter.Redact(ex.Message)}";
-            RecordModuleStatus(module, Degraded(module, message));
+            var active = _packageRegistry.FindModule(module.Module.Manifest.Id);
+            if (active is not null && ReferenceEquals(active.Module, module.Module) && active.Status.State != "disabled")
+                RecordModuleStatus(module, Degraded(module, message));
             _logRouter.Append(module.Module.Manifest.PackageId, module.Module.Manifest.Id, "error", message);
         }
     }
@@ -2017,10 +2109,14 @@ public sealed partial class MptHostRuntime : IAsyncDisposable
         }
 
         var moduleIdSet = moduleIds.ToHashSet(StringComparer.OrdinalIgnoreCase);
-        _dynamicCommands = _dynamicCommands
-            .Where(command => !moduleIdSet.Contains(command.ModuleId))
-            .ToArray();
-        _commandIndex.Rebuild(EnabledModules(), _dynamicCommands, _toolRegistry.Tools);
+        lock (_commandGate)
+        {
+            foreach (var id in moduleIdSet) _warming.Remove(id);
+            _dynamicCommands = _dynamicCommands
+                .Where(command => !moduleIdSet.Contains(command.ModuleId))
+                .ToArray();
+            _commandIndex.Rebuild(EnabledModules(), _dynamicCommands, _toolRegistry.Tools);
+        }
     }
 
     private static string RuntimeHotkeyId(string moduleId, string hotkeyId)

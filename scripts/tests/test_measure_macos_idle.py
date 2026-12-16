@@ -33,6 +33,18 @@ def processes(cpu_seconds=(0.0, 0.0, 0.0)):
             for pid, (name, cpu) in enumerate(zip(names, cpu_seconds), start=10)}
 
 
+class ReadinessTests(unittest.TestCase):
+    def test_only_successful_ping_counts(self):
+        with mock.patch.object(gate.subprocess, 'run') as run:
+            for code, output, expected in ((0, 'running\n', True), (0, 'help', False), (1, 'running', False)):
+                run.return_value = mock.Mock(returncode=code, stdout=output)
+                self.assertEqual(expected, gate.runner_ready(Path('example')))
+                self.assertEqual(['runner', 'ping'], run.call_args.args[0][1:])
+            for error in (FileNotFoundError(), gate.subprocess.TimeoutExpired('ping', 10)):
+                run.side_effect = error
+                self.assertFalse(gate.runner_ready(Path('example')))
+
+
 class CpuGateTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
@@ -44,6 +56,9 @@ class CpuGateTests(unittest.TestCase):
         with (self.app / 'Contents/Info.plist').open('wb') as stream:
             plistlib.dump({'CFBundleShortVersionString': '1.2.3'}, stream)
         self.output = root / 'reports/idle.json'
+        probe = mock.patch.object(gate, 'runner_ready', return_value=True)
+        self.ready = probe.start()
+        self.addCleanup(probe.stop)
 
     def run_gate(self, options=(), before=None, after=None):
         before = processes() if before is None else before
@@ -73,6 +88,26 @@ class CpuGateTests(unittest.TestCase):
         self.assertEqual(120, report['elapsed_seconds'])
         self.assertEqual('1.2.3', report['app_version'])
         self.assertEqual(24, len(report['intervals']))
+
+    def test_closed_ui_comparison_checks_both_shell_absence_and_host_control(self):
+        closed = {pid: row for pid, row in processes().items() if row['name'] != 'MyPowerTools.Shell.Avalonia'}
+        self.assertEqual(1, self.run_gate(before=closed)[0])
+        self.assertEqual(1, self.run_gate(('--shell-closed',))[0])
+        code, report = self.run_gate(('--shell-closed',), before=closed)
+        self.assertEqual(0, code)
+        self.assertTrue(report['shell_closed'])
+        self.ready.return_value = False
+        self.assertEqual(1, self.run_gate(('--shell-closed',), before=closed)[0])
+
+    def test_unresponsive_live_runner_cannot_pass(self):
+        for values in ((False, True), (True, False), (False, False)):
+            with self.subTest(values=values):
+                self.ready.side_effect = values
+                code, report = self.run_gate()
+                self.assertEqual(1, code)
+                self.assertFalse(report['cpu_gate_passed'])
+                self.assertEqual(values, (report['host_control_ready_before'], report['host_control_ready_after']))
+                self.assertTrue(any('HostControl' in issue for issue in report['issues']))
 
     def test_combined_cpu_budget_boundary(self):
         for cpu, expected, percent in ((0.4, 0, 1.0), (0.6, 1, 1.5)):

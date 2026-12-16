@@ -78,6 +78,27 @@ public sealed class GeneralSettingsViewModel : ShellPageViewModel
             }
             OnPropertyChanged();
             OnPropertyChanged(nameof(MacMemoryHint));
+            OnPropertyChanged(nameof(ShowMacClosePreference));
+        }
+    }
+    public bool ShowMacClosePreference => MacMemoryMode && MacMemoryPreference.IsCompactBundle;
+    public bool ExitMacUiOnClose
+    {
+        get => OperatingSystem.IsMacOS() && MacMemoryPreference.ClosePreference.Enabled;
+        set
+        {
+            if (!ShowMacClosePreference || value == ExitMacUiOnClose) return;
+            try
+            {
+                MacMemoryPreference.ClosePreference.Save(value);
+                _memoryError = null;
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            {
+                _memoryError = $"无法保存关闭窗口的设置。{error.Message}";
+            }
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(MacMemoryHint));
         }
     }
     public string MacMemoryHint => _memoryError ?? (MacMemoryMode

@@ -5,7 +5,7 @@ namespace MyPowerTools.Runtime;
 
 public sealed class CommandIndex
 {
-    private readonly List<Sdk.MptCommandDescriptor> _commands = [];
+    private volatile IReadOnlyList<Sdk.MptCommandDescriptor> _commands = [];
     private readonly StaticCommandIndexReader _staticReader = new();
 
     public IReadOnlyList<Sdk.MptCommandDescriptor> Commands => _commands;
@@ -15,7 +15,16 @@ public sealed class CommandIndex
         IEnumerable<Sdk.MptCommandDescriptor>? dynamicCommands = null,
         IEnumerable<Sdk.ToolDescriptor>? tools = null)
     {
-        _commands.Clear();
+        // Search callers may still be enumerating the last complete index.
+        var next = new List<Sdk.MptCommandDescriptor>();
+        void AddOrReplace(Sdk.MptCommandDescriptor command)
+        {
+            var existing = next.FindIndex(candidate =>
+                string.Equals(candidate.Id, command.Id, StringComparison.OrdinalIgnoreCase));
+            if (existing >= 0) next[existing] = command;
+            else next.Add(command);
+        }
+
         var activeModules = modules.ToArray();
         var activeModuleIds = activeModules
             .Select(module => module.Module.Manifest.Id)
@@ -81,6 +90,8 @@ public sealed class CommandIndex
                 AddOrReplace(command);
             }
         }
+
+        _commands = next;
     }
 
     private static Sdk.MptCommandDescriptor ToExternalToolCommand(
@@ -194,17 +205,5 @@ public sealed class CommandIndex
     public Sdk.MptCommandDescriptor? Find(string commandId)
     {
         return _commands.FirstOrDefault(command => string.Equals(command.Id, commandId, StringComparison.OrdinalIgnoreCase));
-    }
-
-    private void AddOrReplace(Sdk.MptCommandDescriptor command)
-    {
-        var existing = _commands.FindIndex(candidate => string.Equals(candidate.Id, command.Id, StringComparison.OrdinalIgnoreCase));
-        if (existing >= 0)
-        {
-            _commands[existing] = command;
-            return;
-        }
-
-        _commands.Add(command);
     }
 }

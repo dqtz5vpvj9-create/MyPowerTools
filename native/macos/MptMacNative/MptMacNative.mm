@@ -697,6 +697,27 @@ void *mpt_webview_create(const char *source,
     return (__bridge_retained void *)host;
 }
 
+// The compact package keeps the menu bar in the existing Runner. AppKit must
+// own the process main thread while the managed host serves requests.
+void mpt_run_status_application(void) {
+    @autoreleasepool {
+        NSApplication *application = NSApplication.sharedApplication;
+        [application setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        [application run];
+    }
+}
+
+void mpt_stop_status_application(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [NSApp stop:nil];
+        // stop: alone will not wake a run loop waiting for the next NSEvent.
+        NSEvent *wake = [NSEvent otherEventWithType:NSEventTypeApplicationDefined
+            location:NSZeroPoint modifierFlags:0 timestamp:0 windowNumber:0
+            context:nil subtype:0 data1:0 data2:0];
+        [NSApp postEvent:wake atStart:YES];
+    });
+}
+
 void *mpt_status_item_create(const char *toolTip,
                              const char *iconPath,
                              const char *menuJson,

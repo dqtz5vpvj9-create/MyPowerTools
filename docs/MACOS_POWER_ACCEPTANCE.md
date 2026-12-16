@@ -4,6 +4,10 @@ This is a default release requirement for the low-memory, battery-device edition
 
 ## Required scenarios
 
+The Extreme package hosts the native menu bar in Runner. On login it can start with no window process. An ordinary hide or minimize must retain the live window. The separate Settings option **关闭窗口时退出界面进程** is opt-in. With that option, closing the window ends only the UI and reopening starts a fresh window. Unsaved input is discarded on explicit close. Use ⌘H or minimize to keep a draft.
+
+For a paired comparison keep the same enabled tools and Runner PID. Open the installed app and hide it for the standard test. Then explicitly close the UI and repeat with `--shell-closed`. That flag requires the UI to remain absent. Check the menu bar, global shortcuts, a fresh window, live notifications, history and manual refresh after reopening. Both measurements require a successful `MyPowerTools.Cli runner ping` before and after the timed interval. Exclude measurements with blocked startup or broken modules from savings claims. The comparison supplements the standard test.
+
 For memory comparisons, run `python3 scripts/measure-macos-idle.py --footprint --output /tmp/mpt-idle.json` on the installed app for each build. Use the same Mac, enabled tools, application state, power source and display conditions. Run once after startup and again after reopening, exercising the tools and hiding the window. Record the architecture, build commit, memory mode and window preference with each report.
 
 The optional `--footprint` flag samples [Darwin process resource usage](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/resource.h) alongside the RSS and CPU observations. Compare the initial and final physical footprints, the series in `intervals`, per-process parent IDs, `android_runtime_pids`, interrupt wakeups and package idle wakeups. Treat process sums as diagnostics. Shared pages can affect the totals. A missing reading gives a null total, a recorded error and a nonzero exit status. `cpu_gate_passed` only reports the CPU gate. Keep the separate functional, energy and trace checks below.

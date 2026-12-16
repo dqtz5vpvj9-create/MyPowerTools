@@ -19,6 +19,7 @@ public sealed partial class MainWindow
     private static readonly IntPtr HwndTopmost = new(-1);
     private static readonly IntPtr HwndNotTopmost = new(-2);
     private int _permanentCloseRequested;
+    private bool _exitAfterClose;
     private WindowState _residentRestoreState = WindowState.Normal;
     private IActivatableLifetime? _platformActivation;
 
@@ -82,6 +83,17 @@ public sealed partial class MainWindow
             return;
         }
 
+        if (ExitOnClose())
+        {
+            base.OnClosing(args);
+            if (!args.Cancel)
+            {
+                AllowPermanentClose();
+                _exitAfterClose = true;
+            }
+            return;
+        }
+
         if (!_trayAvailable)
         {
             // No tray icon on this platform -- let the close proceed as actual exit
@@ -96,6 +108,8 @@ public sealed partial class MainWindow
         base.OnClosing(args);
         args.Cancel = true;
     }
+
+    internal Func<bool> ExitOnClose { get; init; } = static () => MacMemoryPreference.ShouldExitOnClose;
 
     internal void AllowPermanentClose()
     {
@@ -456,7 +470,17 @@ public sealed partial class MainWindow
         }
         var activationPipe = Interlocked.Exchange(ref _activationPipe, null);
         _workspaceOpened.TrySetResult(true);
-        _ = DisposeWindowResourcesAsync(activationPipe);
+        var disposal = DisposeWindowResourcesAsync(activationPipe);
+        if (_exitAfterClose && Application.Current?.ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
+            _ = ExitUiAfterDisposalAsync(desktop, disposal);
+    }
+
+    private static async Task ExitUiAfterDisposalAsync(IClassicDesktopStyleApplicationLifetime desktop, Task disposal)
+    {
+        try { await disposal.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(true); }
+        catch (TimeoutException) { ShellStartupDiagnostics.Mark("window-dispose-timeout"); }
+        // Let Avalonia finish delivering Closed before shutting down the UI lifetime.
+        Dispatcher.UIThread.Post(() => desktop.Shutdown());
     }
 
     private async Task DisposeWindowResourcesAsync(ShellActivationPipe? activationPipe)

@@ -17,6 +17,93 @@ namespace MyPowerTools.Tests;
 public sealed class ModuleHealthIsolationTests
 {
     [Theory]
+    [InlineData("complete")]
+    [InlineData("disable")]
+    [InlineData("reload")]
+    [InlineData("quit")]
+    public async Task Startup_can_serve_other_commands_while_one_module_waits_for_user_consent(string action)
+    {
+        var root = Path.Combine(Path.GetTempPath(), "mpt-slow-start-" + Guid.NewGuid().ToString("N"));
+        var transport = new SlowDiscovery();
+        try
+        {
+            await using var runtime = new MptHostRuntime(new PackageReader(), PlatformId.Current(),
+                RuntimePaths.Create(root), [transport]);
+            var modules = Path.Combine(FindRoot(), "modules");
+            runtime.Load(modules);
+            await runtime.WarmStartupCommandsAsync(TimeSpan.FromMilliseconds(50)).WaitAsync(TimeSpan.FromSeconds(5));
+
+            var id = Assert.IsType<string>(transport.Blocked);
+            var original = runtime.ListCommands("");
+            var slowId = id + ".startup-test";
+            Assert.DoesNotContain(original, c => c.Id == slowId);
+            Assert.Contains(original, c => c.Id.EndsWith(".startup-test", StringComparison.Ordinal));
+            Assert.NotEmpty(runtime.GetDashboardSnapshot().Cards);
+            Assert.False(runtime.StartupCommandCompletion.IsCompleted);
+
+            if (action == "disable") await runtime.SetModuleEnabledAsync(id, false);
+            if (action == "reload") runtime.Load(modules);
+            if (action == "quit")
+            {
+                await runtime.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(2));
+                Assert.True(runtime.StartupCommandCompletion.IsCompleted);
+                return;
+            }
+
+            transport.Allow.TrySetResult();
+            await runtime.StartupCommandCompletion.WaitAsync(TimeSpan.FromSeconds(2));
+            Assert.Equal(action == "complete", runtime.ListCommands("").Any(c => c.Id == slowId));
+            Assert.DoesNotContain(original, c => c.Id == slowId);
+            Assert.Equal(1, transport.BlockedCalls);
+            Assert.Equal(action == "complete" ? 1 : 0, transport.LateLists);
+            if (action == "disable")
+                Assert.DoesNotContain(runtime.ListModules(false), m => m.Module.Manifest.Id == id);
+        }
+        finally
+        {
+            transport.Allow.TrySetResult();
+            if (Directory.Exists(root)) Directory.Delete(root, true);
+        }
+    }
+
+    private sealed class SlowDiscovery : IModuleTransportRuntime
+    {
+        public string Kind => "inproc-dotnet";
+        public TaskCompletionSource Allow { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public string? Blocked { get; private set; }
+        public int BlockedCalls { get; private set; }
+        public int LateLists { get; private set; }
+
+        public async ValueTask<ModuleStatusSnapshot?> GetStatusAsync(RuntimeModuleRecord module,
+            ModuleContext context, CancellationToken cancellationToken)
+        {
+            var id = module.Module.Manifest.Id;
+            Blocked ??= id;
+            if (id == Blocked)
+            {
+                BlockedCalls++;
+                await Allow.Task.WaitAsync(cancellationToken);
+            }
+            return new ModuleStatusSnapshot(id, "running", "ready", DateTimeOffset.UtcNow, [], 1);
+        }
+
+        public ValueTask<IReadOnlyList<MptCommandDescriptor>> ListCommandsAsync(RuntimeModuleRecord module,
+            ModuleContext context, CancellationToken cancellationToken)
+        {
+            var id = module.Module.Manifest.Id;
+            if (id == Blocked) LateLists++;
+            return ValueTask.FromResult<IReadOnlyList<MptCommandDescriptor>>(
+                [new(id + ".startup-test", id, "test", "test", "action")]);
+        }
+
+        public ValueTask<SettingsSchemaDocument> GetSettingsSchemaAsync(RuntimeModuleRecord module,
+            ModuleContext context, CancellationToken token)
+            => ValueTask.FromResult(new SettingsSchemaDocument(module.Module.Manifest.Id, "{}"));
+        public ValueTask<CommandExecutionResult> ExecuteCommandAsync(RuntimeModuleRecord module, ModuleContext context,
+            CommandRequest request, CancellationToken cancellationToken) => throw new InvalidOperationException();
+    }
+
+    [Theory]
     [InlineData(false, false)]
     [InlineData(true, false)]
     [InlineData(false, true)]

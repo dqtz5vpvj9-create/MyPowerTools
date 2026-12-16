@@ -35,6 +35,14 @@ internal static class Program
         var shutdownShell = args.Contains("--shutdown-shell", StringComparer.OrdinalIgnoreCase);
         ShellRelaunch.WaitForPreviousInstance(args);
         using var instanceLock = ShellInstanceLock.Acquire();
+        if (OperatingSystem.IsMacOS() && args.Contains("--exit-mac-application", StringComparer.OrdinalIgnoreCase))
+        {
+            if (!instanceLock.Acquired)
+                ShellActivationPipe.TryForwardAsync(ShellActivationRequest.Shutdown).GetAwaiter().GetResult();
+            App.StopBackgroundHostsAsync(MyPowerTools.Platform.PlatformPackFactory.Create(), CancellationToken.None)
+                .GetAwaiter().GetResult();
+            return 0;
+        }
         if (!instanceLock.Acquired)
         {
             var request = shutdownShell

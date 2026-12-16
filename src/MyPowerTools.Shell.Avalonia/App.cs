@@ -232,7 +232,7 @@ public sealed class App : Application
     /// MyPowerTools" has to leave no MyPowerTools process running, which is what the Runner-side
     /// handler does on platforms that host the tray in the Runner.
     /// </summary>
-    private static async Task StopBackgroundHostsAsync(
+    internal static async Task StopBackgroundHostsAsync(
         IPlatformPack platform,
         CancellationToken cancellationToken)
     {

@@ -94,6 +94,12 @@
             <controls:MptCheckBox Content="极致省内存"
                                   IsChecked="{Binding MacMemoryMode, Mode=TwoWay}" />
             <TextBlock Classes="MptMeta" Text="{Binding MacMemoryHint}" TextWrapping="Wrap" />
+            <StackPanel IsVisible="{Binding ShowMacClosePreference}" Spacing="{DynamicResource MptSpacingXs}">
+              <controls:MptCheckBox Content="关闭窗口时退出界面进程"
+                                    IsChecked="{Binding ExitMacUiOnClose, Mode=TwoWay}" />
+              <TextBlock Classes="MptMeta" TextWrapping="Wrap"
+                         Text="关闭后可从菜单栏或快捷键重新打开。未保存的输入会丢失，保留草稿请用 ⌘H 或最小化。" />
+            </StackPanel>
           </StackPanel>
         </StackPanel>
       </Border>

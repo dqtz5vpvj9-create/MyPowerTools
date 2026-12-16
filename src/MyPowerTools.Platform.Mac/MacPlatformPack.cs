@@ -9,11 +9,11 @@ public sealed class MacPlatformPack : IPlatformPack
     private readonly Lazy<IKeyboardShortcutService> _keyboardShortcuts = new(CreateKeyboardShortcutService);
 
     public PlatformId Platform => CurrentPlatform;
-    public PlatformTrayHost TrayHost => PlatformTrayHost.Shell;
+    public PlatformTrayHost TrayHost => MacRunnerTray.Enabled ? PlatformTrayHost.Runner : PlatformTrayHost.Shell;
 
     public ICapabilityRegistry Capabilities { get; } = new CapabilityRegistry(
     [
-        new("tray", "user", true, "macOS Status Item", "Native NSStatusItem provider with Codex quota monitoring is available in the Shell UI host."),
+        new("tray", "user", true, "macOS Status Item", "Native NSStatusItem provider with Codex quota monitoring."),
         new("hotkey.global", "user", true, "Carbon RegisterEventHotKey", "Global hotkey provider registers Carbon hot keys on a dedicated CFRunLoop thread."),
         new("notification.desktop", "user", true, "UserNotifications", "Native UserNotifications provider available."),
         new("clipboard.image", "sensitive", true, "NSPasteboard", "Native NSPasteboard image and text provider available."),

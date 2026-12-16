@@ -9,248 +9,270 @@ using MyPowerTools.ModuleHost.StdioCompat;
 using MyPowerTools.Packaging;
 using MyPowerTools.Platform;
 using MyPowerTools.Platform.Abstractions;
+using MyPowerTools.Platform.Mac;
 using MyPowerTools.Protocol;
 using MyPowerTools.Runner;
 using MyPowerTools.Runtime;
 using MyPowerTools.ServiceManager.Client;
 
-var root = FindRepositoryRoot(AppContext.BaseDirectory);
-DotNetRuntimeEnvironment.ConfigureCurrentProcess(root);
-PrependAndroidPlatformToolsToPath(root);
-var modulesRoot = GetOption(args, "--modules") ?? Path.Combine(root, "modules");
-var once = args.Contains("--once", StringComparer.OrdinalIgnoreCase);
-var platform = PlatformId.Current();
-var platformPack = PlatformPackFactory.Create();
-var initialEnabledModules = ResolveInitialEnabledModules(args, platform);
-var dataRoot = GetOption(args, "--data-root");
-if (string.IsNullOrWhiteSpace(dataRoot))
+var host = RunHostAsync(args);
+if (MacRunnerTray.Enabled && !args.Contains("--once", StringComparer.OrdinalIgnoreCase) &&
+    !args.Contains("--no-tray", StringComparer.OrdinalIgnoreCase))
 {
-    var envDataRoot = Environment.GetEnvironmentVariable(HostControlAuthTokenStore.DataRootEnvironmentVariable);
-    dataRoot = string.IsNullOrWhiteSpace(envDataRoot)
-        ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MyPowerTools")
-        : envDataRoot;
+    MacRunnerTray.RunUntilExit(host);
 }
+return await host;
 
-var runtimePaths = RuntimePaths.Create(dataRoot);
-using var daemonConsole = DaemonProcessConsole.Initialize("runner", runtimePaths.Logs, args);
-// ServiceManager token discovery must follow the Runner's selected data root.
-// Isolated installs pass --data-root without mutating the parent environment, so
-// bind the process-local SDK setting before capability providers create clients.
-Environment.SetEnvironmentVariable(ServiceManagerAdminClient.DataRootEnvironmentVariable, runtimePaths.Root);
-var developmentToolRoots = ToolDiscoveryConfiguration.Resolve(root, dataRoot, GetOptions(args, "--tool-dir"));
-// Default drop folder for custom tools and quick web panels ({ "title", "url" } files).
-// Ensuring it exists gives users a discoverable location and lets the catalog watcher attach.
-try
+static async Task<int> RunHostAsync(string[] args)
 {
-    Directory.CreateDirectory(ToolDiscoveryConfiguration.CustomToolsDirectory(dataRoot));
-}
-catch (IOException)
-{
-    // Tool discovery roots are optional; startup must not fail on an unwritable data root.
-}
+    var root = FindRepositoryRoot(AppContext.BaseDirectory);
+    DotNetRuntimeEnvironment.ConfigureCurrentProcess(root);
+    PrependAndroidPlatformToolsToPath(root);
+    var modulesRoot = GetOption(args, "--modules") ?? Path.Combine(root, "modules");
+    var once = args.Contains("--once", StringComparer.OrdinalIgnoreCase);
+    var platform = PlatformId.Current();
+    var platformPack = PlatformPackFactory.Create();
+    var initialEnabledModules = ResolveInitialEnabledModules(args, platform);
+    var dataRoot = GetOption(args, "--data-root");
+    if (string.IsNullOrWhiteSpace(dataRoot))
+    {
+        var envDataRoot = Environment.GetEnvironmentVariable(HostControlAuthTokenStore.DataRootEnvironmentVariable);
+        dataRoot = string.IsNullOrWhiteSpace(envDataRoot)
+            ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MyPowerTools")
+            : envDataRoot;
+    }
 
-var runnerInstanceName = GetOption(args, "--instance-name") ?? "MyPowerTools.Runner";
-var endpointAddress = GetOption(args, "--endpoint-address");
+    var runtimePaths = RuntimePaths.Create(dataRoot);
+    using var daemonConsole = DaemonProcessConsole.Initialize("runner", runtimePaths.Logs, args);
+    // ServiceManager token discovery must follow the Runner's selected data root.
+    // Isolated installs pass --data-root without mutating the parent environment, so
+    // bind the process-local SDK setting before capability providers create clients.
+    Environment.SetEnvironmentVariable(ServiceManagerAdminClient.DataRootEnvironmentVariable, runtimePaths.Root);
+    var developmentToolRoots = ToolDiscoveryConfiguration.Resolve(root, dataRoot, GetOptions(args, "--tool-dir"));
+    // Default drop folder for custom tools and quick web panels ({ "title", "url" } files).
+    // Ensuring it exists gives users a discoverable location and lets the catalog watcher attach.
+    try
+    {
+        Directory.CreateDirectory(ToolDiscoveryConfiguration.CustomToolsDirectory(dataRoot));
+    }
+    catch (IOException)
+    {
+        // Tool discovery roots are optional; startup must not fail on an unwritable data root.
+    }
 
-using var guard = SingleInstanceGuard.Acquire(runnerInstanceName);
-if (!guard.OwnsInstance && !once)
-{
-    Console.WriteLine("MyPowerTools.Runner is already running.");
-    return 2;
-}
+    var runnerInstanceName = GetOption(args, "--instance-name") ?? "MyPowerTools.Runner";
+    var endpointAddress = GetOption(args, "--endpoint-address");
 
-var hostControlToken = HostControlAuthTokenStore.GetOrCreateToken(runtimePaths.Root);
+    using var guard = SingleInstanceGuard.Acquire(runnerInstanceName);
+    if (!guard.OwnsInstance && !once)
+    {
+        Console.WriteLine("MyPowerTools.Runner is already running.");
+        return 2;
+    }
 
-using var serviceManagerClient = ServiceManagerAdminClient.ForDefaultEndpoint(
-    cancellationToken => ServiceManagerProcessLauncher.EnsureStartedAsync(
-        root,
-        runtimePaths.Root,
-        cancellationToken: cancellationToken));
-if (!once)
-{
-    // Proactively ensure ServiceManager is alive on Runner startup without delaying HostControl bind.
-    _ = Task.Run(async () =>
+    var hostControlToken = HostControlAuthTokenStore.GetOrCreateToken(runtimePaths.Root);
+
+    using var serviceManagerClient = ServiceManagerAdminClient.ForDefaultEndpoint(
+        cancellationToken => ServiceManagerProcessLauncher.EnsureStartedAsync(
+            root,
+            runtimePaths.Root,
+            cancellationToken: cancellationToken));
+    if (!once)
+    {
+        // Proactively ensure ServiceManager is alive on Runner startup without delaying HostControl bind.
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await ServiceManagerProcessLauncher.EnsureStartedAsync(root, runtimePaths.Root);
+            }
+            catch
+            {
+                // On-demand auto-resurrection in ServiceManagerAdminClient remains active for every RPC.
+            }
+        });
+    }
+    await using var runtime = new MptHostRuntime(
+        new PackageReader(),
+        platform,
+        runtimePaths,
+        CreateTransportRuntimes(),
+        CreateCapabilityProviders(platformPack, serviceManagerClient),
+        initialEnabledModules);
+    runtime.Load(modulesRoot, developmentToolRoots);
+    if (OperatingSystem.IsMacOS() && !once)
+    {
+        // An enabled module may wait for the user to respond to a native dialog.
+        // Let it finish in place without holding up other modules, HostControl or hotkeys.
+        await runtime.WarmStartupCommandsAsync(TimeSpan.FromSeconds(1));
+    }
+    else
+    {
+        await runtime.RefreshDynamicCommandsAsync(CancellationToken.None);
+    }
+
+    if (once)
+    {
+        await runtime.RefreshHealthAsync(CancellationToken.None);
+        var snapshot = runtime.GetDashboardSnapshot();
+        Console.WriteLine($"MyPowerTools.Runner indexed {snapshot.Cards.Count} modules from {modulesRoot}");
+        foreach (var card in snapshot.Cards)
+        {
+            Console.WriteLine($"{card.ModuleId} [{card.State}] {card.Summary}");
+        }
+
+        return 0;
+    }
+
+    runtime.StartModuleEventPump();
+
+    // Hot-reload development tools (tool.json folders and *.mpt.json quick web panels)
+    // when their files change on disk. Debounced; a manual Refresh remains as fallback.
+    DevelopmentToolCatalogWatcher? toolCatalogWatcher = null;
+    if (!args.Contains("--no-watch", StringComparer.OrdinalIgnoreCase))
+    {
+        toolCatalogWatcher = new DevelopmentToolCatalogWatcher(
+            developmentToolRoots,
+            async cancellationToken =>
+            {
+                await runtime.RefreshToolCatalogAsync(cancellationToken);
+                Console.WriteLine("Tool catalog refreshed (development tool files changed).");
+            });
+        toolCatalogWatcher.Start();
+        if (toolCatalogWatcher.WatchedRootCount > 0)
+        {
+            Console.WriteLine($"Watching {toolCatalogWatcher.WatchedRootCount} tool director{(toolCatalogWatcher.WatchedRootCount == 1 ? "y" : "ies")} for changes.");
+        }
+    }
+
+    var endpoint = string.IsNullOrWhiteSpace(endpointAddress)
+        ? IpcEndpoint.RunnerDefault(platform)
+        : new IpcEndpoint(
+            OperatingSystem.IsWindows() ? IpcTransport.NamedPipe : IpcTransport.UnixDomainSocket,
+            endpointAddress);
+    // The framework's appsettings watcher is independent of the tool catalog watcher.
+    // Keep its root within the installed Runner and honor --no-watch for both.
+    var hostArguments = args.Contains("--no-watch", StringComparer.OrdinalIgnoreCase)
+        ? new[] { "hostBuilder:reloadConfigOnChange=false" }.Concat(args).ToArray()
+        : args;
+    var builder = WebApplication.CreateBuilder(new WebApplicationOptions
+    {
+        Args = hostArguments,
+        ContentRootPath = AppContext.BaseDirectory
+    });
+    daemonConsole.ConfigureHostLogging(builder.Logging);
+    builder.WebHost.SuppressStatusMessages(true);
+    // Kestrel's graceful stop waits for in-flight HostControl requests until this timeout
+    // (30 s by default), after which it aborts them. A request that is waiting on a slow or
+    // quarantined module (a dashboard refresh probing an unreachable service, a command
+    // stream) must not hold QuitRunner/tray Exit for that long; module work is cancelled
+    // and disposed by the runtime teardown after RunAsync returns.
+    builder.Services.Configure<HostOptions>(options => options.ShutdownTimeout = TimeSpan.FromSeconds(5));
+    builder.Services.AddSingleton(new HostControlAuthOptions(hostControlToken));
+    builder.Services.AddGrpc(options => options.Interceptors.Add<HostControlAuthServerInterceptor>());
+    builder.Services.AddSingleton(runtime);
+    builder.Services.AddSingleton(new PackageStore(modulesRoot, Path.Combine(root, "schemas")));
+
+    if (OperatingSystem.IsWindows())
+    {
+        builder.WebHost.UseNamedPipes(MptNamedPipeTransport.Configure);
+    }
+    builder.WebHost.ConfigureKestrel(options =>
+    {
+        if (endpoint.Transport == IpcTransport.NamedPipe)
+        {
+            options.ListenNamedPipe(endpoint.Address, listen => listen.Protocols = HttpProtocols.Http2);
+            return;
+        }
+
+        var socketPath = endpoint.Address;
+        if (File.Exists(socketPath))
+        {
+            File.Delete(socketPath);
+        }
+
+        var socketDirectory = Path.GetDirectoryName(socketPath);
+        if (!string.IsNullOrEmpty(socketDirectory))
+        {
+            Directory.CreateDirectory(socketDirectory);
+        }
+        options.ListenUnixSocket(socketPath, listen => listen.Protocols = HttpProtocols.Http2);
+    });
+
+    await using var app = builder.Build();
+    app.MapGrpcService<HostControlGrpcService>();
+    app.MapGet("/", () => $"MyPowerTools.Runner {ProtocolConstants.HostVersion} is running.");
+
+    // Bind HostControl before the desktop integration work below. The prewarmed Shell and
+    // external clients connect as soon as the named pipe/socket exists, and a slow tray,
+    // hotkey, or remapper provider must never delay (or block) the RPC endpoint.
+    await app.StartAsync();
+    Console.WriteLine($"MyPowerTools.Runner serving HostControl on {endpoint.Transport}:{endpoint.Address}");
+
+    // Desktop integration is best effort: if a provider stalls or fails, HostControl keeps
+    // serving instead of leaving a live process without a reachable endpoint. A provider that
+    // misses its startup budget is cancelled, cleaned up, and a late success is disposed
+    // rather than leaked.
+    var tray = await StartDesktopProviderAsync(
+        "tray",
+        cancellationToken => StartTrayAsync(app, root, runtimePaths.Root, args, platformPack, cancellationToken),
+        TimeSpan.FromSeconds(20),
+        () => platformPack.Tray);
+    var hotkeys = await StartDesktopProviderAsync(
+        "hotkey",
+        cancellationToken => StartHotkeysAsync(root, runtimePaths.Root, args, platformPack, runtime, cancellationToken),
+        TimeSpan.FromSeconds(30),
+        () => platformPack.Hotkeys);
+
+    ElevatedWinSpaceShiftRemapperController? winSpaceShiftRemapper = null;
+    if (OperatingSystem.IsWindows())
     {
         try
         {
-            await ServiceManagerProcessLauncher.EnsureStartedAsync(root, runtimePaths.Root);
+            winSpaceShiftRemapper = new ElevatedWinSpaceShiftRemapperController(runtimePaths.Root);
+            winSpaceShiftRemapper.Start();
         }
-        catch
+        catch (Exception ex)
         {
-            // On-demand auto-resurrection in ServiceManagerAdminClient remains active for every RPC.
+            winSpaceShiftRemapper = null;
+            Console.WriteLine($"MyPowerTools.Runner Win+Space remapper startup failed: {ex.Message}");
         }
-    });
-}
-await using var runtime = new MptHostRuntime(
-    new PackageReader(),
-    platform,
-    runtimePaths,
-    CreateTransportRuntimes(),
-    CreateCapabilityProviders(platformPack, serviceManagerClient),
-    initialEnabledModules);
-runtime.Load(modulesRoot, developmentToolRoots);
-await runtime.RefreshDynamicCommandsAsync(CancellationToken.None);
-
-if (once)
-{
-    await runtime.RefreshHealthAsync(CancellationToken.None);
-    var snapshot = runtime.GetDashboardSnapshot();
-    Console.WriteLine($"MyPowerTools.Runner indexed {snapshot.Cards.Count} modules from {modulesRoot}");
-    foreach (var card in snapshot.Cards)
+    }
+    if (!args.Contains("--no-shell-prewarm", StringComparer.OrdinalIgnoreCase) &&
+        !(MacRunnerTray.Enabled && tray is not null))
     {
-        Console.WriteLine($"{card.ModuleId} [{card.State}] {card.Summary}");
+        TryPrewarmShell(root, runtimePaths.Root);
+    }
+    // No tool-specific Supervisor is constructed in the Runner entry point. Long-running tool
+    // services (Doubao, Remote Notifications, etc.) are managed as ServiceManager units, and
+    // on-demand tool runtimes are selected by manifest via the transport runtime hosts.
+    try
+    {
+        await app.WaitForShutdownAsync();
+    }
+    finally
+    {
+        if (toolCatalogWatcher is not null)
+        {
+            await toolCatalogWatcher.DisposeAsync();
+        }
+
+        await runtime.StopModuleEventPumpAsync();
+        if (hotkeys is not null)
+        {
+            await hotkeys.DisposeAsync();
+        }
+
+        winSpaceShiftRemapper?.Dispose();
+
+        if (tray is not null)
+        {
+            await tray.DisposeAsync();
+        }
     }
 
     return 0;
 }
-
-runtime.StartModuleEventPump();
-
-// Hot-reload development tools (tool.json folders and *.mpt.json quick web panels)
-// when their files change on disk. Debounced; a manual Refresh remains as fallback.
-DevelopmentToolCatalogWatcher? toolCatalogWatcher = null;
-if (!args.Contains("--no-watch", StringComparer.OrdinalIgnoreCase))
-{
-    toolCatalogWatcher = new DevelopmentToolCatalogWatcher(
-        developmentToolRoots,
-        async cancellationToken =>
-        {
-            await runtime.RefreshToolCatalogAsync(cancellationToken);
-            Console.WriteLine("Tool catalog refreshed (development tool files changed).");
-        });
-    toolCatalogWatcher.Start();
-    if (toolCatalogWatcher.WatchedRootCount > 0)
-    {
-        Console.WriteLine($"Watching {toolCatalogWatcher.WatchedRootCount} tool director{(toolCatalogWatcher.WatchedRootCount == 1 ? "y" : "ies")} for changes.");
-    }
-}
-
-var endpoint = string.IsNullOrWhiteSpace(endpointAddress)
-    ? IpcEndpoint.RunnerDefault(platform)
-    : new IpcEndpoint(
-        OperatingSystem.IsWindows() ? IpcTransport.NamedPipe : IpcTransport.UnixDomainSocket,
-        endpointAddress);
-// The framework's appsettings watcher is independent of the tool catalog watcher.
-// Keep its root within the installed Runner and honor --no-watch for both.
-var hostArguments = args.Contains("--no-watch", StringComparer.OrdinalIgnoreCase)
-    ? new[] { "hostBuilder:reloadConfigOnChange=false" }.Concat(args).ToArray()
-    : args;
-var builder = WebApplication.CreateBuilder(new WebApplicationOptions
-{
-    Args = hostArguments,
-    ContentRootPath = AppContext.BaseDirectory
-});
-daemonConsole.ConfigureHostLogging(builder.Logging);
-builder.WebHost.SuppressStatusMessages(true);
-// Kestrel's graceful stop waits for in-flight HostControl requests until this timeout
-// (30 s by default), after which it aborts them. A request that is waiting on a slow or
-// quarantined module (a dashboard refresh probing an unreachable service, a command
-// stream) must not hold QuitRunner/tray Exit for that long; module work is cancelled
-// and disposed by the runtime teardown after RunAsync returns.
-builder.Services.Configure<HostOptions>(options => options.ShutdownTimeout = TimeSpan.FromSeconds(5));
-builder.Services.AddSingleton(new HostControlAuthOptions(hostControlToken));
-builder.Services.AddGrpc(options => options.Interceptors.Add<HostControlAuthServerInterceptor>());
-builder.Services.AddSingleton(runtime);
-builder.Services.AddSingleton(new PackageStore(modulesRoot, Path.Combine(root, "schemas")));
-
-if (OperatingSystem.IsWindows())
-{
-    builder.WebHost.UseNamedPipes(MptNamedPipeTransport.Configure);
-}
-builder.WebHost.ConfigureKestrel(options =>
-{
-    if (endpoint.Transport == IpcTransport.NamedPipe)
-    {
-        options.ListenNamedPipe(endpoint.Address, listen => listen.Protocols = HttpProtocols.Http2);
-        return;
-    }
-
-    var socketPath = endpoint.Address;
-    if (File.Exists(socketPath))
-    {
-        File.Delete(socketPath);
-    }
-
-    var socketDirectory = Path.GetDirectoryName(socketPath);
-    if (!string.IsNullOrEmpty(socketDirectory))
-    {
-        Directory.CreateDirectory(socketDirectory);
-    }
-    options.ListenUnixSocket(socketPath, listen => listen.Protocols = HttpProtocols.Http2);
-});
-
-await using var app = builder.Build();
-app.MapGrpcService<HostControlGrpcService>();
-app.MapGet("/", () => $"MyPowerTools.Runner {ProtocolConstants.HostVersion} is running.");
-
-// Bind HostControl before the desktop integration work below. The prewarmed Shell and
-// external clients connect as soon as the named pipe/socket exists, and a slow tray,
-// hotkey, or remapper provider must never delay (or block) the RPC endpoint.
-await app.StartAsync();
-Console.WriteLine($"MyPowerTools.Runner serving HostControl on {endpoint.Transport}:{endpoint.Address}");
-
-// Desktop integration is best effort: if a provider stalls or fails, HostControl keeps
-// serving instead of leaving a live process without a reachable endpoint. A provider that
-// misses its startup budget is cancelled, cleaned up, and a late success is disposed
-// rather than leaked.
-var tray = await StartDesktopProviderAsync(
-    "tray",
-    cancellationToken => StartTrayAsync(app, root, runtimePaths.Root, args, platformPack, cancellationToken),
-    TimeSpan.FromSeconds(20),
-    () => platformPack.Tray);
-var hotkeys = await StartDesktopProviderAsync(
-    "hotkey",
-    cancellationToken => StartHotkeysAsync(root, runtimePaths.Root, args, platformPack, runtime, cancellationToken),
-    TimeSpan.FromSeconds(30),
-    () => platformPack.Hotkeys);
-
-ElevatedWinSpaceShiftRemapperController? winSpaceShiftRemapper = null;
-if (OperatingSystem.IsWindows())
-{
-    try
-    {
-        winSpaceShiftRemapper = new ElevatedWinSpaceShiftRemapperController(runtimePaths.Root);
-        winSpaceShiftRemapper.Start();
-    }
-    catch (Exception ex)
-    {
-        winSpaceShiftRemapper = null;
-        Console.WriteLine($"MyPowerTools.Runner Win+Space remapper startup failed: {ex.Message}");
-    }
-}
-if (!args.Contains("--no-shell-prewarm", StringComparer.OrdinalIgnoreCase))
-{
-    TryPrewarmShell(root, runtimePaths.Root);
-}
-// No tool-specific Supervisor is constructed in the Runner entry point. Long-running tool
-// services (Doubao, Remote Notifications, etc.) are managed as ServiceManager units, and
-// on-demand tool runtimes are selected by manifest via the transport runtime hosts.
-try
-{
-    await app.WaitForShutdownAsync();
-}
-finally
-{
-    if (toolCatalogWatcher is not null)
-    {
-        await toolCatalogWatcher.DisposeAsync();
-    }
-
-    await runtime.StopModuleEventPumpAsync();
-    if (hotkeys is not null)
-    {
-        await hotkeys.DisposeAsync();
-    }
-
-    winSpaceShiftRemapper?.Dispose();
-
-    if (tray is not null)
-    {
-        await tray.DisposeAsync();
-    }
-}
-
-return 0;
 
 static void PrependAndroidPlatformToolsToPath(string root)
 {
@@ -456,7 +478,9 @@ static async Task<ITrayService?> StartTrayAsync(WebApplication app, string root,
         new TrayOptions(
             "MyPowerTools",
             "MyPowerTools",
-            Path.Combine(root, "assets", "MyPowerTools.ico"),
+            MacRunnerTray.Enabled
+                ? Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "Resources", "MyPowerTools.icns"))
+                : Path.Combine(root, "assets", "MyPowerTools.ico"),
             [
                 new TrayMenuItem("open-shell", "Open MyPowerTools", IsDefault: true),
                 new TrayMenuItem("exit-application", "Exit MyPowerTools", SeparatorBefore: true)
@@ -470,6 +494,11 @@ static async Task<ITrayService?> StartTrayAsync(WebApplication app, string root,
 
             if (invocation.ActionId == "exit-application")
             {
+                if (MacRunnerTray.Enabled)
+                {
+                    MacRunnerTray.RequestExit(root);
+                    return;
+                }
                 try
                 {
                     using var smClient = ServiceManagerAdminClient.ForDefaultEndpoint();

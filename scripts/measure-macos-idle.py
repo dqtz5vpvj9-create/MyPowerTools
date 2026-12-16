@@ -80,6 +80,17 @@ def snapshot(app):
         selected = expanded
 
 
+def runner_ready(app):
+    """Use the installed client. A process can be alive while a module is waiting for macOS."""
+    cli = app / 'Contents/MacOS/Cli/MyPowerTools.Cli'
+    try:
+        probe = subprocess.run([str(cli), 'runner', 'ping'], capture_output=True,
+                               text=True, timeout=10, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return probe.returncode == 0 and probe.stdout.strip() == 'running'
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--app', type=Path, default=Path('/Applications/MyPowerTools.app'))
@@ -88,6 +99,8 @@ def main():
     parser.add_argument('--duration', type=float, default=120)
     parser.add_argument('--interval', type=float, default=5)
     parser.add_argument('--budget', type=float, default=1.0)
+    parser.add_argument('--shell-closed', action='store_true',
+                        help='Separate comparison after explicitly closing the UI. Require Shell to stay absent.')
     parser.add_argument('--footprint', action='store_true',
                         help='Also record physical footprint and wake-up counters using macOS libproc')
     parser.add_argument('--required-host', action='append', default=[], help='Host required by an explicitly enabled background task')
@@ -106,6 +119,8 @@ def main():
         app_version = plistlib.load(file).get('CFBundleShortVersionString', 'unknown')
     print(f'Warm-up {args.warmup:g}s, then observe {args.duration:g}s. Leave MPT idle.', flush=True)
     time.sleep(args.warmup)
+    # Both probes are outside the CPU window. The CLI is itself a bundled process.
+    ready_before = runner_ready(app)
     before = snapshot(app)
     usage_errors = set()
     first_usage = sample_usage(before, usage_errors) if args.footprint else {}
@@ -114,6 +129,10 @@ def main():
     previous, previous_time = before, started
     intervals, issues = [], set()
     required = REQUIRED | set(args.required_host)
+    if args.shell_closed:
+        required.discard('MyPowerTools.Shell.Avalonia')
+        if any(row['name'] == 'MyPowerTools.Shell.Avalonia' for row in before.values()):
+            issues.add('Shell must have exited for the closed UI comparison.')
     for path in (app / 'Contents/MacOS/ServiceUnits/units').glob('*.json'):
         manifest = json.loads(path.read_text(encoding='utf-8-sig'))
         name = Path(manifest['exec']).name
@@ -142,6 +161,9 @@ def main():
         intervals.append(interval)
         previous, previous_time = after, now
     elapsed = previous_time - started
+    ready_after = runner_ready(app)
+    if not (ready_before and ready_after):
+        issues.add('Runner HostControl did not answer both readiness probes.')
     cpu_percent = {pid: max(0, row['cpu_seconds'] - before[pid]['cpu_seconds']) / elapsed * 100
                    for pid, row in after.items() if pid in before}
     processes = [dict(pid=pid, parent=after[pid]['parent'], name=after[pid]['name'], rss_kib=after[pid]['rss_kib'],
@@ -169,6 +191,8 @@ def main():
                   measured_at=time.strftime('%Y-%m-%dT%H:%M:%S%z'), elapsed_seconds=elapsed,
                   warmup_seconds=args.warmup, budget_percent=args.budget,
                   total_cpu_percent=round(total, 3), processes=processes, intervals=intervals,
+                  host_control_ready_before=ready_before, host_control_ready_after=ready_after,
+                  shell_closed=args.shell_closed,
                   cpu_gate_passed=not issues, issues=sorted(issues),
                   android_runtime_pids=sorted(pid for pid, row in after.items()
                                               if row['name'] == 'MPTAndroidTools.Runtime'),
