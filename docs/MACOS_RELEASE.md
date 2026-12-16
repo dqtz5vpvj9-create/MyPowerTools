@@ -45,6 +45,8 @@ pwsh ./scripts/publish-macos.ps1 -Architecture arm64 -Configuration Release -Mem
 
 在 Mac 上完整构建极致版时，使用微软官方 .NET 10 SDK（验证版本 10.0.405）和 Xcode Command Line Tools。独立的 ServiceManager、Android 工具宿主和通知服务使用 .NET 10 NativeAOT，其余七个入口共享一份私有运行时。构建过程会检查原生程序的库路径，避免依赖构建机上的 Homebrew。托管交叉检查使用十个托管入口。构建机与目标架构相同时，签名后的完整包会自动执行 `scripts/verify-remote-notifications-macos-production.ps1`，使用隔离数据验证拉取、手动刷新、消息去重、服务接管和故障恢复。交叉构建要在目标 Mac 上补跑该脚本，传入 `-AppBundle <完整路径>`。隔离进程的占用单独记录，安装版仍需实测。
 
+极致版的菜单栏由 Runner 托管。打开「内存占用」子菜单时才会读取本次安装及子进程的物理内存，按占用降序显示进程号。选择「退出界面，保留后台…」并确认后会丢弃未保存的输入，工具、快捷键和通知继续运行。需要保留输入时用 ⌘H 隐藏或最小化。设置中的「关闭窗口时退出界面进程」默认关闭。
+
 Runner 对包内 Android gRPC 宿主使用所有者管道。正常空闲时子进程等待读取事件，Runner 异常退出时写端关闭，所属宿主随之退出。独立通知服务继续由 ServiceManager 管理。构建机通过 `python3 tests/macos/private-runtime-smoke.py artifacts/publish/macos-arm64/MyPowerTools.app` 检查 CLI 和隔离的空 gRPC 服务。
 
 极致版在 Runner、Android 宿主和独立通知服务启动 35 秒后观察 6 秒的分配量。托管内存达到 8 MiB、期间分配少于 1 MiB、线程池无排队任务且 GC 处于普通模式时，执行一次压缩回收。繁忙时跳过，后续没有定时回收。

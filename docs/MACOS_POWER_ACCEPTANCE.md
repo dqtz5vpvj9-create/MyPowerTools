@@ -4,6 +4,8 @@ This is a default release requirement for the low-memory, battery-device edition
 
 ## Required scenarios
 
+For an immediate view, run `python3 scripts/measure-macos-idle.py --snapshot`. It prints the physical footprint in MiB for the installed application and its descendants, largest first. It launches no MPT client. You can add `--output /tmp/mpt-now.json` for a machine-readable copy. An incomplete sample has no total. Run the timed tests below separately for acceptance.
+
 The Extreme build on macOS compiles ServiceManager, RemoteNotifications.Service and the Android Tools host with .NET 10 NativeAOT. Managed hosts share the private runtime. The Android host still runs separately and serves both enabled modules. On the target architecture the publish script runs `tests/macos/AndroidHostProbe` in a temporary data directory. A valid build must load the bundled command catalog, exercise both modules, persist a test watch list, deliver an event and exit with its owner. Signed native builds also run the isolated notification fixture against the actual helper and service manager. For a cross-build, run both probes and `tests/macos/private-runtime-smoke.py` on the target Mac before installation.
 
 The Extreme package hosts the native menu bar in Runner. On login it can start with no window process. An ordinary hide or minimize must retain the live window. The separate Settings option **关闭窗口时退出界面进程** is opt-in. With that option, closing the window ends only the UI and reopening starts a fresh window. Unsaved input is discarded on explicit close. Use ⌘H or minimize to keep a draft.

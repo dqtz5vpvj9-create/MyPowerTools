@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Measure the installed macOS process group; nonzero exit means CPU acceptance failed."""
+"""Inspect a macOS process group now or measure its idle CPU and physical memory."""
 import argparse
 import ctypes
 import functools
@@ -91,10 +91,49 @@ def runner_ready(app):
     return probe.returncode == 0 and probe.stdout.strip() == 'running'
 
 
+def show_snapshot(app, version, output):
+    """A one-off physical footprint. Never launch the CLI or wake an inactive host."""
+    rows = snapshot(app)
+    errors = set()
+    usage = sample_usage(rows, errors)
+    after = snapshot(app)
+    if not rows:
+        errors.add('No running processes for this installation.')
+    if {pid: (p['name'], p['parent']) for pid, p in rows.items()} != {
+            pid: (p['name'], p['parent']) for pid, p in after.items()}:
+        errors.add('Process group changed during sampling. Run again.')
+    for pid, reading in usage.items():
+        if not reading.start_abstime or reading.exit_abstime:
+            errors.add(f'PID {pid} was starting or exiting. Run again.')
+    total = None if errors else total_footprint(rows, usage)
+    processes = sorted(
+        (dict(pid=pid, name=rows[pid]['name'], parent=rows[pid]['parent'],
+              physical_footprint_bytes=u.physical_footprint) for pid, u in usage.items()),
+        key=lambda p: (-p['physical_footprint_bytes'], p['pid']))
+    stamp = time.strftime('%Y-%m-%dT%H:%M:%S%z')
+    print(f'MyPowerTools {version}  {stamp}  Physical footprint')
+    print(f'{"PID":>7}  {"MiB":>8}  Process')
+    for p in processes:
+        print(f"{p['pid']:>7}  {p['physical_footprint_bytes'] / 1048576:>8.1f}  {p['name']}")
+    if total is not None:
+        print(f'{"Total":>7}  {total / 1048576:>8.1f}  ({len(processes)})')
+    for error in sorted(errors):
+        print(error)
+    print('Snapshot only. Host readiness and idle CPU have not been tested.')
+    if output:
+        report = dict(schema_version=1, mode='snapshot', measured_at=stamp, app_version=version,
+                      processes=processes, physical_footprint_bytes=total, footprint_errors=sorted(errors))
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(json.dumps(report, indent=2) + '\n')
+    return int(bool(errors))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--app', type=Path, default=Path('/Applications/MyPowerTools.app'))
-    parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--output', type=Path, help='JSON report path (optional for --snapshot)')
+    parser.add_argument('--snapshot', action='store_true',
+                        help='Show physical memory by process immediately. No CPU test or readiness probes.')
     parser.add_argument('--warmup', type=float, default=60)
     parser.add_argument('--duration', type=float, default=120)
     parser.add_argument('--interval', type=float, default=5)
@@ -105,6 +144,10 @@ def main():
                         help='Also record physical footprint and wake-up counters using macOS libproc')
     parser.add_argument('--required-host', action='append', default=[], help='Host required by an explicitly enabled background task')
     args = parser.parse_args()
+    if not args.snapshot and not args.output:
+        parser.error('--output is required for the CPU test.')
+    if args.snapshot and (args.shell_closed or args.required_host):
+        parser.error('Host requirements belong to the timed CPU test.')
     if platform.system() != 'Darwin':
         parser.error('Run this gate on the actual macOS device.')
     if not all(math.isfinite(value) for value in
@@ -117,6 +160,8 @@ def main():
         parser.error('The complete installed app bundle is required.')
     with (app / 'Contents/Info.plist').open('rb') as file:
         app_version = plistlib.load(file).get('CFBundleShortVersionString', 'unknown')
+    if args.snapshot:
+        return show_snapshot(app, app_version, args.output)
     print(f'Warm-up {args.warmup:g}s, then observe {args.duration:g}s. Leave MPT idle.', flush=True)
     time.sleep(args.warmup)
     # Both probes are outside the CPU window. The CLI is itself a bundled process.

@@ -10,6 +10,9 @@ on:
       - "scripts/measure-macos-idle.py"
       - "scripts/tests/test_measure_macos_idle.py"
       - "tests/macos/*.py"
+      - "tests/macos/*.cpp"
+      - "tests/macos/AndroidHostProbe/**"
+      - "native/macos/MptMacNative/**"
       - "scripts/ed25519.cs"
       - "scripts/new-ota-*.ps1"
       - "src/MyPowerTools.Cli/**"
@@ -79,6 +82,9 @@ jobs:
       - name: Check idle measurement and native footprint sampling
         run: |
           python3 scripts/tests/test_measure_macos_idle.py
+          probe_dir="$(mktemp -d)"
+          xcrun clang++ -std=c++17 -Wall -Wextra -Werror tests/macos/MemoryFootprint.cpp -o "$probe_dir/footprint-test"
+          "$probe_dir/footprint-test" "$probe_dir"
           python3 - <<'PY'
           import os, runpy
           sample = runpy.run_path('scripts/measure-macos-idle.py')['read_usage'](os.getpid())
@@ -94,7 +100,7 @@ jobs:
         run: >-
           dotnet test src/MyPowerTools.Tests/MyPowerTools.Tests.csproj
           --configuration Debug
-          --filter "FullyQualifiedName~MacOtaCompletionTests|FullyQualifiedName~MacReleaseSyncTests|FullyQualifiedName~OtaFeedLayoutTests|FullyQualifiedName~OtaUpdaterLocatorTests|FullyQualifiedName~MacOtaApplyScriptTests|FullyQualifiedName~MacInstallerAppTests|FullyQualifiedName~MacWindowMemoryTests"
+          --filter "FullyQualifiedName~MacOtaCompletionTests|FullyQualifiedName~MacReleaseSyncTests|FullyQualifiedName~OtaFeedLayoutTests|FullyQualifiedName~OtaUpdaterLocatorTests|FullyQualifiedName~MacOtaApplyScriptTests|FullyQualifiedName~MacInstallerAppTests|FullyQualifiedName~MacWindowMemoryTests|FullyQualifiedName~MacBackgroundMemoryTests|FullyQualifiedName~ModuleHealthIsolationTests|FullyQualifiedName~ShellResidentLifecycleTests"
 
       - name: Publish signed macOS OTA candidate
         shell: pwsh

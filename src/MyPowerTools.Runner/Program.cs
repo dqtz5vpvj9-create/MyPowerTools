@@ -155,11 +155,16 @@ static async Task<int> RunHostAsync(string[] args)
     var hostArguments = args.Contains("--no-watch", StringComparer.OrdinalIgnoreCase)
         ? new[] { "hostBuilder:reloadConfigOnChange=false" }.Concat(args).ToArray()
         : args;
-    var builder = WebApplication.CreateBuilder(new WebApplicationOptions
+    var hostOptions = new WebApplicationOptions
     {
         Args = hostArguments,
         ContentRootPath = AppContext.BaseDirectory
-    });
+    };
+    // Extreme serves only local HTTP/2 on a Unix socket. The compact web host
+    // keeps gRPC and configuration without initializing the HTTPS or IIS stack.
+    var builder = MacRunnerTray.Enabled
+        ? WebApplication.CreateSlimBuilder(hostOptions)
+        : WebApplication.CreateBuilder(hostOptions);
     daemonConsole.ConfigureHostLogging(builder.Logging);
     builder.WebHost.SuppressStatusMessages(true);
     // Kestrel's graceful stop waits for in-flight HostControl requests until this timeout
@@ -474,6 +479,9 @@ static async Task<ITrayService?> StartTrayAsync(WebApplication app, string root,
     }
 
     var tray = platform.Tray;
+    List<TrayMenuItem> menu = [new("open-shell", "Open MyPowerTools", IsDefault: true)];
+    if (MacRunnerTray.Enabled) menu.Add(new("mac-memory", "Memory usage"));
+    menu.Add(new("exit-application", "Exit MyPowerTools", SeparatorBefore: true));
     var result = await tray.StartAsync(
         new TrayOptions(
             "MyPowerTools",
@@ -481,15 +489,18 @@ static async Task<ITrayService?> StartTrayAsync(WebApplication app, string root,
             MacRunnerTray.Enabled
                 ? Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "Resources", "MyPowerTools.icns"))
                 : Path.Combine(root, "assets", "MyPowerTools.ico"),
-            [
-                new TrayMenuItem("open-shell", "Open MyPowerTools", IsDefault: true),
-                new TrayMenuItem("exit-application", "Exit MyPowerTools", SeparatorBefore: true)
-            ]),
+            menu),
         async (invocation, cancellationToken) =>
         {
             if (invocation.ActionId == "open-shell")
             {
                 StartShell(root, dataRoot);
+            }
+
+            if (MacRunnerTray.Enabled && invocation.ActionId == "close-shell-only")
+            {
+                StartShell(root, dataRoot, shutdownShell: true);
+                return;
             }
 
             if (invocation.ActionId == "exit-application")

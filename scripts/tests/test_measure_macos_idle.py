@@ -81,6 +81,42 @@ class CpuGateTests(unittest.TestCase):
             code = gate.main()
         return code, json.loads(self.output.read_text())
 
+    def test_snapshot_sorts_physical_memory_skips_probes_and_cannot_pass_cpu_gate(self):
+        def usage(pid):
+            return gate.RusageInfoV0(start_abstime=pid, physical_footprint=pid * 1048576)
+        with mock.patch.object(gate, 'read_usage', side_effect=usage):
+            code, report = self.run_gate(('--snapshot',))
+        self.assertEqual(0, code)
+        self.assertEqual([12, 11, 10], [p['pid'] for p in report['processes']])
+        self.assertEqual(33 * 1048576, report['physical_footprint_bytes'])
+        self.assertNotIn('cpu_gate_passed', report)
+        self.ready.assert_not_called()
+
+    def test_snapshot_rejects_incomplete_and_changing_groups(self):
+        with mock.patch.object(gate, 'read_usage', return_value=gate.RusageInfoV0(
+                start_abstime=10, physical_footprint=1024)):
+            for before, after in [({}, {}), (processes(), {}), ({}, processes())]:
+                code, report = self.run_gate(('--snapshot',), before, after)
+                self.assertEqual(1, code)
+                self.assertIsNone(report['physical_footprint_bytes'])
+        with mock.patch.object(gate, 'read_usage', side_effect=PermissionError('unavailable')):
+            code, report = self.run_gate(('--snapshot',))
+            self.assertEqual(1, code)
+            self.assertIsNone(report['physical_footprint_bytes'])
+
+    def test_snapshot_runs_without_a_file_and_timed_test_requires_an_output(self):
+        with mock.patch.object(gate.platform, 'system', return_value='Darwin'), \
+                mock.patch.object(gate, 'snapshot', return_value=processes()), \
+                mock.patch.object(gate, 'read_usage', return_value=gate.RusageInfoV0(
+                    start_abstime=1, physical_footprint=1048576)), \
+                mock.patch('sys.argv', [str(SCRIPT), '--app', str(self.app), '--snapshot']), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(0, gate.main())
+            self.assertIn('3.0  (3)', out.getvalue())
+        with mock.patch('sys.argv', [str(SCRIPT)]), contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                gate.main()
+
     def test_idle_complete_installation_passes(self):
         code, report = self.run_gate()
         self.assertEqual(0, code)

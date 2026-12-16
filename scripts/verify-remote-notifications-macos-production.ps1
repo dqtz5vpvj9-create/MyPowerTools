@@ -561,6 +561,16 @@ for label, pid in zip(('worker', 'manager'), sys.argv[2:]):
 }
 catch {
     $gateError = $_
+    if ($null -ne $managerProcess -and -not $managerProcess.HasExited -and (Test-Path -LiteralPath $managerSocket)) {
+        # These logs live only in the isolated manager's memory. Capture the
+        # startup failure before the supervisor and the temporary fixture exit.
+        try {
+            & dotnet run --no-build --configuration Release --project $gateProject -- `
+                --mode fixture-logs --unit-id $unitId --data-root $dataRoot --endpoint-address $managerSocket
+        } catch {
+            Write-Warning "Could not read the isolated worker log. $($_.Exception.Message)"
+        }
+    }
     Save-Evidence -Passed $false -ErrorMessage $_.Exception.Message
 }
 finally {

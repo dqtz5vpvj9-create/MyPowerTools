@@ -7,6 +7,7 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#include "MemoryFootprint.hpp"
 
 static const char *MptShortcutForwardingScript =
 #include "../../../src/MyPowerTools.WebSurface.Shared/ShortcutForwarding.inc"
@@ -431,8 +432,31 @@ static NSArray<NSURL *> *MptParseOrigins(NSString *json) {
 
 @end
 
-@interface MPTStatusItemHost : NSObject
+static NSString *MptMenuText(NSString *zh, NSString *en) {
+    return [NSLocale.preferredLanguages.firstObject hasPrefix:@"zh"] ? zh : en;
+}
+
+static NSString *MptInstalledAppPath(void) {
+    NSString *path = NSBundle.mainBundle.executablePath.stringByResolvingSymlinksInPath;
+    if (!path.length) return nil;
+    NSRange helpers = [path rangeOfString:@"/Contents/MacOS/Helpers/" options:NSBackwardsSearch];
+    if (helpers.location == NSNotFound) return nil;
+    NSString *app = [path substringToIndex:helpers.location];
+    return [app.pathExtension isEqualToString:@"app"] ? app : nil;
+}
+
+static NSString *MptMemoryLabel(NSString *exe) {
+    if ([exe isEqualToString:@"MyPowerTools.Shell.Avalonia"]) return MptMenuText(@"应用界面", @"Window");
+    if ([exe isEqualToString:@"MyPowerTools.Runner"]) return MptMenuText(@"工具与快捷键", @"Runner");
+    if ([exe isEqualToString:@"MyPowerTools.ServiceManager"]) return MptMenuText(@"服务管理器", @"Service manager");
+    if ([exe isEqualToString:@"RemoteNotifications.Service"]) return MptMenuText(@"远程通知", @"Remote notifications");
+    if ([exe isEqualToString:@"MPTAndroidTools.Runtime"]) return MptMenuText(@"Android 工具", @"Android tools");
+    return exe.length ? exe : MptMenuText(@"子进程", @"Child process");
+}
+
+@interface MPTStatusItemHost : NSObject <NSMenuDelegate>
 @property(nonatomic, strong) NSStatusItem *statusItem;
+@property(nonatomic, strong) NSMenu *memoryMenu;
 @property(nonatomic, assign) MptTrayActionCallback callback;
 @property(nonatomic, assign) void *callbackContext;
 - (instancetype)initWithToolTip:(NSString *)toolTip
@@ -578,6 +602,16 @@ static NSImage *MptQuotaImage(NSInteger remainingPercent, NSString *toolTip) {
         if ([definition[@"separatorBefore"] boolValue] && menu.numberOfItems > 0) {
             [menu addItem:NSMenuItem.separatorItem];
         }
+        if ([actionId isEqualToString:@"mac-memory"]) {
+            NSString *title = MptMenuText(@"内存占用", @"Memory usage");
+            NSMenuItem *usage = [menu addItemWithTitle:title action:nil keyEquivalent:@""];
+            self.memoryMenu = [[NSMenu alloc] initWithTitle:title];
+            self.memoryMenu.autoenablesItems = NO;
+            self.memoryMenu.delegate = self;
+            usage.submenu = self.memoryMenu;
+            usage.enabled = YES;
+            continue;
+        }
         NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:label
                                                     action:@selector(invokeMenuItem:)
                                              keyEquivalent:@""];
@@ -620,6 +654,57 @@ static NSImage *MptQuotaImage(NSInteger remainingPercent, NSString *toolTip) {
     return YES;
 }
 
+- (void)menuNeedsUpdate:(NSMenu *)menu {
+    if (menu != self.memoryMenu) return;
+    [menu removeAllItems];
+    auto line = ^(NSString *label) {
+        NSMenuItem *item = [menu addItemWithTitle:label action:nil keyEquivalent:@""];
+        item.enabled = NO;
+    };
+    NSString *app = MptInstalledAppPath();
+    auto sample = app ? mpt::memory::current(app.fileSystemRepresentation) : std::nullopt;
+    if (!sample) {
+        line(MptMenuText(@"采样未完成，请重新打开菜单", @"Sample incomplete. Reopen this menu."));
+        return;
+    }
+    const double mib = 1024.0 * 1024.0;
+    line([NSString stringWithFormat:@"%@    %.1f MiB", MptMenuText(@"物理内存合计", @"Total footprint"),
+          sample->total / mib]);
+    [menu addItem:NSMenuItem.separatorItem];
+    int shellPid = 0;
+    for (const auto& row : sample->rows) {
+        NSString *exe = MptString(row.process.executable.c_str()).lastPathComponent;
+        line([NSString stringWithFormat:@"%.1f MiB    %@  ·  %d", row.bytes / mib, MptMemoryLabel(exe), row.process.pid]);
+        if ([exe isEqualToString:@"MyPowerTools.Shell.Avalonia"] &&
+            [MptString(row.process.executable.c_str()) hasPrefix:[app stringByAppendingString:@"/Contents/MacOS/Helpers/"]])
+            shellPid = row.process.pid;
+    }
+    [menu addItem:NSMenuItem.separatorItem];
+    if (shellPid != 0) {
+        NSMenuItem *close = [menu addItemWithTitle:MptMenuText(@"退出界面，保留后台…", @"Close UI and keep services…")
+                                            action:@selector(confirmCloseUI:) keyEquivalent:@""];
+        close.representedObject = @(shellPid);
+        close.target = self;
+        close.enabled = YES;
+    } else {
+        line(MptMenuText(@"界面进程已退出", @"Window process is closed"));
+    }
+}
+
+- (void)confirmCloseUI:(NSMenuItem *)sender {
+    int pid = [sender.representedObject intValue];
+    NSRunningApplication *shell = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+    if (!shell || shell.terminated || ![shell.bundleIdentifier isEqualToString:@"com.mypowertools.shell"]) return;
+    NSAlert *alert = [NSAlert new];
+    alert.messageText = MptMenuText(@"退出 MyPowerTools 界面？", @"Close the MyPowerTools window process?");
+    alert.informativeText = MptMenuText(@"未保存的输入将丢失。后台任务、菜单栏和快捷键继续运行。再次打开会加载新窗口。",
+        @"Unsaved input will be lost. Background tasks, the menu bar and shortcuts stay active. Reopening starts a fresh window.");
+    [alert addButtonWithTitle:MptMenuText(@"取消", @"Cancel")];
+    [alert addButtonWithTitle:MptMenuText(@"退出界面", @"Close UI")];
+    if ([alert runModal] == NSAlertSecondButtonReturn && !shell.terminated && self.callback != nullptr)
+        self.callback(self.callbackContext, "close-shell-only");
+}
+
 - (void)invokeMenuItem:(NSMenuItem *)sender {
     NSString *actionId = sender.representedObject;
     if (self.callback != nullptr && [actionId isKindOfClass:NSString.class]) {
@@ -628,6 +713,8 @@ static NSImage *MptQuotaImage(NSInteger remainingPercent, NSString *toolTip) {
 }
 
 - (void)shutdown {
+    self.memoryMenu.delegate = nil;
+    self.memoryMenu = nil;
     self.statusItem.menu = nil;
     if (self.statusItem != nil) {
         [NSStatusBar.systemStatusBar removeStatusItem:self.statusItem];

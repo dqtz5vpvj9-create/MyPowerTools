@@ -27,10 +27,10 @@ using SM = MyPowerTools.Protocol.ServiceManager.V1;
 //
 // Output: a JSON result object on stdout; exit code 0 = pass, 1 = fail.
 
-// Utility mode: gracefully shut down the ServiceManager via gRPC (used by verification scripts
-// to test re-adoption without force-killing the process). Exits before the A3 flow.
+// Utilities for isolated verification. Exit before the A3 flow.
 var mode = GetOptionalArg("--mode");
-if (string.Equals(mode, "shutdown", StringComparison.OrdinalIgnoreCase))
+var reportFixture = string.Equals(mode, "fixture-logs", StringComparison.OrdinalIgnoreCase);
+if (reportFixture || string.Equals(mode, "shutdown", StringComparison.OrdinalIgnoreCase))
 {
     var shutdownDataRoot = RequireArg("--data-root");
     Environment.SetEnvironmentVariable("MPT_DATA_ROOT", shutdownDataRoot);
@@ -44,13 +44,26 @@ if (string.Equals(mode, "shutdown", StringComparison.OrdinalIgnoreCase))
                     ? IpcTransport.NamedPipe
                     : IpcTransport.UnixDomainSocket,
                 shutdownEndpointAddress));
+        if (reportFixture)
+        {
+            var fixtureId = RequireArg("--unit-id");
+            if (string.IsNullOrWhiteSpace(shutdownEndpointAddress) ||
+                !System.Text.RegularExpressions.Regex.IsMatch(fixtureId, @"^remote-notifications\.service\.[0-9a-f]{10}$"))
+                throw new ArgumentException("Expected the isolated notification fixture and an explicit endpoint.");
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            var snapshot = await admin.GetUnitAsync(fixtureId, timeout.Token);
+            Console.Error.WriteLine($"Test worker state={snapshot.State} exit={snapshot.ExitCode} restarts={snapshot.RestartCount} {snapshot.LastError}");
+            foreach (var line in await admin.TailLogsAsync(fixtureId, 25, timeout.Token))
+                Console.Error.WriteLine($"{line.Level} {line.Message}");
+            return 0;
+        }
         var ok = await admin.ShutdownAsync();
         Console.WriteLine($"shutdown requested: ok={ok}");
         return ok ? 0 : 1;
     }
     catch (Exception ex)
     {
-        Console.Error.WriteLine($"shutdown failed: {ex.Message}");
+        Console.Error.WriteLine($"{mode} failed: {ex.Message}");
         return 1;
     }
 }
