@@ -1130,16 +1130,27 @@ function Start-InstalledRuntime {
         Detached = $true
     }
     Write-Phase 'Starting the complete installed runtime'
-    $runtimeProcess = Start-ProductProcess @runtimeStartParameters
-    [void]$runtimeProcess.WaitForExit(120000)
-    if (-not $runtimeProcess.HasExited) {
-        $runtimeProcess.Kill($true)
-        throw 'Installed runtime startup timed out after 120 seconds.'
-    }
-    $runtimeExitCode = $runtimeProcess.ExitCode
-    $runtimeProcess.Dispose()
-    if ($runtimeExitCode -ne 0) {
-        throw "Installed runtime startup failed with exit code $runtimeExitCode."
+    # The first service reload can expire during cold supervisor activation.
+    # The installed bootstrap reuses the existing Runner and reconciles units.
+    # Retry only this idempotent step, never the transaction or the GUI launch.
+    foreach ($attempt in 1..2) {
+        $runtimeProcess = Start-ProductProcess @runtimeStartParameters
+        try {
+            if (-not $runtimeProcess.WaitForExit(120000)) {
+                $runtimeProcess.Kill($true)
+                throw 'Installed runtime startup timed out after 120 seconds.'
+            }
+            $runtimeExitCode = $runtimeProcess.ExitCode
+        }
+        finally {
+            $runtimeProcess.Dispose()
+        }
+        if ($runtimeExitCode -eq 0) { break }
+        if ($attempt -eq 2) {
+            throw "Installed runtime startup failed twice. Last exit code: $runtimeExitCode."
+        }
+        Write-Warning "Installed runtime bootstrap exited with code $runtimeExitCode. Retrying once."
+        Start-Sleep -Seconds 2
     }
 
     if ($OpenShell) {

@@ -131,6 +131,11 @@ Run scripts\install-windows.ps1 once, then use this development shortcut for lat
 }
 catch {
     $failureMessage = $_.Exception.Message
+    # The headless desktop worker still has a console. Let its catch/finally
+    # record the failure and return to the dispatcher without a modal dialog.
+    if ([Environment]::GetCommandLineArgs() -contains '-NonInteractive') {
+        throw
+    }
     if ([Console]::IsOutputRedirected) {
         Write-Error $failureMessage
         exit 1
