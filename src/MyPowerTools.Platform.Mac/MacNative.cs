@@ -64,31 +64,6 @@ internal static class MacNative
     internal static extern int WritePasteboardText(
         [MarshalAs(UnmanagedType.LPUTF8Str)] string value);
 
-    private const string Security = "/System/Library/Frameworks/Security.framework/Security";
-
-    [DllImport(Security, EntryPoint = "SecKeychainGetUserInteractionAllowed")]
-    internal static extern int GetKeychainInteraction(out byte allowed);
-
-    [DllImport(Security, EntryPoint = "SecKeychainSetUserInteractionAllowed")]
-    internal static extern int SetKeychainInteraction(byte allowed);
-
-    [DllImport(LibraryName, EntryPoint = "mpt_keychain_save", CallingConvention = CallingConvention.Cdecl)]
-    internal static extern int SaveKeychainSecret(
-        [MarshalAs(UnmanagedType.LPUTF8Str)] string service,
-        [MarshalAs(UnmanagedType.LPUTF8Str)] string account,
-        [MarshalAs(UnmanagedType.LPUTF8Str)] string value);
-
-    [DllImport(LibraryName, EntryPoint = "mpt_keychain_read", CallingConvention = CallingConvention.Cdecl)]
-    internal static extern int ReadKeychainSecret(
-        [MarshalAs(UnmanagedType.LPUTF8Str)] string service,
-        [MarshalAs(UnmanagedType.LPUTF8Str)] string account,
-        out nint value);
-
-    [DllImport(LibraryName, EntryPoint = "mpt_keychain_delete", CallingConvention = CallingConvention.Cdecl)]
-    internal static extern int DeleteKeychainSecret(
-        [MarshalAs(UnmanagedType.LPUTF8Str)] string service,
-        [MarshalAs(UnmanagedType.LPUTF8Str)] string account);
-
     [DllImport(LibraryName, EntryPoint = "mpt_free", CallingConvention = CallingConvention.Cdecl)]
     internal static extern void Free(nint value);
 }

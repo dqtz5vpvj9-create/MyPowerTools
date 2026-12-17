@@ -30,7 +30,7 @@ Module 接收结果
 | `display.profile` | Win32 / DXGI / DDC | CoreGraphics / DDC | X11 / Wayland / DDC | `IDisplayService` |
 | `network.portForwarding` | netsh / firewall APIs | pfctl / socket tools | nftables / iptables / system APIs | `INetworkBroker` |
 | `ipc.local` | Named Pipe | Unix domain socket | Unix domain socket | `ILocalIpc` |
-| `secret.store` | DPAPI / Credential Manager | Keychain | Secret Service / libsecret | `ISecretStore` |
+| `secret.store` | DPAPI / Credential Manager | local encrypted credential files | Secret Service / libsecret | `ISecretStore` |
 | `process.inspect` | WMI / ToolHelp | ps / proc APIs | procfs / ps | `IProcessService` |
 | `adb.device` | adb CLI | adb CLI | adb CLI | `IAdbService` |
 
@@ -109,7 +109,7 @@ src/MyPowerTools.Platform
 | Windows IPC | `LocalIpcService` uses Named Pipe endpoints. |
 | macOS/Linux IPC | `LocalIpcService` uses Unix Domain Socket paths. |
 | Web surfaces | Windows dispatches to the process-isolated WebView2 host. macOS dispatches to an in-process native `WKWebView` hosted through Avalonia `NativeControlHost`, with origin policy, CSP injection, bridge messages, shortcuts, loading state, and occlusion handling. |
-| macOS native providers | Desktop notifications use `UserNotifications`; clipboard image/text access uses `NSPasteboard`; secrets use Keychain; current-user autostart and services use launchd; the Shell tray uses an AppKit `NSStatusItem` with a native 64px Retina Codex quota ring and reset tooltip. |
+| macOS native providers | Desktop notifications use `UserNotifications`; clipboard image/text access uses `NSPasteboard`; secrets use local encrypted credential files; current-user autostart and services use launchd; the Shell tray uses an AppKit `NSStatusItem` with a native 64px Retina Codex quota ring and reset tooltip. |
 | Hotkey providers | `IHotkeyService` exists across platform packs. Windows uses a real Win32 `RegisterHotKey` provider with Runner-owned command palette registration; macOS/Linux return explicit `unsupported` states for Event tap and X11/Wayland providers. |
 | Privilege broker providers | `IPrivilegeBroker` exists across platform packs. Windows returns `permission-required` through a broker-required provider and `PrivilegedBroker` implements the same contract; macOS/Linux return explicit `unsupported` states for privileged helper/polkit providers. |
 | macOS remaining degraded providers | Network, display, hotkey, and privilege providers return explicit unsupported state/messages; process inspection uses the managed runtime. |
@@ -134,5 +134,5 @@ flowchart TD
 |---|---|---|
 | P0 | Windows | 先跑通现有工具和 Broker |
 | P1 | Linux | 重点验证 Python sidecar、ADB、服务管理 |
-| P2 | macOS | 验证 Avalonia Shell、Keychain、launchd |
+| P2 | macOS | 验证 Avalonia Shell、本地加密凭据、launchd |
 | P3 | 全平台 package | 完成多平台 mptpkg |

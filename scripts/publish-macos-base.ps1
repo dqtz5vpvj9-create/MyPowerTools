@@ -599,7 +599,6 @@ if (-not $SkipNativeBuild) {
         '-framework', 'Cocoa',
         '-framework', 'WebKit',
         '-framework', 'UserNotifications',
-        '-framework', 'Security',
         '-install_name', '@rpath/libMptMacNative.dylib',
         (Join-Path $repoRoot 'native/macos/MptMacNative/MptMacNative.mm'),
         '-o', $nativeOutput

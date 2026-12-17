@@ -7,7 +7,7 @@ macOS 版本沿用完整的 Platform Pack 与模块体系：
 - Avalonia Shell 继续承担跨平台界面框架。
 - Web Surface 在 Windows 使用 WebView2，在 macOS 使用原生 WKWebView。
 - MyPowerTools 是菜单栏常驻应用：外层 bundle 与三个 helper bundle 都声明 `LSUIElement`（ServiceManager 用 `LSBackgroundOnly`），不占 Dock 图标，入口是 NSStatusItem。
-- 桌面通知使用 UserNotifications，凭据使用 Keychain，常驻菜单使用 NSStatusItem，用户级服务与自启动使用 launchd。NSStatusItem 会显示 Codex 七天额度圆环与重置倒计时，成功后每五分钟刷新，读取失败后一分钟重试。
+- 桌面通知使用 UserNotifications，凭据保存在当前用户的本地加密文件中，常驻菜单使用 NSStatusItem，用户级服务与自启动使用 launchd。NSStatusItem 会显示 Codex 七天额度圆环与重置倒计时，成功后每五分钟刷新，读取失败后一分钟重试。
 - 图片剪贴板在 macOS 使用 NSPasteboard，Paste Image 通过系统 `/usr/bin/ssh` 上传。
 - `android-tools-suite` 的三个模块及其清单均保留在应用包内。
 - `adb-forwarder`、`doubao-agent`、`paste-image`、`screenease`、`smartbird-thermostat` 作为完整模块包一同发布。
@@ -203,3 +203,13 @@ launchctl print "gui/$(id -u)/com.mypowertools.runner" | grep -A2 'arguments'
 | LaunchAgents | `~/Library/LaunchAgents/com.mypowertools.*.plist` |
 | 日志 | `~/Library/Logs/MyPowerTools` |
 | Remote Notifications UDS | `$TMPDIR/mypowertools/remote-notifications.core.sock` |
+
+## 文件互传的本地凭据
+
+Runner 和独立运行的工具按各自的数据目录保存设备身份和配对凭据。默认路径为
+`~/Library/Application Support/MyPowerTools/secrets/`，使用自定义数据目录时为该目录下的 `secrets/`。
+目录权限为 0700，文件权限为 0600。每条凭据使用 AES-256-GCM 加密，密钥与密文存放在同一个私有目录。
+能读取整个目录的程序也能解密内容。不要把这个目录放入诊断包或共享文件夹。
+
+升级后应用不会查询或迁移系统钥匙串。旧条目原样保留。首次使用本地存储会建立新的设备凭据。
+如有已配对设备，在文件互传中重新交换连接码。已保存的云账户如需登录，请重新填写凭据。

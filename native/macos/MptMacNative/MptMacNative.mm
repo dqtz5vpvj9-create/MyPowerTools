@@ -1,5 +1,4 @@
 #import <Cocoa/Cocoa.h>
-#import <Security/Security.h>
 #import <UserNotifications/UserNotifications.h>
 #import <WebKit/WebKit.h>
 
@@ -1148,51 +1147,6 @@ int mpt_pasteboard_write_text(const char *value) {
         [pasteboard clearContents];
         return [pasteboard setString:MptString(value) forType:NSPasteboardTypeString] ? 0 : -1;
     }
-}
-
-static NSDictionary *MptKeychainQuery(NSString *service, NSString *account) {
-    return @{
-        (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
-        (__bridge id)kSecAttrService: service,
-        (__bridge id)kSecAttrAccount: account
-    };
-}
-
-int mpt_keychain_save(const char *service, const char *account, const char *value) {
-    NSMutableDictionary *query = [MptKeychainQuery(MptString(service), MptString(account)) mutableCopy];
-    NSData *data = [MptString(value) dataUsingEncoding:NSUTF8StringEncoding];
-    NSDictionary *changes = @{ (__bridge id)kSecValueData: data };
-    OSStatus status = SecItemUpdate((__bridge CFDictionaryRef)query, (__bridge CFDictionaryRef)changes);
-    if (status != errSecItemNotFound) return (int)status;
-    query[(__bridge id)kSecValueData] = data;
-    query[(__bridge id)kSecAttrAccessible] = (__bridge id)kSecAttrAccessibleAfterFirstUnlock;
-    return (int)SecItemAdd((__bridge CFDictionaryRef)query, nullptr);
-}
-
-int mpt_keychain_read(const char *service, const char *account, char **value) {
-    if (value == nullptr) {
-        return (int)errSecParam;
-    }
-    *value = nullptr;
-    NSMutableDictionary *query = [MptKeychainQuery(MptString(service), MptString(account)) mutableCopy];
-    query[(__bridge id)kSecReturnData] = @YES;
-    query[(__bridge id)kSecMatchLimit] = (__bridge id)kSecMatchLimitOne;
-    CFTypeRef result = nullptr;
-    OSStatus status = SecItemCopyMatching((__bridge CFDictionaryRef)query, &result);
-    if (status != errSecSuccess) {
-        return (int)status;
-    }
-    NSData *data = CFBridgingRelease(result);
-    NSString *string = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
-    if (string == nil) {
-        return (int)errSecDecode;
-    }
-    *value = strdup(string.UTF8String);
-    return *value == nullptr ? (int)errSecAllocate : (int)errSecSuccess;
-}
-
-int mpt_keychain_delete(const char *service, const char *account) {
-    return (int)SecItemDelete((__bridge CFDictionaryRef)MptKeychainQuery(MptString(service), MptString(account)));
 }
 
 void mpt_free(void *value) {

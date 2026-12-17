@@ -11,5 +11,7 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="MyPowerTools.Tests" />
+    <InternalsVisibleTo Include="MyPowerTools.Platform.Linux" />
+    <InternalsVisibleTo Include="MyPowerTools.Platform.Mac" />
   </ItemGroup>
 </Project>

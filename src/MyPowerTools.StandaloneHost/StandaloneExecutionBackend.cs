@@ -500,7 +500,7 @@ internal sealed class InProcStandaloneBackend : StandaloneExecutionBackend
         : base(tool, paths.Root, isPortable, serviceUnits)
     {
         _paths = paths;
-        _platformPack = PlatformPackFactory.Create();
+        _platformPack = PlatformPackFactory.Create(paths.Root);
     }
 
     public override string Mode => "standalone-inproc";

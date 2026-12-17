@@ -31,7 +31,6 @@ static async Task<int> RunHostAsync(string[] args)
     var modulesRoot = GetOption(args, "--modules") ?? Path.Combine(root, "modules");
     var once = args.Contains("--once", StringComparer.OrdinalIgnoreCase);
     var platform = PlatformId.Current();
-    var platformPack = PlatformPackFactory.Create();
     var initialEnabledModules = ResolveInitialEnabledModules(args, platform);
     var dataRoot = GetOption(args, "--data-root");
     if (string.IsNullOrWhiteSpace(dataRoot))
@@ -43,6 +42,7 @@ static async Task<int> RunHostAsync(string[] args)
     }
 
     var runtimePaths = RuntimePaths.Create(dataRoot);
+    var platformPack = PlatformPackFactory.Create(runtimePaths.Root);
     using var daemonConsole = DaemonProcessConsole.Initialize("runner", runtimePaths.Logs, args);
     // ServiceManager token discovery must follow the Runner's selected data root.
     // Isolated installs pass --data-root without mutating the parent environment, so

@@ -27,14 +27,22 @@ public sealed class MacPlatformPack : IPlatformPack
         new("display.profile", "user", true, "CoreGraphics", "Display capability is routed to module native hosts."),
         new("network.portForwarding", "elevated", false, "pfctl", "Provider compiles but native implementation is pending."),
         new("ipc.local", "user", true, "Unix domain socket", "UDS IPC available."),
-        new("secret.store", "sensitive", true, "Keychain", "Per-user macOS Keychain provider available."),
+        new("secret.store", "sensitive", true, "Local encrypted files", "Per-profile encrypted storage in a private directory."),
         new("process.inspect", "user", true, "managed process API", "Basic process inspection is available through the managed runtime."),
         new("adb.devices", "user", true, "adb CLI", "adb is resolved from PATH and the well-known macOS SDK locations.")
     ]);
 
     public IDisplayService Display { get; } = new UnsupportedDisplayService("CoreGraphics", "macOS display provider compiles; native DDC/CoreGraphics implementation is pending.");
     public ITrayService Tray { get; } = new MacStatusItemTrayService();
-    public ISecretStore Secrets { get; } = new MacKeychainSecretStore();
+    public MacPlatformPack() : this(null) { }
+
+    public MacPlatformPack(string? dataRoot)
+    {
+        var root = dataRoot ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MyPowerTools");
+        Secrets = new UnixFileSecretStore(Path.Combine(root, "secrets"));
+    }
+
+    public ISecretStore Secrets { get; }
     public INotificationService Notifications { get; } = new MacUserNotificationService();
     public IClipboardImageService ClipboardImages { get; } = new MacPasteboardImageService();
     public IKeyboardShortcutService KeyboardShortcuts => _keyboardShortcuts.Value;

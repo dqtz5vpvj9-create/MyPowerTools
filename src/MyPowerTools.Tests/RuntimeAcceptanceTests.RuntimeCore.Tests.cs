@@ -123,7 +123,7 @@ public sealed partial class RuntimeAcceptanceTests
     }
 
     [Fact]
-    public void Mac_platform_pack_exposes_native_notification_web_keychain_and_launchd_capabilities()
+    public void Mac_platform_pack_exposes_native_notification_web_local_vault_and_launchd_capabilities()
     {
         IPlatformPack platform = new MacPlatformPack();
 

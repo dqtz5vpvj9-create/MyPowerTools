@@ -5,7 +5,6 @@ using System.Runtime.CompilerServices;
 using System.Runtime.Loader;
 using MyPowerTools.Packaging;
 using MyPowerTools.Runtime;
-using SecretInteractionRequiredException = MyPowerTools.Platform.Abstractions.SecretInteractionRequiredException;
 using CommandExecutionResult = MyPowerTools.Abstractions.CommandExecutionResult;
 using CommandRequest = MyPowerTools.Abstractions.CommandRequest;
 using HealthCheckSnapshot = MyPowerTools.Abstractions.HealthCheckSnapshot;
@@ -40,7 +39,6 @@ public sealed class InProcDotNetModuleHost : IModuleTransportRuntime, IModuleTra
     private readonly Dictionary<string, InProcUnloadRecord> _unloadRecords = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, InProcFaultState> _faultStates = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, InProcModuleSession> _quarantinedModules = new(StringComparer.OrdinalIgnoreCase);
-    private readonly ConcurrentDictionary<string, byte> _awaitingAuthorization = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _loadGates = new(StringComparer.OrdinalIgnoreCase);
 
     private readonly ConcurrentDictionary<string, InProcInvocationTracker> _invocationTrackers = new(StringComparer.OrdinalIgnoreCase);
@@ -88,7 +86,7 @@ public sealed class InProcDotNetModuleHost : IModuleTransportRuntime, IModuleTra
     {
         await ExecuteWithBudgetAsync(module, "lifecycle.enable", cancellationToken, async token =>
         {
-            var loaded = await LoadCoreAsync(module.Module, context, token, userActivation: true);
+            var loaded = await LoadCachedAsync(module.Module, context, token);
             token.ThrowIfCancellationRequested();
             if (loaded is IMptModuleLifecycle lifecycle)
             {
@@ -766,11 +764,7 @@ public sealed class InProcDotNetModuleHost : IModuleTransportRuntime, IModuleTra
         return LoadAsync(module, context, cancellationToken);
     }
 
-    public ValueTask<IMptModule> LoadAsync(MptModuleDefinition module, ModuleContext context, CancellationToken cancellationToken) =>
-        LoadCoreAsync(module, context, cancellationToken, userActivation: false);
-
-    private async ValueTask<IMptModule> LoadCoreAsync(MptModuleDefinition module, ModuleContext context,
-        CancellationToken cancellationToken, bool userActivation)
+    public async ValueTask<IMptModule> LoadAsync(MptModuleDefinition module, ModuleContext context, CancellationToken cancellationToken)
     {
         if (Volatile.Read(ref _disposeState) != 0)
         {
@@ -813,17 +807,9 @@ public sealed class InProcDotNetModuleHost : IModuleTransportRuntime, IModuleTra
                 throw new InvalidOperationException($"Module '{moduleId}' inproc entrypoint requires assembly and type.");
             }
 
-            // A locked keychain is a user decision. Health probes and the event pump
-            // must not keep constructing the plugin or retrying the system dialog.
-            if (userActivation) _awaitingAuthorization.TryRemove(moduleId, out _);
-            else if (_awaitingAuthorization.ContainsKey(moduleId)) throw new SecretInteractionRequiredException();
-            using var activation = userActivation &&
-                context.TryGetCapability<MyPowerTools.Platform.Abstractions.IInteractiveSecretStore>("secret.store", out var store)
-                ? store.BeginUserActivation(moduleId, cancellationToken) : null;
             var attempt = await CreateLoadAttemptAsync(module, context, entrypoint, cancellationToken);
             if (attempt.Failure is not null)
             {
-                if (attempt.Failure is SecretInteractionRequiredException) _awaitingAuthorization[moduleId] = 0;
                 var cleanup = await attempt.CleanupAsync(CancellationToken.None);
                 await _moduleLock.WaitAsync(CancellationToken.None);
                 try
@@ -1357,7 +1343,6 @@ public sealed class InProcDotNetModuleHost : IModuleTransportRuntime, IModuleTra
         var message = LogRouter.Redact(failure.Message);
         return failure switch
         {
-            SecretInteractionRequiredException => new SecretInteractionRequiredException(),
             OperationCanceledException when cancellationToken.IsCancellationRequested =>
                 new OperationCanceledException(message, cancellationToken),
             FileNotFoundException fileNotFound => new FileNotFoundException(message, fileNotFound.FileName),
@@ -1583,7 +1568,6 @@ public sealed class InProcDotNetModuleHost : IModuleTransportRuntime, IModuleTra
         var message = LogRouter.Redact(failure.Message);
         return failure switch
         {
-            SecretInteractionRequiredException => new SecretInteractionRequiredException(),
             InProcModuleCircuitOpenException circuit => new InProcModuleCircuitOpenException(
                 circuit.ModuleId,
                 circuit.Operation,
@@ -2070,7 +2054,7 @@ public sealed class InProcDotNetModuleHost : IModuleTransportRuntime, IModuleTra
 
     private async ValueTask RecordModuleFaultAsync(string moduleId, string operation, Exception exception, long invocationSequence)
     {
-        if (Volatile.Read(ref _disposeState) != 0 || exception is SecretInteractionRequiredException)
+        if (Volatile.Read(ref _disposeState) != 0)
         {
             return;
         }
