@@ -341,9 +341,15 @@ try {
         # Register identities before starting UserNotifications consumers.
         Register-AppBundles
         if (-not $SkipLaunchAgents) {
-            Write-LaunchAgent 'com.mypowertools.servicemanager' @(
-                $serviceManagerExecutable, '--data-root', $DataRoot,
-                '--deploy-root', (Join-Path $macRoot 'ServiceUnits')) $macRoot
+            if (Test-Path -LiteralPath (Join-Path $macRoot 'ServiceUnits/runner-hosted') -PathType Leaf) {
+                # Already validated, saved for rollback and booted out in Prepare.
+                $manager = $launchAgentStates | Where-Object Label -eq 'com.mypowertools.servicemanager'
+                if ($manager.Existed) { Remove-Item -LiteralPath $manager.Path -Force -ErrorAction Stop }
+            } else {
+                Write-LaunchAgent 'com.mypowertools.servicemanager' @(
+                    $serviceManagerExecutable, '--data-root', $DataRoot,
+                    '--deploy-root', (Join-Path $macRoot 'ServiceUnits')) $macRoot
+            }
             Write-LaunchAgent 'com.mypowertools.runner' @(
                 $runnerExecutable, '--modules', (Join-Path $macRoot 'modules'), '--data-root', $DataRoot) $macRoot
         }

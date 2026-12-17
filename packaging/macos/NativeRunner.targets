@@ -12,6 +12,8 @@
     <DefineConstants>$(DefineConstants);MPT_NATIVE_RUNNER</DefineConstants>
   </PropertyGroup>
   <ItemGroup>
+    <ProjectReference Include="../MyPowerTools.ServiceManager.Server/MyPowerTools.ServiceManager.Server.csproj" />
+    <Compile Include="$(MSBuildThisFileDirectory)RunnerServiceHost.cs" Link="RunnerServiceHost.cs" />
     <Compile Include="$(MSBuildThisFileDirectory)NativeRunnerModules.cs" Link="NativeRunnerModules.cs" />
     <Reference Include="$(MptNativeModules)/*/*.MyPowerTools.dll" />
     <Reference Include="$(MptNativeModules)/file-transfer/FileTransfer.Core.dll" />

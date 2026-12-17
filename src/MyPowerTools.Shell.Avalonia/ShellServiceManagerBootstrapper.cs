@@ -116,6 +116,8 @@ public static class ShellServiceManagerBootstrapper
     private static ProcessStartInfo? ResolveServiceManagerStartInfo()
     {
         var appRoot = ShellRunnerBootstrapper.FindApplicationRoot(AppContext.BaseDirectory);
+        if (OperatingSystem.IsMacOS() && MacHostStartup.RunnerHostsServices(appRoot))
+            return ShellRunnerBootstrapper.ResolveRunnerStartInfo(appRoot, ShellStartupOptions.FromArgs([]));
         var releaseExe = Path.Combine(appRoot, "ServiceManager", ShellRunnerBootstrapper.ExecutableName("MyPowerTools.ServiceManager"));
         if (OperatingSystem.IsMacOS())
         {

@@ -132,6 +132,8 @@ public static class ServiceManagerProcessLauncher
         string dataRoot,
         IpcEndpoint? endpoint = null)
     {
+        if (OperatingSystem.IsMacOS() && MacHostStartup.RunnerHostsServices(applicationRoot))
+            return null;
         var exePath = ResolveExecutablePath(applicationRoot);
         if (exePath is null)
         {

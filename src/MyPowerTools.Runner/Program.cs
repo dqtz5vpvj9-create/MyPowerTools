@@ -76,6 +76,12 @@ static async Task<int> RunHostAsync(string[] args)
 
     var hostControlToken = HostControlAuthTokenStore.GetOrCreateToken(runtimePaths.Root);
 
+#if MPT_NATIVE_RUNNER
+    // A catalog probe must never bind a login socket or start service units.
+    await using var services = once ? null : await RunnerServiceHost.StartAsync(
+        root, runtimePaths.Root, modulesRoot, endpointAddress);
+    using var serviceManagerClient = ServiceManagerAdminClient.ForDefaultEndpoint();
+#else
     using var serviceManagerClient = ServiceManagerAdminClient.ForDefaultEndpoint(
         cancellationToken => ServiceManagerProcessLauncher.EnsureStartedAsync(
             root,
@@ -96,6 +102,7 @@ static async Task<int> RunHostAsync(string[] args)
             }
         });
     }
+#endif
     await using var runtime = new MptHostRuntime(
 #if MPT_BUNDLED_CATALOG
         new PackageReader { CompiledManifest = BundledToolCatalog.Create },

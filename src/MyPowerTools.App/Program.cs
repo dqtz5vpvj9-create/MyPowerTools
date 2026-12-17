@@ -45,7 +45,8 @@ internal static class Program
             return 2;
         }
 
-        TryStartServiceManager(root, ResolveDataRoot(launchArguments));
+        if (!OperatingSystem.IsMacOS() || !MacHostStartup.RunnerHostsServices(root))
+            TryStartServiceManager(root, ResolveDataRoot(launchArguments));
 
         var startInfo = new ProcessStartInfo
         {

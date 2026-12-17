@@ -6,6 +6,9 @@ namespace MyPowerTools.Platform.Abstractions;
 /// <summary>Coordinate the installed Mac helpers when login restores a window before its agents.</summary>
 public static class MacHostStartup
 {
+    public static bool RunnerHostsServices(string applicationRoot) =>
+        File.Exists(Path.Combine(applicationRoot, "ServiceUnits", "runner-hosted"));
+
     public static void UseBundledUnits(ProcessStartInfo host, string applicationRoot)
     {
         var units = Path.Combine(applicationRoot, "ServiceUnits");

@@ -219,7 +219,7 @@ public static class ShellRunnerBootstrapper
         }
     }
 
-    private static ProcessStartInfo? ResolveRunnerStartInfo(string appRoot, ShellStartupOptions options)
+    internal static ProcessStartInfo? ResolveRunnerStartInfo(string appRoot, ShellStartupOptions options)
     {
         var modulesRoot = options.ModulesRoot ?? Path.Combine(appRoot, "modules");
         var dataRoot = options.DataRoot ?? HostControlAuthTokenStore.DefaultDataRoot();

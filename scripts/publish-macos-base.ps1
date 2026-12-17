@@ -562,6 +562,9 @@ Copy-DirectoryContents -Source (Join-Path $repoRoot 'schemas') -Destination (Joi
 
 $serviceUnitsRoot = Join-Path $macRoot 'ServiceUnits/units'
 New-Item -ItemType Directory -Path $serviceUnitsRoot -Force | Out-Null
+if ($NativeRunner) {
+    Set-Content -LiteralPath (Join-Path $macRoot 'ServiceUnits/runner-hosted') -Value '1' -Encoding ascii
+}
 Copy-Item -LiteralPath (Join-Path $repoRoot 'tools/remote-notifications/current-integration/src/RemoteNotifications.Service/unit-manifest.macos.json') `
     -Destination (Join-Path $serviceUnitsRoot 'remote-notifications.service.json') -Force
 

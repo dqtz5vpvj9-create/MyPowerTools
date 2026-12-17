@@ -10,6 +10,23 @@ namespace MyPowerTools.Tests;
 
 public sealed class MacHostStartupTests
 {
+    [Fact]
+    public void OnlyTheMarkedBundleDelegatesServiceManagementToRunner()
+    {
+        var root = Directory.CreateTempSubdirectory("mpt-embedded-");
+        try
+        {
+            var units = root.CreateSubdirectory("ServiceUnits");
+            units.CreateSubdirectory("units");
+            Assert.False(MacHostStartup.RunnerHostsServices(root.FullName));
+            File.WriteAllText(Path.Combine(units.FullName, "runner-hosted"), "1");
+            Assert.True(MacHostStartup.RunnerHostsServices(root.FullName));
+            if (OperatingSystem.IsMacOS())
+                Assert.Null(ServiceManagerProcessLauncher.CreateStartInfo(root.FullName, root.FullName));
+        }
+        finally { root.Delete(true); }
+    }
+
     private const string Root = "/Applications/My Power Tools.app/Contents/MacOS";
     private const string Data = "/Users/example/Library/Application Support/MyPowerTools";
 

@@ -192,6 +192,12 @@ public sealed partial class MacNativeInstaller
             var macRoot = MacInstallLogic.MacRoot(targetApp);
             foreach (var label in MacInstallLogic.AgentLabels)
             {
+                if (label == MacInstallLogic.ServiceManagerLabel &&
+                    MyPowerTools.Platform.Abstractions.MacHostStartup.RunnerHostsServices(macRoot))
+                {
+                    File.Delete(agents.Single(agent => agent.Label == label).PlistPath);
+                    continue;
+                }
                 WriteLaunchAgent(
                     layout,
                     label,
