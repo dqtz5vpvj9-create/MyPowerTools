@@ -764,6 +764,40 @@ public sealed partial class RuntimeAcceptanceTests
     }
 
     [Fact]
+    public async Task Inproc_linked_factory_is_lazy_and_never_falls_back_to_a_disk_load()
+    {
+        var package = new PackageReader().ReadPackageDirectory(Path.Combine(Root, "tests", "fixtures", "modules", "sample-dotnet"));
+        var module = package.Modules.Single();
+        var calls = 0;
+        await using var host = new InProcDotNetModuleHost
+        {
+            LinkedFactory = (definition, entry) =>
+            {
+                Assert.Same(module, definition);
+                Assert.Equal("inproc-dotnet", entry.Kind);
+                calls++;
+                return new SampleDotNetModule();
+            }
+        };
+        Assert.Equal(0, calls);
+        var loaded = await host.LoadAsync(module, CancellationToken.None);
+        Assert.Same(loaded, await host.LoadAsync(module, CancellationToken.None));
+        Assert.Equal(1, calls);
+        var result = await loaded.ExecuteCommandAsync(
+            new CommandRequest("test", "sample.dotnet.ping", new JsonObject()), CancellationToken.None);
+        Assert.True(result.Success);
+        Assert.Equal("linked", Assert.Single(host.GetProcessDiagnostics()).RestartPolicy);
+
+        await using var rejecting = new InProcDotNetModuleHost
+        {
+            LinkedFactory = (_, _) => throw new NotSupportedException("Unknown module")
+        };
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            rejecting.LoadAsync(module, CancellationToken.None).AsTask());
+        Assert.Contains("Unknown module", error.Message);
+    }
+
+    [Fact]
     public async Task Inproc_sample_module_executes_command()
     {
         _ = typeof(SampleDotNetModule).Assembly;

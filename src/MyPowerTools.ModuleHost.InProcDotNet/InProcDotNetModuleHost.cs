@@ -1311,6 +1311,10 @@ public sealed class InProcDotNetModuleHost : IModuleTransportRuntime, IModuleTra
             {
                 instance = create(module, entrypoint);
             }
+            else if (!RuntimeFeature.IsDynamicCodeSupported)
+            {
+                throw new NotSupportedException("This host requires a statically linked module factory.");
+            }
             else
             {
                 var assemblyPath = Path.GetFullPath(Path.Combine(module.Directory, entrypoint.Assembly!));
