@@ -1,13 +1,20 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.Json.Serialization;
 using SdkMptModuleEvent = MyPowerTools.Abstractions.MptModuleEvent;
 
 namespace MyPowerTools.Runtime;
 
-public sealed class ModuleEventStore
+public sealed partial class ModuleEventStore
 {
     private const int MaxEventsPerModule = 1000;
-    private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
+    // Keep the cursor map readable and history as one compact JSON record per line.
+    [JsonSourceGenerationOptions(GenerationMode = JsonSourceGenerationMode.Metadata)]
+    [JsonSerializable(typeof(Dictionary<string, ulong>), TypeInfoPropertyName = "Cursors")]
+    [JsonSerializable(typeof(ModuleEventRecord))]
+    private sealed partial class EventJson : JsonSerializerContext;
+
+    private static readonly EventJson Indented = new(new JsonSerializerOptions { WriteIndented = true });
     private readonly object _sync = new();
     private readonly string _root;
     private readonly string _cursorPath;
@@ -60,7 +67,7 @@ public sealed class ModuleEventStore
 
             return File.ReadAllLines(path)
                 .Where(line => !string.IsNullOrWhiteSpace(line))
-                .Select(line => JsonSerializer.Deserialize<ModuleEventRecord>(line))
+                .Select(line => JsonSerializer.Deserialize(line, EventJson.Default.ModuleEventRecord))
                 .Where(record => record is not null)
                 .Select(record => record!.ToEvent())
                 .ToArray();
@@ -74,7 +81,7 @@ public sealed class ModuleEventStore
             return new Dictionary<string, ulong>(StringComparer.OrdinalIgnoreCase);
         }
 
-        var values = JsonSerializer.Deserialize<Dictionary<string, ulong>>(File.ReadAllText(_cursorPath))
+        var values = JsonSerializer.Deserialize(File.ReadAllText(_cursorPath), EventJson.Default.Cursors)
             ?? new Dictionary<string, ulong>(StringComparer.OrdinalIgnoreCase);
         return new Dictionary<string, ulong>(values, StringComparer.OrdinalIgnoreCase);
     }
@@ -83,7 +90,7 @@ public sealed class ModuleEventStore
     {
         Directory.CreateDirectory(_root);
         var temp = _cursorPath + ".tmp";
-        File.WriteAllText(temp, JsonSerializer.Serialize(_cursors, JsonOptions));
+        File.WriteAllText(temp, JsonSerializer.Serialize(_cursors, Indented.Cursors));
         File.Move(temp, _cursorPath, overwrite: true);
     }
 
@@ -91,7 +98,7 @@ public sealed class ModuleEventStore
     {
         var path = HistoryPath(evt.ModuleId);
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        var line = JsonSerializer.Serialize(ModuleEventRecord.FromEvent(evt));
+        var line = JsonSerializer.Serialize(ModuleEventRecord.FromEvent(evt), EventJson.Default.ModuleEventRecord);
         File.AppendAllText(path, line + Environment.NewLine);
 
         var lines = File.ReadAllLines(path);

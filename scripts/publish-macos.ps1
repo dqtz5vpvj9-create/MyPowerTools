@@ -338,6 +338,23 @@ if (-not $SkipCodeSign) {
 if ($MemoryMode -eq 'Extreme') {
     & (Join-Path $PSScriptRoot 'verify-macos-memory-profile.ps1') -AppBundle $appBundle -Architecture $Architecture `
         -RequireNativeHelpers:($IsMacOS -and -not $SkipNativeBuild) -RequireNativeRunner:$NativeRunner
+    if ($NativeRunner) {
+        # A fresh install never reads the cursor dictionary. Exercise an upgrade
+        # on the actual native executable before allowing the local build through.
+        $state = [IO.Directory]::CreateTempSubdirectory('mpt-native-check-')
+        try {
+            $events = Join-Path $state.FullName 'state/module-events'
+            New-Item -ItemType Directory -Path $events -Force | Out-Null
+            '{"paste-image":18446744073709551614}' | Set-Content -LiteralPath (Join-Path $events 'cursors.json') -Encoding utf8NoBOM
+            $runner = Join-Path $macRoot 'Helpers/MyPowerTools Runner.app/Contents/MacOS/MyPowerTools.Runner'
+            Invoke-Native -FilePath $runner -ArgumentList @(
+                '--once', '--instance-name', $state.Name, '--data-root', $state.FullName,
+                '--default-enabled-module', 'paste-image'
+            ) -Activity 'verify native Runner against existing event cursors'
+        } finally {
+            $state.Delete($true)
+        }
+    }
     if ($IsMacOS -and -not $SkipNativeBuild) {
         $probe = Join-Path $repoRoot 'tests/macos/AndroidHostProbe/AndroidHostProbe.csproj'
         $hostExecutable = Join-Path $macRoot "modules/android-tools-suite/macos/$Architecture/MPTAndroidTools.Runtime"
