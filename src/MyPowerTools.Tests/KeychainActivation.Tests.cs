@@ -88,6 +88,9 @@ public sealed class KeychainActivationTests
             for (var i = 0; i < 5; i++) await runtime.RefreshDynamicCommandsAsync(default);
             Assert.Equal([false], counts);
             Assert.Equal("authorization-required", runtime.GetModuleDetail("probe").State);
+            runtime.StartModuleEventPump();
+            var pump = Assert.Single(runtime.HostEventsSince(0).Where(e => e.Type == "module.eventPump.started"));
+            Assert.Equal(0, pump.Payload["moduleCount"]!.GetValue<int>());
             var result = await runtime.SetModuleEnabledAsync("probe", true);
             Assert.Equal([false, true], counts);
             Assert.Equal("running", result.State);

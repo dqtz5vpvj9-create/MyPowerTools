@@ -1556,7 +1556,7 @@ public sealed partial class MptHostRuntime : IAsyncDisposable
         // The transport map is fixed for this runtime. A catalog entry without a compatible
         // entrypoint cannot acquire one by retrying; enable/catalog refresh starts eligible streams.
         if (pump is null || pump.IsCancellationRequested || module is null ||
-            !TryGetTransportRuntime(module, out _))
+            module.Status.State == "authorization-required" || !TryGetTransportRuntime(module, out _))
         {
             return;
         }
@@ -1701,7 +1701,10 @@ public sealed partial class MptHostRuntime : IAsyncDisposable
     {
         for (Exception? current = exception; current is not null; current = current.InnerException)
         {
-            if (string.Equals(current.GetType().Name, "InProcModuleCircuitOpenException", StringComparison.Ordinal))
+            // Discovery can finish after the pump has started. Wait for an explicit
+            // retry instead of waking the event loop while the keychain is locked.
+            if (current is SecretInteractionRequiredException ||
+                string.Equals(current.GetType().Name, "InProcModuleCircuitOpenException", StringComparison.Ordinal))
             {
                 return true;
             }
