@@ -72,15 +72,25 @@ public sealed class MacStatusItemTrayService : ITrayService
                 {
                     throw new InvalidOperationException("NSStatusItem returned an empty handle.");
                 }
-                _quotaCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                var statusItemHandle = _nativeHandle;
-                var quotaToken = _quotaCancellation.Token;
-                _quotaMonitorTask = Task.Run(
-                    () => MonitorCodexQuotaAsync(statusItemHandle, options.ToolTip, quotaToken),
-                    CancellationToken.None);
+                // Isolated measurement only. Paint an identical status item without
+                // starting the account query, so AppKit and quota work can be priced separately.
+                var measureTray = Environment.GetEnvironmentVariable("MPT_MEMORY_DIAGNOSTICS") == "tray-only";
+                if (measureTray)
+                {
+                    MacNative.UpdateStatusItemQuota(_nativeHandle, -1, "MyPowerTools • AppKit measurement");
+                }
+                else
+                {
+                    _quotaCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                    var statusItemHandle = _nativeHandle;
+                    var quotaToken = _quotaCancellation.Token;
+                    _quotaMonitorTask = Task.Run(
+                        () => MonitorCodexQuotaAsync(statusItemHandle, options.ToolTip, quotaToken),
+                        CancellationToken.None);
+                }
                 _state = "running";
                 return Task.FromResult(
-                    new TrayStartResult(true, _state, "Native NSStatusItem with Codex quota monitoring started."));
+                    new TrayStartResult(true, _state, measureTray ? "Tray measurement started." : "Native NSStatusItem with Codex quota monitoring started."));
             }
             catch (Exception ex)
             {

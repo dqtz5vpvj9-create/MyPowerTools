@@ -16,8 +16,9 @@ internal static class MacBackgroundMemory
     internal static void Start()
     {
 #if MPT_NATIVE_MEMORY
-        // NativeAOT module initializers run before Main configures AppContext.
-        if (OperatingSystem.IsMacOS())
+        // A forced collection reduced live bytes but did not return physical
+        // pages on the 8 GiB Mac. Run it only for an explicit heap comparison.
+        if (OperatingSystem.IsMacOS() && Environment.GetEnvironmentVariable("MPT_MEMORY_DIAGNOSTICS") == "1")
 #else
         if (OperatingSystem.IsMacOS() &&
             AppContext.TryGetSwitch("MyPowerTools.MacExtremeMemory", out var active) && active)
