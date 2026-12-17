@@ -84,6 +84,22 @@ class CpuGateTests(unittest.TestCase):
             code = gate.main()
         return code, json.loads(self.output.read_text())
 
+    def test_embedded_services_require_catalog_and_forbid_a_second_manager(self):
+        (self.units.parent / 'runner-hosted').write_text('1')
+        (self.units / 'sample.service.json').write_text(json.dumps(dict(exec='Tool', toolId='test')))
+        rows = {pid: row for pid, row in processes().items() if row['name'] != 'MyPowerTools.ServiceManager'}
+        with mock.patch.object(gate.subprocess, 'run') as probe:
+            probe.return_value = mock.Mock(returncode=0, stdout='[{"unitId":"sample.service"}]')
+            code, report = self.run_gate(before=rows)
+            self.assertEqual(0, code, report['issues'])
+            self.assertEqual(2, probe.call_count)
+            self.assertTrue(report['services_ready_after'])
+            self.assertEqual(1, self.run_gate()[0])
+            self.assertEqual(1, self.run_gate(('--required-host', 'MyPowerTools.ServiceManager'), rows)[0])
+            for output in ('[]', 'invalid', '[{"unitId":"other"}]'):
+                probe.return_value = mock.Mock(returncode=0, stdout=output)
+                self.assertEqual(1, self.run_gate(before=rows)[0])
+
     def test_snapshot_sorts_physical_memory_skips_probes_and_cannot_pass_cpu_gate(self):
         def usage(pid):
             return gate.RusageInfoV1(start_abstime=pid, physical_footprint=pid * 1048576)

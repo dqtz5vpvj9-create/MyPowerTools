@@ -127,6 +127,22 @@ def runner_ready(app):
     return probe.returncode == 0 and probe.stdout.strip() == 'running'
 
 
+def services_ready(app):
+    """The embedded service RPC must return this installation's actual unit catalog."""
+    root = app / 'Contents/MacOS'
+    expected = {path.stem for path in (root / 'ServiceUnits/units').glob('*.json')}
+    try:
+        result = subprocess.run([str(root / 'Cli/MyPowerTools.Cli'), 'service', 'list'],
+                                capture_output=True, text=True, timeout=10, check=False)
+        if result.returncode:
+            return False
+        units = json.loads(result.stdout)
+        return (isinstance(units, list) and len(units) == len(expected)
+                and {u['unitId'] for u in units} == expected)
+    except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError):
+        return False
+
+
 def show_snapshot(app, version, output):
     """A one-off physical footprint. Never launch the CLI or wake an inactive host."""
     rows = snapshot(app)
@@ -221,6 +237,8 @@ def main():
     print(f'Warm-up {args.warmup:g}s, then observe {args.duration:g}s. Leave MPT idle.', flush=True)
     time.sleep(args.warmup)
     # Both probes are outside the CPU window. The CLI is itself a bundled process.
+    embedded = (app / 'Contents/MacOS/ServiceUnits/runner-hosted').is_file()
+    services_before = services_ready(app) if embedded else None
     ready_before = runner_ready(app)
     before = snapshot(app)
     usage_errors = set()
@@ -229,7 +247,12 @@ def main():
     started = time.monotonic()
     previous, previous_time = before, started
     intervals, issues = [], set()
-    required = REQUIRED | set(args.required_host)
+    required = REQUIRED.copy()
+    if embedded:
+        required.remove('MyPowerTools.ServiceManager')
+        if any(row['name'] == 'MyPowerTools.ServiceManager' for row in before.values()):
+            issues.add('Standalone ServiceManager running alongside embedded service management.')
+    required.update(args.required_host)
     if args.shell_closed:
         required.discard('MyPowerTools.Shell.Avalonia')
         if any(row['name'] == 'MyPowerTools.Shell.Avalonia' for row in before.values()):
@@ -286,6 +309,9 @@ def main():
         previous, previous_time = after, now
     elapsed = previous_time - started
     ready_after = runner_ready(app)
+    services_after = services_ready(app) if embedded else None
+    if embedded and not (services_before and services_after):
+        issues.add('Embedded service management did not return the bundled unit catalog at both probes.')
     if not (ready_before and ready_after):
         issues.add('Runner HostControl did not answer both readiness probes.')
     cpu_percent = {pid: max(0, row['cpu_seconds'] - before[pid]['cpu_seconds']) / elapsed * 100
@@ -332,6 +358,8 @@ def main():
                   reaped_child_cpu_percent=round(child_cpu_percent, 3) if complete else None,
                   accounting_errors=sorted(usage_errors), processes=processes, intervals=intervals,
                   host_control_ready_before=ready_before, host_control_ready_after=ready_after,
+                  service_management_in_runner=embedded,
+                  services_ready_before=services_before, services_ready_after=services_after,
                   shell_closed=args.shell_closed,
                   cpu_gate_passed=not issues, issues=sorted(issues),
                   android_runtime_pids=sorted(pid for pid, row in after.items()

@@ -236,9 +236,10 @@ public sealed class App : Application
         IPlatformPack platform,
         CancellationToken cancellationToken)
     {
-        // Installed macOS hosts run as KeepAlive launchd agents, so they have to leave the GUI
-        // domain first or launchd restarts whatever the RPC shutdown below stopped.
-        if (OperatingSystem.IsMacOS())
+        // Keep the embedded supervisor reachable until it has stopped the active units.
+        var embedded = OperatingSystem.IsMacOS() && MacHostStartup.RunnerHostsServices(
+            ShellRunnerBootstrapper.FindApplicationRoot(AppContext.BaseDirectory));
+        if (OperatingSystem.IsMacOS() && !embedded)
         {
             await StopLaunchdAgentAsync(platform, LaunchdServiceManagerLabel, cancellationToken);
             await StopLaunchdAgentAsync(platform, LaunchdRunnerLabel, cancellationToken);
@@ -270,12 +271,15 @@ public sealed class App : Application
                 // Continue with ServiceManager shutdown even if a unit already exited.
             }
 
-            await services.ShutdownAsync(timeout.Token);
+            if (!embedded) await services.ShutdownAsync(timeout.Token);
         }
         catch (Exception ex)
         {
             Trace.WriteLine($"ServiceManager shutdown from the platform tray failed: {ex.Message}");
         }
+
+        if (embedded)
+            await StopLaunchdAgentAsync(platform, LaunchdRunnerLabel, cancellationToken);
 
         try
         {

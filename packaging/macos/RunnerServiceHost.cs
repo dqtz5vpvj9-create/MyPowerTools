@@ -12,17 +12,16 @@ internal sealed class RunnerServiceHost : IAsyncDisposable
     private readonly FileStream _owner;
     private readonly WebApplication _app;
     private readonly ServiceManagerEngine _engine;
-    private readonly Task _reconcile;
+    private Task _reconcile = Task.CompletedTask;
 
     private RunnerServiceHost(FileStream owner, WebApplication app, ServiceManagerEngine engine)
     {
         _owner = owner;
         _app = app;
         _engine = engine;
-        _reconcile = ReconcileAsync();
     }
 
-    public static async Task<RunnerServiceHost> StartAsync(
+    public static async Task<RunnerServiceHost> CreateAsync(
         string root, string dataRoot, string modulesRoot, string? runnerAddress)
     {
         // An isolated Runner must never unlink or take over the user's endpoint.
@@ -60,16 +59,24 @@ internal sealed class RunnerServiceHost : IAsyncDisposable
             app = builder.Build();
             app.MapGrpcService<ServiceManagerGrpcService>();
             if (File.Exists(address)) File.Delete(address);
-            await app.StartAsync();
             return new RunnerServiceHost(owner, app, engine);
         }
         catch
         {
-            owner.Dispose();
-            if (app != null) await app.DisposeAsync();
-            if (engine != null) await engine.DisposeAsync();
+            try
+            {
+                if (app != null) await app.DisposeAsync();
+                if (engine != null) await engine.DisposeAsync();
+            }
+            finally { owner.Dispose(); }
             throw;
         }
+    }
+
+    public async Task StartAsync()
+    {
+        await _app.StartAsync();
+        _reconcile = ReconcileAsync();
     }
 
     private async Task ReconcileAsync()

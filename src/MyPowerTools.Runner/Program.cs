@@ -78,7 +78,7 @@ static async Task<int> RunHostAsync(string[] args)
 
 #if MPT_NATIVE_RUNNER
     // A catalog probe must never bind a login socket or start service units.
-    await using var services = once ? null : await RunnerServiceHost.StartAsync(
+    await using var services = once ? null : await RunnerServiceHost.CreateAsync(
         root, runtimePaths.Root, modulesRoot, endpointAddress);
     using var serviceManagerClient = ServiceManagerAdminClient.ForDefaultEndpoint();
 #else
@@ -115,6 +115,11 @@ static async Task<int> RunHostAsync(string[] args)
         CreateCapabilityProviders(platformPack, serviceManagerClient),
         initialEnabledModules);
     runtime.Load(modulesRoot, developmentToolRoots);
+#if MPT_NATIVE_RUNNER
+    // Load writes the initial allowlist on a fresh install. Only then may an RPC
+    // or startup reconciliation activate units marked for autostart.
+    if (services != null) await services.StartAsync();
+#endif
     if (OperatingSystem.IsMacOS() && !once)
     {
         // An enabled module may wait for the user to respond to a native dialog.
