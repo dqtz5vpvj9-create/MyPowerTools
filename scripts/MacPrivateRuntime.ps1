@@ -91,6 +91,9 @@ function Set-MacMemoryProfile {
         $options.configProperties['System.GC.ConserveMemory'] = 9
         $options.configProperties['MyPowerTools.MacExtremeMemory'] = $true
         if ($file.Name -eq 'MyPowerTools.Runner.runtimeconfig.json') {
+            # The long-lived Runner otherwise retains profiling data and multiple
+            # code versions. Keep the startup/throughput trade-off local to this host.
+            $options.configProperties['System.Runtime.TieredCompilation'] = $false
             $options.configProperties['MyPowerTools.OwnerPipeExecutable'] = 'MPTAndroidTools.Runtime'
         }
         $json | ConvertTo-Json -Depth 30 | Set-Content -LiteralPath $file.FullName -Encoding utf8

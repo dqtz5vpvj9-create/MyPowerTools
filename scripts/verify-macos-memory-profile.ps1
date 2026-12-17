@@ -69,9 +69,14 @@ foreach ($hostPath in $hosts) {
         $properties['MyPowerTools.MacExtremeMemory'] -ne $true) {
         throw "Invalid Extreme memory profile on $hostPath."
     }
-    if ($hostPath.EndsWith('/MyPowerTools.Runner') -and
-        $properties['MyPowerTools.OwnerPipeExecutable'] -ne 'MPTAndroidTools.Runtime') {
-        throw 'Missing owner pipe configuration on Runner.'
+    if ($hostPath.EndsWith('/MyPowerTools.Runner')) {
+        if ($properties['MyPowerTools.OwnerPipeExecutable'] -ne 'MPTAndroidTools.Runtime') {
+            throw 'Missing owner pipe configuration on Runner.'
+        }
+        if ($properties['System.Runtime.TieredCompilation'] -isnot [bool] -or
+            $properties['System.Runtime.TieredCompilation']) {
+            throw 'Extreme Runner must use single-tier compilation.'
+        }
     }
     if ((Split-Path -Leaf $path) -in @('MyPowerTools.Runner', 'RemoteNotifications.Service', 'MPTAndroidTools.Runtime')) {
         $managed = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes("$path.dll"))
