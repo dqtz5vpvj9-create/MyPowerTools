@@ -2,6 +2,7 @@
 param(
     [Parameter(Mandatory)][string]$AppBundle,
     [ValidateSet('arm64', 'x64')][string]$Architecture = 'arm64',
+    [switch]$RequireNativeRunner,
     [Alias('RequireNativeManager')][switch]$RequireNativeHelpers
 )
 
@@ -43,8 +44,10 @@ $hosts = @(
 $nativeCount = 0
 foreach ($hostPath in $hosts) {
     $path = Join-Path $root $hostPath
-    if ((Split-Path -Leaf $hostPath) -in @('MyPowerTools.ServiceManager', 'MPTAndroidTools.Runtime', 'RemoteNotifications.Service') -and
-        ($RequireNativeHelpers -or ($IsMacOS -and -not (Test-Path -LiteralPath "$path.runtimeconfig.json")))) {
+    $nativeHelper = (Split-Path -Leaf $hostPath) -in @('MyPowerTools.ServiceManager', 'MPTAndroidTools.Runtime', 'RemoteNotifications.Service')
+    $runner = $hostPath.EndsWith('/MyPowerTools.Runner')
+    if (($nativeHelper -and $RequireNativeHelpers) -or ($runner -and $RequireNativeRunner) -or
+        (($nativeHelper -or $runner) -and $IsMacOS -and -not (Test-Path -LiteralPath "$path.runtimeconfig.json"))) {
         if (-not $IsMacOS -or (Test-Path -LiteralPath "$path.runtimeconfig.json") -or
             (Test-Path -LiteralPath "$path.dll") -or (Get-Item -LiteralPath $path).Length -lt 1MB) {
             throw "Missing NativeAOT host at $path."

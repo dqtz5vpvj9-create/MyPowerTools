@@ -1,0 +1,28 @@
+<Project>
+  <!-- Opt-in for a locally built Mac. The standard Runner keeps its plugin loader. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <PublishAot>true</PublishAot>
+    <ServerGarbageCollection>false</ServerGarbageCollection>
+    <IlcSingleThreaded>true</IlcSingleThreaded>
+    <OptimizationPreference>Size</OptimizationPreference>
+    <StripSymbols>true</StripSymbols>
+    <EnableRequestDelegateGenerator>true</EnableRequestDelegateGenerator>
+    <JsonSerializerIsReflectionEnabledByDefault>true</JsonSerializerIsReflectionEnabledByDefault>
+    <DefineConstants>$(DefineConstants);MPT_NATIVE_RUNNER</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="$(MSBuildThisFileDirectory)NativeRunnerModules.cs" Link="NativeRunnerModules.cs" />
+    <Reference Include="$(MptNativeModules)/*/*.MyPowerTools.dll" />
+    <Reference Include="$(MptNativeModules)/file-transfer/FileTransfer.Core.dll" />
+    <Reference Include="$(MptNativeModules)/remote-tool-gateway/RemoteToolGateway.Core.dll" />
+    <ProjectReference Include="../MyPowerTools.HostControl.Client/MyPowerTools.HostControl.Client.csproj" />
+    <!-- Keep the JSON contracts of linked .NET 8 tools, including private and anonymous types. -->
+    <TrimmerRootAssembly Include="MyPowerTools.Runner;MyPowerTools.Runtime;MyPowerTools.Packaging;MyPowerTools.Abstractions;MyPowerTools.Platform.Abstractions;MyPowerTools.Platform.Mac" />
+    <TrimmerRootAssembly Include="AdbForwarder.MyPowerTools;DoubaoAgent.MyPowerTools;FileTransfer.Core;FileTransfer.MyPowerTools;PasteImage.MyPowerTools;RemoteToolGateway.Core;RemoteToolGateway.MyPowerTools;ScreenEase.MyPowerTools;Screenshot.MyPowerTools;SmartBirdThermostat.MyPowerTools" />
+    <RdXmlFile Include="$(MSBuildThisFileDirectory)RunnerContracts.rd.xml" />
+  </ItemGroup>
+  <Target Name="CopyNativeCatalogInput" AfterTargets="Build" Condition="'$(MptCatalogCheck)' != ''">
+    <Copy SourceFiles="$(TargetPath)" DestinationFolder="$(MptCatalogCheck)" />
+  </Target>
+</Project>

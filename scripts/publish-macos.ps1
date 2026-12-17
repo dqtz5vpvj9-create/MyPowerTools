@@ -23,6 +23,7 @@ param(
     [string]$SigningKeyPath = '',
     [string]$SigningKeyBase64 = '',
     [switch]$AllowUnsigned,
+    [switch]$NativeRunner,
     [switch]$SkipNativeBuild,
     [switch]$SkipCodeSign
 )
@@ -244,7 +245,11 @@ $baseScript = Join-Path $PSScriptRoot 'publish-macos-base.ps1'
 if (-not (Test-Path -LiteralPath $baseScript -PathType Leaf)) {
     throw "Base macOS publisher is missing: $baseScript"
 }
+if ($NativeRunner -and $Channel -ne 'local') {
+    throw 'The NativeAOT Runner is currently limited to local builds.'
+}
 $baseParameters = @{
+    NativeRunner = $NativeRunner
     Architecture = $Architecture
     MemoryMode = $MemoryMode
     Configuration = $Configuration
@@ -332,7 +337,7 @@ if (-not $SkipCodeSign) {
 
 if ($MemoryMode -eq 'Extreme') {
     & (Join-Path $PSScriptRoot 'verify-macos-memory-profile.ps1') -AppBundle $appBundle -Architecture $Architecture `
-        -RequireNativeHelpers:($IsMacOS -and -not $SkipNativeBuild)
+        -RequireNativeHelpers:($IsMacOS -and -not $SkipNativeBuild) -RequireNativeRunner:$NativeRunner
     if ($IsMacOS -and -not $SkipNativeBuild) {
         $probe = Join-Path $repoRoot 'tests/macos/AndroidHostProbe/AndroidHostProbe.csproj'
         $hostExecutable = Join-Path $macRoot "modules/android-tools-suite/macos/$Architecture/MPTAndroidTools.Runtime"

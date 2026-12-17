@@ -23,6 +23,10 @@ namespace MyPowerTools.ModuleHost.InProcDotNet;
 
 public sealed class InProcDotNetModuleHost : IModuleTransportRuntime, IModuleTransportDiagnosticsProvider, IAsyncDisposable
 {
+    // An ahead-of-time host can supply linked constructors. Never fall through to
+    // a disk load when a bundled factory rejects an unknown module.
+    public Func<MptModuleDefinition, MptEntrypointManifest, IMptModule>? LinkedFactory { get; init; }
+
     private const int CircuitBreakerFaultThreshold = 3;
 
     private static readonly string[] SharedAssemblies =
@@ -1023,6 +1027,8 @@ public sealed class InProcDotNetModuleHost : IModuleTransportRuntime, IModuleTra
                         ? "Development-only instance loaded from the default AppDomain. Collectible AssemblyLoadContext isolation is unavailable for this module."
                         : fault is not null
                         ? $"Soft/in-process isolation: {fault.ConsecutiveFaults}/{CircuitBreakerFaultThreshold} consecutive {fault.OperationFamily} fault(s). Last error: {fault.LastError}"
+                        : session.IsLinked
+                        ? "Statically linked module. Stopping releases the instance and retains the host code."
                         : "Soft/in-process isolation in a collectible AssemblyLoadContext; this module still shares the Runner process fault domain.";
                     return new RuntimeProcessDiagnostics(
                         Kind,
@@ -1032,7 +1038,7 @@ public sealed class InProcDotNetModuleHost : IModuleTransportRuntime, IModuleTra
                         session.LoadContextName,
                         1,
                         0,
-                        session.IsUnisolatedDevelopment ? "development-unisolated" : "soft-in-process",
+                        session.IsUnisolatedDevelopment ? "development-unisolated" : session.IsLinked ? "linked" : "soft-in-process",
                         message,
                         session.LoadedAt,
                         [session.ModuleId]);
@@ -1288,7 +1294,7 @@ public sealed class InProcDotNetModuleHost : IModuleTransportRuntime, IModuleTra
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static async ValueTask<InProcLoadAttempt> CreateLoadAttemptAsync(
+    private async ValueTask<InProcLoadAttempt> CreateLoadAttemptAsync(
         MptModuleDefinition module,
         ModuleContext context,
         MptEntrypointManifest entrypoint,
@@ -1300,14 +1306,20 @@ public sealed class InProcDotNetModuleHost : IModuleTransportRuntime, IModuleTra
         InProcModuleSession? session = null;
         try
         {
-            var assemblyPath = Path.GetFullPath(Path.Combine(module.Directory, entrypoint.Assembly!));
-            var assembly = File.Exists(assemblyPath)
-                ? LoadIsolatedAssembly(module, context, entrypoint, assemblyPath, out loadContext)
-                : ResolveAlreadyLoadedIfAllowed(module, entrypoint.Assembly!);
-            var type = assembly.GetType(entrypoint.Type!, throwOnError: true)!;
-            if (Activator.CreateInstance(type) is not IMptModule instance)
+            IMptModule instance;
+            if (LinkedFactory is { } create)
             {
-                throw new InvalidCastException($"{entrypoint.Type} does not implement {nameof(IMptModule)}.");
+                instance = create(module, entrypoint);
+            }
+            else
+            {
+                var assemblyPath = Path.GetFullPath(Path.Combine(module.Directory, entrypoint.Assembly!));
+                var assembly = File.Exists(assemblyPath)
+                    ? LoadIsolatedAssembly(module, context, entrypoint, assemblyPath, out loadContext)
+                    : ResolveAlreadyLoadedIfAllowed(module, entrypoint.Assembly!);
+                var type = assembly.GetType(entrypoint.Type!, throwOnError: true)!;
+                instance = Activator.CreateInstance(type) as IMptModule
+                    ?? throw new InvalidCastException($"{entrypoint.Type} does not implement {nameof(IMptModule)}.");
             }
 
             session = new InProcModuleSession(
@@ -1316,7 +1328,7 @@ public sealed class InProcDotNetModuleHost : IModuleTransportRuntime, IModuleTra
                 moduleId,
                 poolKey,
                 DateTimeOffset.UtcNow,
-                isUnisolatedDevelopment: loadContext is null);
+                isUnisolatedDevelopment: loadContext is null && LinkedFactory is null);
             loadContext = null;
             var initialized = await instance.InitializeAsync(context, cancellationToken);
             if (!initialized.Ok)
@@ -2906,7 +2918,7 @@ internal sealed class InProcModuleSession
         ModuleId = moduleId;
         PoolKey = poolKey;
         LoadedAt = loadedAt;
-        LoadContextName = loadContext?.Name ?? "default-appdomain";
+        LoadContextName = loadContext?.Name ?? (isUnisolatedDevelopment ? "default-appdomain" : "linked");
         IsUnisolatedDevelopment = isUnisolatedDevelopment;
     }
 
@@ -2915,6 +2927,7 @@ internal sealed class InProcModuleSession
     public DateTimeOffset LoadedAt { get; }
     public string LoadContextName { get; }
     public bool IsUnisolatedDevelopment { get; }
+    public bool IsLinked => _loadContextReference is null && !IsUnisolatedDevelopment;
 
     public void CacheCommandTimeouts(IReadOnlyList<MptCommandDescriptor> commands)
     {
@@ -3077,6 +3090,12 @@ internal sealed class InProcModuleSession
                 "pending-runner-restart",
                 $"InProc module '{ModuleId}' did not complete cleanup; restart Runner before loading it again. {cleanupMessage}",
                 LoadContextName);
+        }
+
+        if (IsLinked)
+        {
+            return new InProcUnloadResult(ModuleId, PoolKey, true, "linked-stopped",
+                $"Linked instance '{ModuleId}' stopped cleanly. {cleanupMessage}", LoadContextName);
         }
 
         if (IsUnisolatedDevelopment)

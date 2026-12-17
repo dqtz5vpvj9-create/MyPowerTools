@@ -15,6 +15,10 @@ using MyPowerTools.Runner;
 using MyPowerTools.Runtime;
 using MyPowerTools.ServiceManager.Client;
 
+#if MPT_NATIVE_RUNNER
+AppContext.SetSwitch("MyPowerTools.MacExtremeMemory", true);
+AppContext.SetData("MyPowerTools.OwnerPipeExecutable", "MPTAndroidTools.Runtime");
+#endif
 var host = RunHostAsync(args);
 if (MacRunnerTray.Enabled && !args.Contains("--once", StringComparer.OrdinalIgnoreCase) &&
     !args.Contains("--no-tray", StringComparer.OrdinalIgnoreCase))
@@ -354,7 +358,11 @@ static IModuleTransportRuntime[] CreateTransportRuntimes()
 {
     return
     [
+#if MPT_NATIVE_RUNNER
+        new InProcDotNetModuleHost { LinkedFactory = NativeRunnerModules.Create },
+#else
         new InProcDotNetModuleHost(),
+#endif
         new GrpcIpcModuleRuntime(),
         new StdioCompatModuleHost()
     ];

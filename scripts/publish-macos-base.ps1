@@ -8,12 +8,16 @@ param(
     [string]$MemoryMode = 'Standard',
     [string]$OutputRoot = '',
     [string]$CodeSignIdentity = '-',
+    [switch]$NativeRunner,
     [switch]$SkipNativeBuild,
     [switch]$SkipCodeSign,
     [switch]$SkipArchive
 )
 
 $ErrorActionPreference = 'Stop'
+if ($NativeRunner -and (-not $IsMacOS -or $SkipNativeBuild -or $MemoryMode -ne 'Extreme')) {
+    throw 'NativeRunner requires an Extreme build on macOS with native helpers.'
+}
 . (Join-Path $PSScriptRoot 'MacPrivateRuntime.ps1')
 $repoRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $artifactsRoot = [System.IO.Path]::GetFullPath((Join-Path $repoRoot 'artifacts'))
@@ -388,7 +392,10 @@ foreach ($entry in $projects.GetEnumerator()) {
     )
     $buildNativeManager = $nativeHelpers -and $entry.Key -eq 'ServiceManager'
     $buildNativeWorker = $nativeHelpers -and $entry.Key -eq 'RemoteNotificationsService'
-    if ($buildNativeManager) {
+    $buildNativeRunner = $NativeRunner -and $entry.Key -eq 'Runner'
+    if ($buildNativeRunner) {
+        $publishArguments += @('--self-contained', 'true', "-p:MptNativeModules=$catalogRoot", "-p:MptCatalogCheck=$stageRoot/CatalogCheck")
+    } elseif ($buildNativeManager) {
         $publishArguments += @('--self-contained', 'true', '-p:MptMacNativeManager=true')
     } elseif ($buildNativeWorker) {
         $publishArguments += @('--self-contained', 'true',
@@ -396,7 +403,7 @@ foreach ($entry in $projects.GetEnumerator()) {
     } else {
         $publishArguments += Get-MacPublishArguments @macProfile -ExecutableDirectory $executableDirectory
     }
-    if ($MemoryMode -eq 'Extreme' -and -not $buildNativeWorker -and $entry.Key -in @('Runner', 'RemoteNotificationsService')) {
+    if ($MemoryMode -eq 'Extreme' -and -not ($buildNativeWorker -or $buildNativeRunner) -and $entry.Key -in @('Runner', 'RemoteNotificationsService')) {
         $publishArguments += "-p:CustomAfterMicrosoftCommonTargets=$repoRoot/packaging/macos/OwnedSidecar.targets"
     }
     if ($MemoryMode -eq 'Standard' -and ($entry.Key -eq 'App' -or $entry.Key -eq 'RemoteNotificationsService')) {
@@ -411,12 +418,17 @@ foreach ($entry in $projects.GetEnumerator()) {
     Write-Host "PUBLISH $($entry.Key): dotnet $($publishArguments -join ' ')"
     Invoke-Native -FilePath 'dotnet' -ArgumentList $publishArguments -Activity "dotnet publish $($entry.Key)"
     if ($MemoryMode -eq 'Extreme' -and $entry.Key -eq 'Runner') {
+        $catalogAssembly = Join-Path $publishPath 'MyPowerTools.Runner.dll'
+        if ($buildNativeRunner) {
+            # Validate the managed input to ILC. The installed bundle ships the native executable alone.
+            $catalogAssembly = Join-Path $stageRoot 'CatalogCheck/MyPowerTools.Runner.dll'
+        }
         Invoke-Native -FilePath 'dotnet' -ArgumentList @(
             'run', '--project', $catalogProject, '--configuration', $Configuration, '--no-build',
-            '--', $catalogRoot, 'verify', (Join-Path $publishPath 'MyPowerTools.Runner.dll')
+            '--', $catalogRoot, 'verify', $catalogAssembly
         ) -Activity 'verify compiled catalog against signed manifests'
     }
-    if (-not ($buildNativeManager -or $buildNativeWorker)) {
+    if (-not ($buildNativeManager -or $buildNativeWorker -or $buildNativeRunner)) {
         Set-MacMemoryProfile -Directory $publishPath -Mode $MemoryMode
     }
 }
@@ -453,7 +465,7 @@ Copy-DirectoryContents -Source (Join-Path $stageRoot 'App') -Destination $macRoo
 
 foreach ($helper in $macHelpers) {
     $helperContents = Join-Path (Get-HelperBundleRoot -Helper $helper) 'Contents'
-    if ($nativeHelpers -and $helper.Key -in @('ServiceManager', 'RemoteNotificationsService')) {
+    if (($nativeHelpers -and $helper.Key -in @('ServiceManager', 'RemoteNotificationsService')) -or ($NativeRunner -and $helper.Key -eq 'Runner')) {
         # Leave symbols and SDK build metadata in the staging directory.
         $target = Join-Path $helperContents 'MacOS'
         New-Item -ItemType Directory -Path $target -Force | Out-Null

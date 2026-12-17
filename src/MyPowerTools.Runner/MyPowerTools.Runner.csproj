@@ -9,6 +9,8 @@
     <ServerGarbageCollection Condition="('$(RuntimeIdentifier)' == '' And $([MSBuild]::IsOSPlatform('OSX'))) Or $([System.String]::Copy('$(RuntimeIdentifier)').StartsWith('osx-'))">false</ServerGarbageCollection>
   </PropertyGroup>
 
+  <Import Project="../../packaging/macos/NativeRunner.targets" Condition="'$(MptNativeModules)' != ''" />
+
   <PropertyGroup Condition="'$(MptBundledCatalog)' != ''">
     <DefineConstants>$(DefineConstants);MPT_BUNDLED_CATALOG</DefineConstants>
   </PropertyGroup>
