@@ -2056,7 +2056,7 @@ public sealed partial class MptHostRuntime : IAsyncDisposable
     {
         return new Sdk.ModuleStatusSnapshot(
             module.Module.Manifest.Id,
-            "degraded",
+            message == SecretInteractionRequiredException.Description ? "authorization-required" : "degraded",
             message,
             DateTimeOffset.UtcNow,
             [

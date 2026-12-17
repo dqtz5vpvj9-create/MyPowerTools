@@ -1160,8 +1160,11 @@ static NSDictionary *MptKeychainQuery(NSString *service, NSString *account) {
 
 int mpt_keychain_save(const char *service, const char *account, const char *value) {
     NSMutableDictionary *query = [MptKeychainQuery(MptString(service), MptString(account)) mutableCopy];
-    SecItemDelete((__bridge CFDictionaryRef)query);
-    query[(__bridge id)kSecValueData] = [MptString(value) dataUsingEncoding:NSUTF8StringEncoding];
+    NSData *data = [MptString(value) dataUsingEncoding:NSUTF8StringEncoding];
+    NSDictionary *changes = @{ (__bridge id)kSecValueData: data };
+    OSStatus status = SecItemUpdate((__bridge CFDictionaryRef)query, (__bridge CFDictionaryRef)changes);
+    if (status != errSecItemNotFound) return (int)status;
+    query[(__bridge id)kSecValueData] = data;
     query[(__bridge id)kSecAttrAccessible] = (__bridge id)kSecAttrAccessibleAfterFirstUnlock;
     return (int)SecItemAdd((__bridge CFDictionaryRef)query, nullptr);
 }

@@ -205,7 +205,12 @@ public static partial class ShellPageViewModelFactory
                     new AsyncRelayCommand(() => showDetails?.Invoke(module.ModuleId) ?? Task.CompletedTask),
                     new AsyncRelayCommand(() => showSettings?.Invoke(module.ModuleId) ?? Task.CompletedTask),
                     new AsyncRelayCommand(() => showLogs?.Invoke(module.ModuleId) ?? Task.CompletedTask),
-                    new AsyncRelayCommand(() => setModuleEnabled?.Invoke(module.ModuleId, !module.Enabled) ?? Task.CompletedTask));
+                    new AsyncRelayCommand(() => setModuleEnabled?.Invoke(module.ModuleId, !module.Enabled) ?? Task.CompletedTask))
+                {
+                    AuthorizeCommand = module.Enabled && module.State == "authorization-required" && setModuleEnabled is not null
+                        ? new AsyncRelayCommand(() => setModuleEnabled(module.ModuleId, true))
+                        : null
+                };
             }).ToArray();
 
         return new ModulesViewModel(modules);

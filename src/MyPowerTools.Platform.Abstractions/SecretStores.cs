@@ -2,6 +2,17 @@ using System.Collections.Concurrent;
 
 namespace MyPowerTools.Platform.Abstractions;
 
+/// <summary>Only a user-initiated activation may ask for access to protected storage.</summary>
+public interface IInteractiveSecretStore : ISecretStore
+{
+    IDisposable BeginUserActivation(string moduleId, CancellationToken cancellationToken);
+}
+
+public sealed class SecretInteractionRequiredException() : InvalidOperationException(Description)
+{
+    public const string Description = "后台访问钥匙串需要授权，组件已暂停。请在组件管理中选择“授权并重试”。";
+}
+
 public sealed class InMemorySecretStore : ISecretStore
 {
     private readonly ConcurrentDictionary<string, string> _values = new(StringComparer.OrdinalIgnoreCase);

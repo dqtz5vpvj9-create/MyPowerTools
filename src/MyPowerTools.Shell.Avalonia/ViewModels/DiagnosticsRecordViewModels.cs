@@ -24,7 +24,11 @@ public sealed record ModuleSummaryItemViewModel(
     ICommand DetailsCommand,
     ICommand SettingsCommand,
     ICommand LogsCommand,
-    ICommand ToggleEnabledCommand);
+    ICommand ToggleEnabledCommand)
+{
+    public ICommand? AuthorizeCommand { get; init; }
+    public bool CanAuthorize => AuthorizeCommand is not null;
+}
 
 public sealed record PackageSummaryViewModel(
     string PackageId,

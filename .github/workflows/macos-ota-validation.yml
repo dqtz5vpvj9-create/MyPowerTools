@@ -104,7 +104,7 @@ jobs:
         run: >-
           dotnet test src/MyPowerTools.Tests/MyPowerTools.Tests.csproj
           --configuration Debug
-          --filter "FullyQualifiedName~MacHostStartupTests|FullyQualifiedName~MacUnitArgumentsTests|FullyQualifiedName~MacOtaCompletionTests|FullyQualifiedName~MacReleaseSyncTests|FullyQualifiedName~OtaFeedLayoutTests|FullyQualifiedName~OtaUpdaterLocatorTests|FullyQualifiedName~MacOtaApplyScriptTests|FullyQualifiedName~MacInstallerAppTests|FullyQualifiedName~MacWindowMemoryTests|FullyQualifiedName~MacBackgroundMemoryTests|FullyQualifiedName~ModuleHealthIsolationTests|FullyQualifiedName~ShellResidentLifecycleTests"
+          --filter "FullyQualifiedName~KeychainActivationTests|FullyQualifiedName~MacHostStartupTests|FullyQualifiedName~MacUnitArgumentsTests|FullyQualifiedName~MacOtaCompletionTests|FullyQualifiedName~MacReleaseSyncTests|FullyQualifiedName~OtaFeedLayoutTests|FullyQualifiedName~OtaUpdaterLocatorTests|FullyQualifiedName~MacOtaApplyScriptTests|FullyQualifiedName~MacInstallerAppTests|FullyQualifiedName~MacWindowMemoryTests|FullyQualifiedName~MacBackgroundMemoryTests|FullyQualifiedName~ModuleHealthIsolationTests|FullyQualifiedName~ShellResidentLifecycleTests"
 
       - name: Publish signed macOS OTA candidate
         shell: pwsh
