@@ -260,6 +260,118 @@ $standaloneModules = @(
     }
 )
 $nativeHelpers = $IsMacOS -and -not $SkipNativeBuild -and $MemoryMode -eq 'Extreme'
+
+# Stage the signed packages first so the Extreme host can compile their final manifests.
+$moduleStage = Join-Path $repoRoot 'tools/remote-notifications/artifacts/macos-package'
+$toolBuildScript = Join-Path $repoRoot 'tools/remote-notifications/build.ps1'
+& $toolBuildScript -MyPowerToolsRepoRoot $repoRoot -Configuration $Configuration -RuntimeIdentifier $runtimeIdentifier -OutputRoot $moduleStage
+if ($LASTEXITCODE -ne 0) {
+    throw "Remote Notifications module build failed with exit code $LASTEXITCODE"
+}
+
+if ($MemoryMode -eq 'Extreme') {
+    # Keep the standalone package intact. Compile the app's shared module
+    # host natively on macOS and use the private frameworks for cross-builds.
+    $relativeHost = "macos/$Architecture"
+    $hostDestination = Join-Path $macRoot "modules/android-tools-suite/$relativeHost"
+    $androidStage = Join-Path $stageRoot 'AndroidRuntime'
+    $androidProject = Join-Path $repoRoot 'tools/remote-notifications/current-integration/src/AndroidTools.Runtime/AndroidTools.Runtime.csproj'
+    $androidArguments = @(
+        'publish', $androidProject, '--configuration', $Configuration, '--runtime', $runtimeIdentifier,
+        "-p:RuntimeIdentifiers=$runtimeIdentifier", "-p:MyPowerToolsRepoRoot=$repoRoot",
+        "-p:CustomAfterMicrosoftCommonTargets=$repoRoot/packaging/macos/OwnedSidecar.targets",
+        '-p:MptOwnedSidecar=MPTAndroidTools.Runtime',
+        '--output', $androidStage, '-p:DebugType=None', '-p:DebugSymbols=false'
+    )
+    if ($nativeHelpers) {
+        $androidArguments += @('--self-contained', 'true',
+            "-p:BeforeTargetFrameworkInferenceTargets=$repoRoot/packaging/macos/NativeAndroidHost.targets")
+    } else {
+        $androidArguments += Get-MacPublishArguments @macProfile -ExecutableDirectory $hostDestination
+    }
+    Invoke-Native -FilePath 'dotnet' -ArgumentList $androidArguments -Activity 'publish macOS Android Tools host'
+    if (-not $nativeHelpers) { Set-MacMemoryProfile -Directory $androidStage -Mode $MemoryMode }
+    $packagedHost = (Resolve-Path -LiteralPath (Join-Path $moduleStage $relativeHost)).ProviderPath
+    $stagePrefix = [IO.Path]::GetFullPath($moduleStage) + [IO.Path]::DirectorySeparatorChar
+    if (-not $packagedHost.StartsWith($stagePrefix, [StringComparison]::Ordinal)) { throw 'Unexpected module stage.' }
+    Remove-Item -LiteralPath $packagedHost -Recurse -Force
+    if ($nativeHelpers) {
+        New-Item -ItemType Directory -Path $packagedHost -Force | Out-Null
+        Copy-Item -LiteralPath (Join-Path $androidStage 'MPTAndroidTools.Runtime') -Destination $packagedHost
+    } else {
+        Copy-DirectoryContents -Source $androidStage -Destination $packagedHost
+    }
+}
+
+$surfaceProject = Join-Path $repoRoot 'tools/remote-notifications/current-integration/src/RemoteNotifications.Surface/RemoteNotifications.Surface.csproj'
+Invoke-Native -FilePath 'dotnet' -ArgumentList @(
+    'build', $surfaceProject,
+    '--configuration', $Configuration,
+    '-p:DebugType=None',
+    '-p:DebugSymbols=false'
+) -Activity 'Remote Notifications Surface build'
+$surfaceSource = Join-Path (Split-Path -Parent $surfaceProject) "bin/$Configuration/net8.0"
+$surfaceDestination = Join-Path $moduleStage 'modules/notifications/ui/surface'
+New-Item -ItemType Directory -Path $surfaceDestination -Force | Out-Null
+foreach ($pattern in @('*.dll', '*.deps.json')) {
+    Get-ChildItem -LiteralPath $surfaceSource -Filter $pattern -File |
+        Copy-Item -Destination $surfaceDestination -Force
+}
+# The shared Android Tools package also declares Remote Commands. Its Surface must ship
+# alongside Notifications or the catalog advertises a tool that cannot be opened.
+$remoteCommandsSurface = Join-Path $stageRoot 'Surfaces/remote-commands'
+Invoke-Native -FilePath 'dotnet' -ArgumentList @(
+    'build', (Join-Path $repoRoot 'tools/remote-commands/current-integration/src/RemoteCommands.Surface/RemoteCommands.Surface.csproj'),
+    '--configuration', $Configuration, '--output', $remoteCommandsSurface,
+    '-p:DebugType=None', '-p:DebugSymbols=false'
+) -Activity 'Remote Commands Surface build'
+$remoteCommandsDestination = Join-Path $moduleStage 'modules/remote-commands/ui/surface'
+New-Item -ItemType Directory -Path $remoteCommandsDestination -Force | Out-Null
+foreach ($pattern in @('*.dll', '*.deps.json')) {
+    Get-ChildItem -LiteralPath $remoteCommandsSurface -Filter $pattern -File |
+        Copy-Item -Destination $remoteCommandsDestination -Force
+}
+$cliProject = Join-Path $repoRoot 'src/MyPowerTools.Cli/MyPowerTools.Cli.csproj'
+Invoke-Native -FilePath 'dotnet' -ArgumentList @(
+    'run', '--project', $cliProject,
+    '--configuration', $Configuration,
+    '--', 'package', 'sign-local', $moduleStage
+) -Activity 'sign macOS Remote Notifications module package'
+Copy-DirectoryContents -Source $moduleStage -Destination (Join-Path $macRoot 'modules/android-tools-suite')
+foreach ($standaloneModule in $standaloneModules) {
+    Build-StandaloneModule -Definition $standaloneModule -CliProject $cliProject
+}
+foreach ($toolId in @('file-transfer', 'remote-tool-gateway')) {
+    $toolBuild = Join-Path $repoRoot "tools/$toolId/build.ps1"
+    $toolBuildParameters = @{ MyPowerToolsRepoRoot = $repoRoot; Configuration = $Configuration }
+    if ($toolId -eq 'file-transfer') { $toolBuildParameters.NoMirror = $true }
+    & $toolBuild @toolBuildParameters
+    if ($LASTEXITCODE -ne 0) {
+        throw "$toolId module build failed with exit code $LASTEXITCODE"
+    }
+    $toolStage = Join-Path $repoRoot "tools/$toolId/artifacts/package"
+    # Release hygiene matches the standalone modules above: no debug symbols ship.
+    foreach ($symbolFile in Get-ChildItem -LiteralPath $toolStage -Recurse -Filter '*.pdb' -File) {
+        Remove-Item -LiteralPath $symbolFile.FullName -Force
+    }
+    Invoke-Native -FilePath 'dotnet' -ArgumentList @(
+        'run', '--project', $cliProject,
+        '--configuration', $Configuration,
+        '--', 'package', 'sign-local', $toolStage
+    ) -Activity "sign macOS $toolId module package"
+    Copy-DirectoryContents -Source $toolStage -Destination (Join-Path $macRoot "modules/$toolId")
+}
+
+if ($MemoryMode -eq 'Extreme') {
+    $catalogSource = Join-Path $stageRoot 'BundledToolCatalog.g.cs'
+    $catalogProject = Join-Path $repoRoot 'scripts/compile-tool-catalog/CompileToolCatalog.csproj'
+    $catalogRoot = Join-Path $macRoot 'modules'
+    Invoke-Native -FilePath 'dotnet' -ArgumentList @(
+        'run', '--project', $catalogProject, '--configuration', $Configuration,
+        '--', $catalogRoot, 'generate', $catalogSource
+    ) -Activity 'compile bundled tool catalog'
+}
+
 foreach ($entry in $projects.GetEnumerator()) {
     $projectPath = Join-Path $repoRoot $entry.Value
     $publishPath = Join-Path $stageRoot $entry.Key
@@ -293,8 +405,17 @@ foreach ($entry in $projects.GetEnumerator()) {
         # apphost + DLL layout so signing succeeds.
         $publishArguments += '-p:PublishSingleFile=false'
     }
+    if ($MemoryMode -eq 'Extreme' -and $entry.Key -eq 'Runner') {
+        $publishArguments += "-p:MptBundledCatalog=$catalogSource"
+    }
     Write-Host "PUBLISH $($entry.Key): dotnet $($publishArguments -join ' ')"
     Invoke-Native -FilePath 'dotnet' -ArgumentList $publishArguments -Activity "dotnet publish $($entry.Key)"
+    if ($MemoryMode -eq 'Extreme' -and $entry.Key -eq 'Runner') {
+        Invoke-Native -FilePath 'dotnet' -ArgumentList @(
+            'run', '--project', $catalogProject, '--configuration', $Configuration, '--no-build',
+            '--', $catalogRoot, 'verify', (Join-Path $publishPath 'MyPowerTools.Runner.dll')
+        ) -Activity 'verify compiled catalog against signed manifests'
+    }
     if (-not ($buildNativeManager -or $buildNativeWorker)) {
         Set-MacMemoryProfile -Directory $publishPath -Mode $MemoryMode
     }
@@ -425,105 +546,6 @@ if ($IsMacOS) {
     }
 }
 
-$moduleStage = Join-Path $repoRoot 'tools/remote-notifications/artifacts/macos-package'
-$toolBuildScript = Join-Path $repoRoot 'tools/remote-notifications/build.ps1'
-& $toolBuildScript -MyPowerToolsRepoRoot $repoRoot -Configuration $Configuration -RuntimeIdentifier $runtimeIdentifier -OutputRoot $moduleStage
-if ($LASTEXITCODE -ne 0) {
-    throw "Remote Notifications module build failed with exit code $LASTEXITCODE"
-}
-
-if ($MemoryMode -eq 'Extreme') {
-    # Keep the standalone package intact. Compile the app's shared module
-    # host natively on macOS and use the private frameworks for cross-builds.
-    $relativeHost = "macos/$Architecture"
-    $hostDestination = Join-Path $macRoot "modules/android-tools-suite/$relativeHost"
-    $androidStage = Join-Path $stageRoot 'AndroidRuntime'
-    $androidProject = Join-Path $repoRoot 'tools/remote-notifications/current-integration/src/AndroidTools.Runtime/AndroidTools.Runtime.csproj'
-    $androidArguments = @(
-        'publish', $androidProject, '--configuration', $Configuration, '--runtime', $runtimeIdentifier,
-        "-p:RuntimeIdentifiers=$runtimeIdentifier", "-p:MyPowerToolsRepoRoot=$repoRoot",
-        "-p:CustomAfterMicrosoftCommonTargets=$repoRoot/packaging/macos/OwnedSidecar.targets",
-        '-p:MptOwnedSidecar=MPTAndroidTools.Runtime',
-        '--output', $androidStage, '-p:DebugType=None', '-p:DebugSymbols=false'
-    )
-    if ($nativeHelpers) {
-        $androidArguments += @('--self-contained', 'true',
-            "-p:BeforeTargetFrameworkInferenceTargets=$repoRoot/packaging/macos/NativeAndroidHost.targets")
-    } else {
-        $androidArguments += Get-MacPublishArguments @macProfile -ExecutableDirectory $hostDestination
-    }
-    Invoke-Native -FilePath 'dotnet' -ArgumentList $androidArguments -Activity 'publish macOS Android Tools host'
-    if (-not $nativeHelpers) { Set-MacMemoryProfile -Directory $androidStage -Mode $MemoryMode }
-    $packagedHost = (Resolve-Path -LiteralPath (Join-Path $moduleStage $relativeHost)).ProviderPath
-    $stagePrefix = [IO.Path]::GetFullPath($moduleStage) + [IO.Path]::DirectorySeparatorChar
-    if (-not $packagedHost.StartsWith($stagePrefix, [StringComparison]::Ordinal)) { throw 'Unexpected module stage.' }
-    Remove-Item -LiteralPath $packagedHost -Recurse -Force
-    if ($nativeHelpers) {
-        New-Item -ItemType Directory -Path $packagedHost -Force | Out-Null
-        Copy-Item -LiteralPath (Join-Path $androidStage 'MPTAndroidTools.Runtime') -Destination $packagedHost
-    } else {
-        Copy-DirectoryContents -Source $androidStage -Destination $packagedHost
-    }
-}
-
-$surfaceProject = Join-Path $repoRoot 'tools/remote-notifications/current-integration/src/RemoteNotifications.Surface/RemoteNotifications.Surface.csproj'
-Invoke-Native -FilePath 'dotnet' -ArgumentList @(
-    'build', $surfaceProject,
-    '--configuration', $Configuration,
-    '-p:DebugType=None',
-    '-p:DebugSymbols=false'
-) -Activity 'Remote Notifications Surface build'
-$surfaceSource = Join-Path (Split-Path -Parent $surfaceProject) "bin/$Configuration/net8.0"
-$surfaceDestination = Join-Path $moduleStage 'modules/notifications/ui/surface'
-New-Item -ItemType Directory -Path $surfaceDestination -Force | Out-Null
-foreach ($pattern in @('*.dll', '*.deps.json')) {
-    Get-ChildItem -LiteralPath $surfaceSource -Filter $pattern -File |
-        Copy-Item -Destination $surfaceDestination -Force
-}
-# The shared Android Tools package also declares Remote Commands. Its Surface must ship
-# alongside Notifications or the catalog advertises a tool that cannot be opened.
-$remoteCommandsSurface = Join-Path $stageRoot 'Surfaces/remote-commands'
-Invoke-Native -FilePath 'dotnet' -ArgumentList @(
-    'build', (Join-Path $repoRoot 'tools/remote-commands/current-integration/src/RemoteCommands.Surface/RemoteCommands.Surface.csproj'),
-    '--configuration', $Configuration, '--output', $remoteCommandsSurface,
-    '-p:DebugType=None', '-p:DebugSymbols=false'
-) -Activity 'Remote Commands Surface build'
-$remoteCommandsDestination = Join-Path $moduleStage 'modules/remote-commands/ui/surface'
-New-Item -ItemType Directory -Path $remoteCommandsDestination -Force | Out-Null
-foreach ($pattern in @('*.dll', '*.deps.json')) {
-    Get-ChildItem -LiteralPath $remoteCommandsSurface -Filter $pattern -File |
-        Copy-Item -Destination $remoteCommandsDestination -Force
-}
-$cliProject = Join-Path $repoRoot 'src/MyPowerTools.Cli/MyPowerTools.Cli.csproj'
-Invoke-Native -FilePath 'dotnet' -ArgumentList @(
-    'run', '--project', $cliProject,
-    '--configuration', $Configuration,
-    '--', 'package', 'sign-local', $moduleStage
-) -Activity 'sign macOS Remote Notifications module package'
-Copy-DirectoryContents -Source $moduleStage -Destination (Join-Path $macRoot 'modules/android-tools-suite')
-foreach ($standaloneModule in $standaloneModules) {
-    Build-StandaloneModule -Definition $standaloneModule -CliProject $cliProject
-}
-foreach ($toolId in @('file-transfer', 'remote-tool-gateway')) {
-    $toolBuild = Join-Path $repoRoot "tools/$toolId/build.ps1"
-    $toolBuildParameters = @{ MyPowerToolsRepoRoot = $repoRoot; Configuration = $Configuration }
-    if ($toolId -eq 'file-transfer') { $toolBuildParameters.NoMirror = $true }
-    & $toolBuild @toolBuildParameters
-    if ($LASTEXITCODE -ne 0) {
-        throw "$toolId module build failed with exit code $LASTEXITCODE"
-    }
-    $toolStage = Join-Path $repoRoot "tools/$toolId/artifacts/package"
-    # Release hygiene matches the standalone modules above: no debug symbols ship.
-    foreach ($symbolFile in Get-ChildItem -LiteralPath $toolStage -Recurse -Filter '*.pdb' -File) {
-        Remove-Item -LiteralPath $symbolFile.FullName -Force
-    }
-    Invoke-Native -FilePath 'dotnet' -ArgumentList @(
-        'run', '--project', $cliProject,
-        '--configuration', $Configuration,
-        '--', 'package', 'sign-local', $toolStage
-    ) -Activity "sign macOS $toolId module package"
-    Copy-DirectoryContents -Source $toolStage -Destination (Join-Path $macRoot "modules/$toolId")
-}
 Copy-DirectoryContents -Source (Join-Path $repoRoot 'schemas') -Destination (Join-Path $macRoot 'schemas')
 
 $serviceUnitsRoot = Join-Path $macRoot 'ServiceUnits/units'

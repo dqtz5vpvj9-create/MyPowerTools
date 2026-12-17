@@ -93,7 +93,11 @@ static async Task<int> RunHostAsync(string[] args)
         });
     }
     await using var runtime = new MptHostRuntime(
+#if MPT_BUNDLED_CATALOG
+        new PackageReader { CompiledManifest = BundledToolCatalog.Create },
+#else
         new PackageReader(),
+#endif
         platform,
         runtimePaths,
         CreateTransportRuntimes(),

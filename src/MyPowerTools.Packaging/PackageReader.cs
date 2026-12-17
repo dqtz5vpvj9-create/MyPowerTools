@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
@@ -418,9 +419,24 @@ public sealed partial class PackageReader
         return new MptModuleDefinition(Path.GetDirectoryName(Path.GetFullPath(moduleManifestPath))!, Path.GetFullPath(moduleManifestPath), module);
     }
 
+    // A build may supply factories for exact manifest contents. This is a parsing
+    // optimization only. Discovery, path checks and package trust still apply.
+    public Func<Type, string, object?>? CompiledManifest { get; init; }
+
     public T ReadJson<T>(string path)
     {
         using var stream = File.OpenRead(path);
+        if (CompiledManifest is { } create)
+        {
+            var digest = Convert.ToHexString(SHA256.HashData(stream));
+            if (create(typeof(T), digest) is T compiled)
+            {
+                return compiled;
+            }
+
+            stream.Position = 0;
+        }
+
         return JsonSerializer.Deserialize<T>(stream, JsonOptions)
             ?? throw new InvalidDataException($"Could not parse JSON file: {path}");
     }

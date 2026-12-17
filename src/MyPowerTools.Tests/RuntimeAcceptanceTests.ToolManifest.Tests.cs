@@ -11,6 +11,44 @@ public sealed partial class RuntimeAcceptanceTests
         () => MptJsonSchemas.FromFile(Path.Combine(Root, "schemas", "tool.schema.json")));
 
     [Fact]
+    public void Compiled_catalog_requires_exact_bytes_and_rereads_changed_manifests()
+    {
+        var path = Path.GetTempFileName();
+        try
+        {
+            File.WriteAllText(path, """{"id":"bundled"}""");
+            var hash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(path)));
+            var hits = 0;
+            var reader = new PackageReader
+            {
+                CompiledManifest = (type, digest) =>
+                {
+                    if (type != typeof(MptModuleManifest) || digest != hash)
+                        return null;
+                    hits++;
+                    return new MptModuleManifest { Id = "bundled" };
+                }
+            };
+
+            Assert.Equal("bundled", reader.ReadJson<MptModuleManifest>(path).Id);
+            Assert.Equal(1, hits);
+            Assert.Equal("bundled", reader.ReadJson<MptPackageManifest>(path).Id);
+            File.WriteAllText(path, """{/*update*/ "ID":"changed","extra":7,}""");
+            var updated = reader.ReadJson<MptModuleManifest>(path);
+            Assert.Equal("changed", updated.Id);
+            Assert.Equal(7, updated.ExtensionData["extra"].GetInt32());
+            Assert.Empty(updated.Entrypoints);
+            File.WriteAllText(path, "{");
+            Assert.ThrowsAny<JsonException>(() => reader.ReadJson<MptModuleManifest>(path));
+            Assert.Equal(1, hits);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Fact]
     public void Module_manifest_tools_are_optional_and_map_as_relative_paths()
     {
         var packageRoot = Path.Combine(Path.GetTempPath(), "mpt-tool-manifest", Guid.NewGuid().ToString("N"));

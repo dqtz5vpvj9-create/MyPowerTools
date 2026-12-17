@@ -9,6 +9,13 @@
     <ServerGarbageCollection Condition="('$(RuntimeIdentifier)' == '' And $([MSBuild]::IsOSPlatform('OSX'))) Or $([System.String]::Copy('$(RuntimeIdentifier)').StartsWith('osx-'))">false</ServerGarbageCollection>
   </PropertyGroup>
 
+  <PropertyGroup Condition="'$(MptBundledCatalog)' != ''">
+    <DefineConstants>$(DefineConstants);MPT_BUNDLED_CATALOG</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(MptBundledCatalog)' != ''">
+    <Compile Include="$(MptBundledCatalog)" Link="BundledToolCatalog.g.cs" />
+  </ItemGroup>
+
   <ItemGroup>
     <ProjectReference Include="../MyPowerTools.Ipc.AspNetCore/MyPowerTools.Ipc.AspNetCore.csproj" />
     <PackageReference Include="Grpc.AspNetCore" Version="2.80.0" />
