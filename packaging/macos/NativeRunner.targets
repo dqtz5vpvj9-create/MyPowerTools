@@ -17,12 +17,12 @@
     <Reference Include="$(MptNativeModules)/file-transfer/FileTransfer.Core.dll" />
     <Reference Include="$(MptNativeModules)/remote-tool-gateway/RemoteToolGateway.Core.dll" />
     <ProjectReference Include="../MyPowerTools.HostControl.Client/MyPowerTools.HostControl.Client.csproj" />
-    <!-- Keep the JSON contracts of linked .NET 8 tools, including private and anonymous types. -->
-    <TrimmerRootAssembly Include="MyPowerTools.Runner;MyPowerTools.Runtime;MyPowerTools.Packaging;MyPowerTools.Abstractions;MyPowerTools.Platform.Abstractions;MyPowerTools.Platform.Mac" />
-    <TrimmerRootAssembly Include="AdbForwarder.MyPowerTools;DoubaoAgent.MyPowerTools;FileTransfer.Core;FileTransfer.MyPowerTools;PasteImage.MyPowerTools;RemoteToolGateway.Core;RemoteToolGateway.MyPowerTools;ScreenEase.MyPowerTools;Screenshot.MyPowerTools;SmartBirdThermostat.MyPowerTools" />
+    <TrimmerRootDescriptor Include="$(MptCatalogCheck)/RunnerJson.xml" />
     <RdXmlFile Include="$(MSBuildThisFileDirectory)RunnerContracts.rd.xml" />
   </ItemGroup>
+  <Import Project="NativeMemory.targets" />
   <Target Name="CopyNativeCatalogInput" AfterTargets="Build" Condition="'$(MptCatalogCheck)' != ''">
     <Copy SourceFiles="$(TargetPath)" DestinationFolder="$(MptCatalogCheck)" />
+    <Exec Command="dotnet run --project &quot;$(MSBuildThisFileDirectory)../../scripts/compile-tool-catalog/CompileToolCatalog.csproj&quot; --configuration $(Configuration) --no-build -- &quot;$(TargetDir).&quot; contracts &quot;$(MptCatalogCheck)/RunnerJson.xml&quot;" />
   </Target>
 </Project>

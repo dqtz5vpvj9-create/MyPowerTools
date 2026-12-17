@@ -1,0 +1,10 @@
+<Project>
+  <PropertyGroup>
+    <DefineConstants>$(DefineConstants);MPT_NATIVE_MEMORY</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="$(MSBuildThisFileDirectory)MacBackgroundMemory.cs" Link="MacBackgroundMemory.cs" />
+    <RuntimeHostConfigurationOption Include="System.GC.ConserveMemory" Value="9" />
+    <RuntimeHostConfigurationOption Include="System.GC.RetainVM" Value="false" />
+  </ItemGroup>
+</Project>

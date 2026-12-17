@@ -461,6 +461,7 @@ static NSString *MptMemoryLabel(NSString *exe) {
 
 @interface MPTStatusItemHost : NSObject <NSMenuDelegate>
 @property(nonatomic, strong) NSStatusItem *statusItem;
+@property(nonatomic, assign) BOOL textOnly;
 @property(nonatomic, strong) NSMenu *memoryMenu;
 @property(nonatomic, assign) MptTrayActionCallback callback;
 @property(nonatomic, assign) void *callbackContext;
@@ -574,17 +575,22 @@ static NSImage *MptQuotaImage(NSInteger remainingPercent, NSString *toolTip) {
     self.statusItem = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
     NSStatusBarButton *button = self.statusItem.button;
     button.toolTip = [toolTip stringByAppendingString:@"\nCodex quota: loading…"];
-    button.title = @"—%";
-    button.font = [NSFont monospacedDigitSystemFontOfSize:13 weight:NSFontWeightMedium];
-    NSImage *image = iconPath.length > 0 ? [[NSImage alloc] initWithContentsOfFile:iconPath] : nil;
-    if (image == nil) {
-        image = [NSImage imageWithSystemSymbolName:@"bolt.circle" accessibilityDescription:toolTip];
-    }
-    if (image != nil) {
-        [image setTemplate:YES];
-        button.image = image;
+    self.textOnly = [iconPath isEqualToString:@"mpt:text"];
+    if (self.textOnly) {
+        button.title = @"M —%";
     } else {
-        button.title = @"M";
+        button.title = @"—%";
+        button.font = [NSFont monospacedDigitSystemFontOfSize:13 weight:NSFontWeightMedium];
+        NSImage *image = iconPath.length > 0 ? [[NSImage alloc] initWithContentsOfFile:iconPath] : nil;
+        if (image == nil) {
+            image = [NSImage imageWithSystemSymbolName:@"bolt.circle" accessibilityDescription:toolTip];
+        }
+        if (image != nil) {
+            [image setTemplate:YES];
+            button.image = image;
+        } else {
+            button.title = @"M";
+        }
     }
 
     NSData *menuData = [menuJson dataUsingEncoding:NSUTF8StringEncoding];
@@ -639,6 +645,11 @@ static NSImage *MptQuotaImage(NSInteger remainingPercent, NSString *toolTip) {
     NSStatusBarButton *button = self.statusItem.button;
     if (button == nil) {
         return NO;
+    }
+    if (self.textOnly) {
+        button.toolTip = toolTip;
+        button.title = remainingPercent < 0 ? @"M —%" : [NSString stringWithFormat:@"M %ld%%", (long)remainingPercent];
+        return YES;
     }
     if (remainingPercent < 0) {
         button.toolTip = toolTip;

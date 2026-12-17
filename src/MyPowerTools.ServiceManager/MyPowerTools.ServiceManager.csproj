@@ -23,6 +23,8 @@
     <EnableRequestDelegateGenerator>true</EnableRequestDelegateGenerator>
   </PropertyGroup>
 
+  <Import Project="../../packaging/macos/NativeMemory.targets" Condition="'$(MptMacNativeManager)' == 'true' And '$(PublishAot)' == 'true'" />
+
   <ItemGroup>
     <ProjectReference Include="../MyPowerTools.Ipc.AspNetCore/MyPowerTools.Ipc.AspNetCore.csproj" />
     <PackageReference Include="Grpc.AspNetCore" Version="2.80.0" />

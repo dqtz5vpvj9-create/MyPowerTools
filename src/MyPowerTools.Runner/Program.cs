@@ -498,9 +498,13 @@ static async Task<ITrayService?> StartTrayAsync(WebApplication app, string root,
         new TrayOptions(
             "MyPowerTools",
             "MyPowerTools",
+#if MPT_NATIVE_RUNNER
+            "mpt:text",
+#else
             MacRunnerTray.Enabled
                 ? Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "Resources", "MyPowerTools.icns"))
                 : Path.Combine(root, "assets", "MyPowerTools.ico"),
+#endif
             menu),
         async (invocation, cancellationToken) =>
         {

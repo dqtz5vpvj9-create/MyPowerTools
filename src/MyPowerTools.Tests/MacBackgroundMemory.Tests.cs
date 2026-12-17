@@ -7,6 +7,13 @@ public sealed class MacBackgroundMemoryTests
 {
     private const long MiB = 1024 * 1024;
 
+    [Fact]
+    public void NativeManagerCanCompactASmallerQuietHeap()
+    {
+        Assert.True(MacBackgroundMemory.ShouldCompact(5 * MiB, 0, 0, 0, GCLatencyMode.Interactive, 4 * MiB));
+        Assert.False(MacBackgroundMemory.ShouldCompact(5 * MiB, 0, MiB, 0, GCLatencyMode.Interactive, 4 * MiB));
+    }
+
     [Theory]
     [InlineData(8, 0, 0, 0, GCLatencyMode.Interactive, true)]
     [InlineData(0, 8, MiB - 1, 0, GCLatencyMode.Batch, true)]

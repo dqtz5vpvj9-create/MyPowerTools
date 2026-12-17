@@ -15,14 +15,19 @@ internal static class MacBackgroundMemory
     [ModuleInitializer]
     internal static void Start()
     {
+#if MPT_NATIVE_MEMORY
+        // NativeAOT module initializers run before Main configures AppContext.
+        if (OperatingSystem.IsMacOS())
+#else
         if (OperatingSystem.IsMacOS() &&
             AppContext.TryGetSwitch("MyPowerTools.MacExtremeMemory", out var active) && active)
+#endif
             _ = AfterStartupAsync();
     }
 
     internal static bool ShouldCompact(long committed, long estimatedHeap, long allocationDelta,
-        long pending, GCLatencyMode latency)
-        => (committed >= 8 * MiB || estimatedHeap >= 8 * MiB)
+        long pending, GCLatencyMode latency, long threshold = 8 * MiB)
+        => (committed >= threshold || estimatedHeap >= threshold)
             && allocationDelta is >= 0 and < MiB
             && pending == 0
             && latency is GCLatencyMode.Interactive or GCLatencyMode.Batch;
@@ -34,13 +39,27 @@ internal static class MacBackgroundMemory
         await Task.Delay(TimeSpan.FromSeconds(35)).ConfigureAwait(false);
         var allocated = GC.GetTotalAllocatedBytes();
         await Task.Delay(TimeSpan.FromSeconds(6)).ConfigureAwait(false);
+        var trace = Environment.GetEnvironmentVariable("MPT_MEMORY_DIAGNOSTICS") == "1";
+        if (trace) Report("startup");
+#if MPT_NATIVE_MEMORY
+        const long threshold = 4 * MiB;
+#else
+        const long threshold = 8 * MiB;
+#endif
         if (!ShouldCompact(GC.GetGCMemoryInfo().TotalCommittedBytes, GC.GetTotalMemory(false),
-                GC.GetTotalAllocatedBytes() - allocated, ThreadPool.PendingWorkItemCount, GCSettings.LatencyMode))
+                GC.GetTotalAllocatedBytes() - allocated, ThreadPool.PendingWorkItemCount, GCSettings.LatencyMode, threshold))
             return;
 
         GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
         GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
         _ = RelieveMallocPressure(0, 0);
+        if (trace) Report("compacted");
+    }
+
+    private static void Report(string phase)
+    {
+        var gc = GC.GetGCMemoryInfo();
+        Console.Error.WriteLine($"MPT GC pid={Environment.ProcessId} {phase} allocatedEstimate={GC.GetTotalMemory(false)} committed={gc.TotalCommittedBytes} lastHeap={gc.HeapSizeBytes} lastFragmented={gc.FragmentedBytes}");
     }
 
     [DllImport("/usr/lib/libSystem.B.dylib", EntryPoint = "malloc_zone_pressure_relief")]

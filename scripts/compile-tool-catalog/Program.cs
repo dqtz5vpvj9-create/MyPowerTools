@@ -5,6 +5,12 @@ using System.Text;
 using System.Text.Json;
 using MyPowerTools.Packaging;
 
+if (args is [var binaries, "contracts", var descriptor])
+{
+    RunnerJsonContracts.Write(binaries, descriptor);
+    return;
+}
+
 if (args is not [var root, var mode, var target] || mode is not ("generate" or "verify"))
     throw new ArgumentException("Expected <modules> <generate|verify> <catalog.cs|Runner.dll>");
 
