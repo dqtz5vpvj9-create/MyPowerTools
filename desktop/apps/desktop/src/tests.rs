@@ -18,7 +18,7 @@ fn fixture()->Value{
 
 pub(super) fn app()->(Desktop,async_queue::Receiver<Action>){
     let (tx,rx)=async_queue::channel(80);
-    let mut app=Desktop::new(Route::new("home",""),tx);
+    let mut app=Desktop::new(Route::new("home",""),tx,"system".into(),"standard".into());
     app.receive(Message::Snapshot(fixture()));
     (app,rx)
 }

@@ -160,7 +160,6 @@ impl Page {
                 if ui
                     .button("读取本地")
                     .outline()
-                    .small()
                     .disabled(busy)
                     .tooltip("读取本机已保存的设置和记录")
                     .clicked()
@@ -172,7 +171,6 @@ impl Page {
                 if ui
                     .button("刷新")
                     .primary()
-                    .small()
                     .icon(IconName::Refresh)
                     .loading(busy)
                     .clicked()

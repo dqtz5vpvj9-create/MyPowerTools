@@ -44,7 +44,7 @@ pub(crate) fn render_catalog(
         ui.column().w_fill().p(pad).items_center().children(|ui| {
             ui.column()
                 .w_fill()
-                .max_w(1120)
+                .max_w(1360)
                 .gap(if narrow { 10 } else { 14 })
                 .children(|ui| {
                     render_catalog_header(ui, snapshot, palette);
@@ -87,7 +87,7 @@ pub(crate) fn render_catalog(
                                 .icon(IconName::Search)
                                 .description("尝试更换关键词，或清除当前的筛选条件。")
                                 .children(|ui| {
-                                    if ui.button("清除筛选").outline().small().clicked() {
+                                    if ui.button("清除筛选").outline().clicked() {
                                         ws.catalog_query.clear();
                                         ws.catalog_filter = CatalogFilter::All;
                                         ws.catalog_category = None;
@@ -160,7 +160,6 @@ fn render_toolbar(
             .aria_label("搜索工具")
             .icon(IconName::Search)
             .clearable()
-            .small()
             .w_fill()
             .response();
         if focus_search {
@@ -171,7 +170,6 @@ fn render_toolbar(
 
     let render_filter = |ws: &mut Workspace, ui: &mut Ui<'_>| {
         ui.segmented(&mut ws.catalog_filter)
-            .small()
             .aria_label("工具筛选")
             .children(|group| {
                 group.item(CatalogFilter::All, "全部");
@@ -238,7 +236,7 @@ fn render_category_chips(
 fn category_chip(ui: &mut Ui<'_>, palette: &WorkspacePalette, label: &str, active: bool) -> bool {
     let mut state = active;
     ui.with_theme(palette.chip_theme(active), |ui| {
-        ui.toggle(&mut state, label).outline().small().changed()
+        ui.toggle(&mut state, label).outline().changed()
     })
 }
 
@@ -348,7 +346,6 @@ fn render_tool_row(
                         ui.column().w_fill().gap(2).children(|ui| {
                             ui.row().w_fill().gap(7).items_center().children(|ui| {
                                 ui.text(&tool.title)
-                                    .text_size(13.5)
                                     .font_semibold()
                                     .text_color(t.foreground)
                                     .truncate();
@@ -360,7 +357,7 @@ fn render_tool_row(
                                         .rounded(t.radius_sm)
                                         .children(|ui| {
                                             ui.text(&tool.category)
-                                                .text_size(11)
+                                                .text_sm()
                                                 .text_color(t.muted_foreground)
                                                 .truncate();
                                         });
@@ -374,7 +371,7 @@ fn render_tool_row(
                             }
                             if let Some(hint) = read_hint.as_deref() {
                                 ui.text(hint)
-                                    .text_size(11.5)
+                                    .text_sm()
                                     .text_color(match info.tone {
                                         Tone::Warning | Tone::Danger => {
                                             tone_text_color(palette, info.tone)
@@ -407,7 +404,6 @@ fn render_tool_row(
                         && ui
                             .button(open_label)
                             .outline()
-                            .small()
                             .disabled(!enabled)
                             .aria_label(&open_aria)
                             .clicked()

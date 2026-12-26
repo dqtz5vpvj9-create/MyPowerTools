@@ -644,10 +644,10 @@ impl Page {
                         emit(emitted, "screenshot.install", json!({}));
                     }
                 }
-                if installing && ui.button("取消安装").danger().small().clicked() {
+                if installing && ui.button("取消安装").danger().clicked() {
                     emit(emitted, "screenshot.install.cancel", json!({}));
                 }
-                if installing && ui.button("刷新安装状态").outline().small().clicked() {
+                if installing && ui.button("刷新安装状态").outline().clicked() {
                     emit(emitted, "screenshot.status", json!({}));
                 }
             });
@@ -673,7 +673,7 @@ impl Page {
         ui.card().p(14).gap(10).children(|ui| {
             ui.row().w_fill().justify_between().items_center().children(|ui| {
                 ui.text("设置").font_semibold();
-                if ui.button("重新读取").ghost().small().disabled(busy).clicked() {
+                if ui.button("重新读取").ghost().disabled(busy).clicked() {
                     emit(emitted, "screenshot.settings.get", json!({}));
                 }
             });
@@ -697,7 +697,7 @@ impl Page {
                     ui.text(format!("快咔官网：{KUAIKA_WEBSITE}"))
                         .text_sm()
                         .muted();
-                    if ui.button("复制官网地址").outline().small().clicked() {
+                    if ui.button("复制官网地址").outline().clicked() {
                         ui.copy_text(KUAIKA_WEBSITE);
                         self.feedback_tone = Tone::Success;
                         self.feedback_text = format!("已复制官网地址：{KUAIKA_WEBSITE}");

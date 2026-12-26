@@ -93,11 +93,11 @@ pub(crate) fn show_header(
                 }
             });
 
-        ui.flow().w_fill().gap(4).children(|ui| {
+        ui.flow().w_fill().gap(6).children(|ui| {
             for route in Route::ALL {
                 let active = route == data.route;
                 let clicked = ui.key(route.as_str(), |ui| {
-                    let btn = ui.button(route.label()).small().icon(route.icon());
+                    let btn = ui.button(route.label()).icon(route.icon());
                     if active {
                         btn.primary().aria_description("当前页面").clicked()
                     } else {
@@ -157,14 +157,13 @@ pub(crate) fn show_header(
                                     IconName::Refresh
                                 })
                                 .danger()
-                                .small()
                                 .disabled(data.busy)
                                 .clicked()
                                 && action.is_none()
                             {
                                 action = Some(HeaderAction::RetryFailed);
                             }
-                            if ui.button("忽略").ghost().small().clicked() && action.is_none() {
+                            if ui.button("忽略").ghost().clicked() && action.is_none() {
                                 action = Some(HeaderAction::DismissFailed);
                             }
                         });
@@ -236,7 +235,7 @@ pub(crate) fn show_system_hub(ui: &mut Ui<'_>, data: &SnapshotData) -> Option<(S
                 "有 {attention_services} 个后台服务运行异常，建议前往查看。"
             ))
             .warning();
-            if ui.button("查看服务").outline().small().clicked() && cmd.is_none() {
+            if ui.button("查看服务").outline().clicked() && cmd.is_none() {
                 cmd = Some(("navigate".to_owned(), json!({ "id": "services" })));
             }
         });
@@ -251,7 +250,7 @@ pub(crate) fn show_system_hub(ui: &mut Ui<'_>, data: &SnapshotData) -> Option<(S
         };
         ui.row().w_fill().gap(8).items_center().children(|ui| {
             ui.alert(label).primary().icon(IconName::Download);
-            if ui.button("前往更新").outline().small().clicked() && cmd.is_none() {
+            if ui.button("前往更新").outline().clicked() && cmd.is_none() {
                 cmd = Some(("navigate".to_owned(), json!({ "id": "packages" })));
             }
         });
@@ -314,7 +313,6 @@ pub(crate) fn show_system_hub(ui: &mut Ui<'_>, data: &SnapshotData) -> Option<(S
                             }
                             ui.button("打开")
                                 .outline()
-                                .small()
                                 .icon_end(IconName::ChevronRight)
                                 .aria_label(format!("打开{}", route.label()))
                                 .clicked()
@@ -347,12 +345,11 @@ pub(crate) fn show_system_hub(ui: &mut Ui<'_>, data: &SnapshotData) -> Option<(S
                     .text_color(t.muted_foreground);
                 ui.text("快捷维护").font_medium();
             });
-            ui.flow().gap(6).children(|ui| {
+            ui.flow().gap(8).children(|ui| {
                 if ui
                     .button("检查更新")
                     .icon(IconName::Refresh)
                     .outline()
-                    .small()
                     .disabled(data.busy)
                     .clicked()
                     && cmd.is_none()
@@ -363,7 +360,6 @@ pub(crate) fn show_system_hub(ui: &mut Ui<'_>, data: &SnapshotData) -> Option<(S
                     .button("查看日志")
                     .icon(IconName::FileText)
                     .ghost()
-                    .small()
                     .clicked()
                     && cmd.is_none()
                 {
@@ -373,7 +369,6 @@ pub(crate) fn show_system_hub(ui: &mut Ui<'_>, data: &SnapshotData) -> Option<(S
                     .button("键盘快捷键")
                     .icon(IconName::Keyboard)
                     .ghost()
-                    .small()
                     .clicked()
                     && cmd.is_none()
                 {
@@ -384,7 +379,7 @@ pub(crate) fn show_system_hub(ui: &mut Ui<'_>, data: &SnapshotData) -> Option<(S
                 } else {
                     "前往安装包"
                 };
-                if ui.button(packages_btn_label).ghost().small().clicked() && cmd.is_none() {
+                if ui.button(packages_btn_label).ghost().clicked() && cmd.is_none() {
                     cmd = Some(("navigate".to_owned(), json!({ "id": "packages" })));
                 }
             });
@@ -410,10 +405,8 @@ pub(crate) fn show_modules(
             .placeholder("搜索组件名称或说明")
             .icon(IconName::Search)
             .clearable()
-            .small()
             .w_fill();
         ui.segmented(filter)
-            .small()
             .aria_label("组件状态筛选")
             .children(|group| {
                 group.item(ModuleFilter::All, "全部");
@@ -435,7 +428,6 @@ pub(crate) fn show_modules(
                     .button("查看服务")
                     .icon(IconName::Server)
                     .primary()
-                    .small()
                     .clicked()
                 {
                     inner = Some(("navigate".to_owned(), json!({ "id": "services" })));
@@ -444,7 +436,6 @@ pub(crate) fn show_modules(
                     .button("查看日志")
                     .icon(IconName::FileText)
                     .outline()
-                    .small()
                     .clicked()
                     && inner.is_none()
                 {
@@ -589,12 +580,11 @@ pub(crate) fn show_modules(
                                     });
                                 }
 
-                                ui.flow().gap(6).children(|ui| {
+                                ui.flow().gap(8).children(|ui| {
                                     if ui
                                         .button("模块设置")
                                         .icon(IconName::Settings)
                                         .outline()
-                                        .small()
                                         .aria_label(format!("{} 模块设置", module.title))
                                         .clicked()
                                         && inner_cmd.is_none()
@@ -609,7 +599,6 @@ pub(crate) fn show_modules(
                                         .button("快捷键")
                                         .icon(IconName::Keyboard)
                                         .outline()
-                                        .small()
                                         .aria_label(format!("{} 快捷键", module.title))
                                         .clicked()
                                         && inner_cmd.is_none()
@@ -623,7 +612,6 @@ pub(crate) fn show_modules(
                                         .button("查看日志")
                                         .icon(IconName::FileText)
                                         .ghost()
-                                        .small()
                                         .aria_label(format!("查看 {} 日志", module.title))
                                         .clicked()
                                         && inner_cmd.is_none()
@@ -696,7 +684,7 @@ pub(crate) fn show_services(
                 "有 {attention_count} 个后台服务运行异常，请点击查看。"
             ))
             .warning();
-            if ui.button("筛选异常").outline().small().clicked() {
+            if ui.button("筛选异常").outline().clicked() {
                 *filter = if has_failed {
                     ServiceStateFilter::Failed
                 } else {
@@ -711,7 +699,6 @@ pub(crate) fn show_services(
             .placeholder("搜索服务名称或所属工具")
             .icon(IconName::Search)
             .clearable()
-            .small()
             .w_fill();
         let options = [
             (ServiceStateFilter::All, "全部状态"),
@@ -721,8 +708,7 @@ pub(crate) fn show_services(
             (ServiceStateFilter::Failed, "异常"),
         ];
         ui.select(filter, &options)
-            .small()
-            .w(120)
+            .w(130)
             .aria_label("服务状态筛选");
         if !data.services.is_empty() {
             let shown = data
@@ -1003,7 +989,6 @@ pub(crate) fn show_packages(
                         .button("前往组件")
                         .icon(IconName::Modules)
                         .primary()
-                        .small()
                         .clicked()
                     {
                         inner = Some(("navigate".to_owned(), json!({ "id": "modules" })));
@@ -1012,7 +997,6 @@ pub(crate) fn show_packages(
                         .button("返回总览")
                         .icon(IconName::Wrench)
                         .outline()
-                        .small()
                         .clicked()
                         && inner.is_none()
                     {
@@ -1056,10 +1040,8 @@ pub(crate) fn show_packages(
             .placeholder("搜索安装包名称、来源或版本")
             .icon(IconName::Search)
             .clearable()
-            .small()
             .w_fill();
         ui.segmented(filter)
-            .small()
             .aria_label("安装包安全状态筛选")
             .children(|group| {
                 group.item(PackageFilter::All, "全部");
@@ -1258,12 +1240,11 @@ fn show_builtin_tools_section(
                         });
                     });
 
-                    ui.flow().gap(6).children(|ui| {
+                    ui.flow().gap(8).children(|ui| {
                         if ui
                             .button("管理组件")
                             .icon(IconName::Modules)
                             .primary()
-                            .small()
                             .clicked()
                             && cmd.is_none()
                         {
@@ -1274,7 +1255,6 @@ fn show_builtin_tools_section(
                                 .button("查看服务")
                                 .icon(IconName::Server)
                                 .outline()
-                                .small()
                                 .clicked()
                                 && cmd.is_none()
                         {
@@ -1297,7 +1277,6 @@ fn show_builtin_tools_section(
             .aria_label("搜索内置工具")
             .icon(IconName::Search)
             .clearable()
-            .small()
             .w_fill();
         if visible.len() == module_count {
             ui.badge(format_args!("共 {module_count} 个组件"));
@@ -1378,7 +1357,6 @@ fn show_builtin_tools_section(
                                 .button("设置")
                                 .icon(IconName::Settings)
                                 .outline()
-                                .small()
                                 .aria_label(format!("配置 {}", module.title))
                                 .clicked()
                                 && cmd.is_none()
@@ -1671,12 +1649,11 @@ fn show_ota_card(
                         });
                     });
 
-                    ui.flow().gap(6).children(|ui| {
+                    ui.flow().gap(8).children(|ui| {
                         if ui
                             .button("检查更新")
                             .icon(IconName::Refresh)
                             .outline()
-                            .small()
                             .disabled(actions_locked)
                             .clicked()
                             && cmd.is_none()
@@ -1687,7 +1664,6 @@ fn show_ota_card(
                             .button("应用更新")
                             .icon(IconName::Download)
                             .primary()
-                            .small()
                             .disabled(actions_locked || apply_ready.is_none() || already_dispatched)
                             .clicked()
                             && !actions_locked
@@ -1812,7 +1788,6 @@ fn show_ota_card(
                                 .button("重试检查")
                                 .icon(IconName::Refresh)
                                 .outline()
-                                .small()
                                 .disabled(actions_locked)
                                 .clicked()
                                 && cmd.is_none()
@@ -2015,10 +1990,8 @@ pub(crate) fn show_permissions(
             .placeholder("搜索工具、操作、结果或说明")
             .icon(IconName::Search)
             .clearable()
-            .small()
             .w_fill();
         ui.segmented(filter)
-            .small()
             .aria_label("结果筛选")
             .children(|group| {
                 group.item(AuditFilter::All, "全部");

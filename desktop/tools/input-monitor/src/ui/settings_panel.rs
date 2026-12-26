@@ -199,7 +199,6 @@ pub fn show_settings_panel(
                         .number_input(&mut draft.track_sample_distance, 5.0..=200.0)
                         .step(5.0)
                         .decimals(0)
-                        .small()
                         .w(96)
                         .changed()
                     {
@@ -212,7 +211,6 @@ pub fn show_settings_panel(
                         .number_input(&mut draft.app_heartbeat_seconds, 5.0..=120.0)
                         .step(5.0)
                         .decimals(0)
-                        .small()
                         .w(96)
                         .changed()
                     {
@@ -224,7 +222,6 @@ pub fn show_settings_panel(
                     if ui
                         .number_input(&mut draft.data_retention_days, 1..=36500)
                         .step(30)
-                        .small()
                         .w(104)
                         .changed()
                     {
@@ -243,7 +240,6 @@ pub fn show_settings_panel(
                         .number_input(&mut draft.remind_interval_minutes, 5.0..=120.0)
                         .step(5.0)
                         .decimals(0)
-                        .small()
                         .w(96)
                         .changed()
                     {
@@ -255,7 +251,6 @@ pub fn show_settings_panel(
                     if ui
                         .number_input(&mut draft.rest_duration_seconds, 10..=7200)
                         .step(30)
-                        .small()
                         .w(104)
                         .changed()
                     {
@@ -322,7 +317,6 @@ pub fn show_settings_panel(
                     .unwrap_or("Asterisk");
                 if ui
                     .select(&mut current_sound, &SOUND_OPTIONS)
-                    .small()
                     .w(180)
                     .changed()
                 {
@@ -340,7 +334,6 @@ pub fn show_settings_panel(
             }
             if ui
                 .button("重新读取设置")
-                .small()
                 .outline()
                 .disabled(busy)
                 .clicked()
@@ -351,7 +344,6 @@ pub fn show_settings_panel(
             }
             if ui
                 .button("保存设置")
-                .small()
                 .primary()
                 .icon(IconName::Check)
                 .disabled(busy)
@@ -370,15 +362,12 @@ pub fn show_settings_panel(
             ui.row().w_fill().gap(8).flex_wrap().items_center().children(|ui| {
                 ui.text_input(override_bundle)
                     .placeholder("程序名称，如 notepad.exe")
-                    .small()
                     .w(240);
                 ui.select(override_category, &CATEGORY_OPTIONS)
-                    .small()
                     .w(110);
                 let can_save = !override_bundle.trim().is_empty() && !busy;
                 if ui
                     .button("应用分类")
-                    .small()
                     .primary()
                     .disabled(!can_save)
                     .clicked()
@@ -406,7 +395,6 @@ pub fn show_settings_panel(
                             ui.badge(category_display_name(cat));
                             if ui
                                 .button("恢复默认")
-                                .small()
                                 .outline()
                                 .disabled(busy)
                                 .clicked()

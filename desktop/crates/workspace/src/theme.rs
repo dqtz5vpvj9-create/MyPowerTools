@@ -116,16 +116,6 @@ pub fn light_theme() -> Theme {
         tooltip: Color::hex(0x0f172a),
         tooltip_foreground: Color::hex(0xf8fafc),
         selection: Color::hex(0x2563eb).alpha(0.18),
-        font_size_heading: base.font_size + 3.0,
-        font_size_title: base.font_size + 6.0,
-        radius_sm: 4.0,
-        radius: 6.0,
-        radius_lg: 8.0,
-        control_height_sm: 24.0,
-        control_height: 30.0,
-        control_height_lg: 36.0,
-        row_height: 28.0,
-        spacing: 6.0,
         motion: 0.0,
         ..base
     }
@@ -163,16 +153,6 @@ pub fn dark_theme() -> Theme {
         tooltip: Color::hex(0xe6ecf5),
         tooltip_foreground: Color::hex(0x0f172a),
         selection: Color::hex(0x3b82f6).alpha(0.32),
-        font_size_heading: base.font_size + 3.0,
-        font_size_title: base.font_size + 6.0,
-        radius_sm: 4.0,
-        radius: 6.0,
-        radius_lg: 8.0,
-        control_height_sm: 24.0,
-        control_height: 30.0,
-        control_height_lg: 36.0,
-        row_height: 28.0,
-        spacing: 6.0,
         motion: 0.0,
         ..base
     }

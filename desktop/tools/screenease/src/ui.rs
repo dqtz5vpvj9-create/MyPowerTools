@@ -1475,7 +1475,6 @@ impl Page {
                     .button("刷新")
                     .icon(IconName::Refresh)
                     .outline()
-                    .small()
                     .disabled(busy)
                     .clicked()
                 {
@@ -1681,7 +1680,6 @@ impl Page {
                             .button("撤销")
                             .icon(IconName::Undo)
                             .outline()
-                            .small()
                             .disabled(busy)
                             .clicked()
                         {
@@ -1825,7 +1823,6 @@ impl Page {
                                     ui.text("日出").text_sm().muted();
                                     ui.text_input(&mut self.sunrise)
                                         .placeholder("07:00")
-                                        .small()
                                         .mono()
                                         .disabled(busy);
                                 });
@@ -1833,14 +1830,12 @@ impl Page {
                                     ui.text("日落").text_sm().muted();
                                     ui.text_input(&mut self.sunset)
                                         .placeholder("19:00")
-                                        .small()
                                         .mono()
                                         .disabled(busy);
                                 });
                                 if ui
                                     .button("保存时间表")
                                     .outline()
-                                    .small()
                                     .disabled(busy)
                                     .clicked()
                                 {
@@ -1879,7 +1874,6 @@ impl Page {
                         .text_input(&mut self.mode_name)
                         .placeholder("输入模式名称")
                         .w_fill()
-                        .small()
                         .disabled(busy)
                         .changed()
                     {
@@ -1889,7 +1883,6 @@ impl Page {
                         .button("保存")
                         .icon(IconName::Save)
                         .primary()
-                        .small()
                         .disabled(busy)
                         .clicked()
                     {
@@ -1907,7 +1900,6 @@ impl Page {
                         .button("新增")
                         .icon(IconName::Plus)
                         .outline()
-                        .small()
                         .disabled(busy)
                         .clicked()
                     {
@@ -2033,7 +2025,6 @@ impl Page {
                     .button("开始")
                     .icon(IconName::Play)
                     .primary()
-                    .small()
                     .disabled(!can_start)
                     .clicked()
                 {
@@ -2043,7 +2034,6 @@ impl Page {
                     .button("暂停")
                     .icon(IconName::Pause)
                     .outline()
-                    .small()
                     .disabled(!can_pause)
                     .clicked()
                 {
@@ -2053,7 +2043,6 @@ impl Page {
                     .button("继续")
                     .icon(IconName::Play)
                     .outline()
-                    .small()
                     .disabled(!can_resume)
                     .clicked()
                 {
@@ -2063,7 +2052,6 @@ impl Page {
                     .button("重置")
                     .icon(IconName::RotateCcw)
                     .outline()
-                    .small()
                     .disabled(!can_reset)
                     .clicked()
                 {
@@ -2084,28 +2072,24 @@ impl Page {
                 ui.column().gap(4).children(|ui| {
                     ui.text("专注分钟（1–240）").text_sm().muted();
                     ui.text_input(&mut self.focus_minutes)
-                        .small()
                         .mono()
                         .disabled(busy);
                 });
                 ui.column().gap(4).children(|ui| {
                     ui.text("短休分钟（1–120）").text_sm().muted();
                     ui.text_input(&mut self.short_break_minutes)
-                        .small()
                         .mono()
                         .disabled(busy);
                 });
                 ui.column().gap(4).children(|ui| {
                     ui.text("长休分钟（1–240）").text_sm().muted();
                     ui.text_input(&mut self.long_break_minutes)
-                        .small()
                         .mono()
                         .disabled(busy);
                 });
                 ui.column().gap(4).children(|ui| {
                     ui.text("长休间隔（1–12）").text_sm().muted();
                     ui.text_input(&mut self.long_break_interval)
-                        .small()
                         .mono()
                         .disabled(busy);
                 });
@@ -2116,7 +2100,6 @@ impl Page {
                     .button("保存提醒设置")
                     .icon(IconName::Save)
                     .outline()
-                    .small()
                     .disabled(busy)
                     .clicked()
                 {
@@ -2193,14 +2176,12 @@ impl Page {
                                 ui.text("过渡时长（毫秒，0–120000）").text_sm().muted();
                                 ui.text_input(&mut self.transition_duration_ms)
                                     .placeholder("2000")
-                                    .small()
                                     .mono()
                                     .disabled(busy);
                             });
                             if ui
                                 .button("保存过渡设置")
                                 .outline()
-                                .small()
                                 .disabled(busy)
                                 .clicked()
                             {
@@ -2253,7 +2234,6 @@ impl Page {
                                 ui.text("不透明度（0–95）").text_sm().muted();
                                 ui.text_input(&mut self.overlay_opacity_percent)
                                     .placeholder("18")
-                                    .small()
                                     .mono()
                                     .disabled(busy);
                             });
@@ -2261,7 +2241,6 @@ impl Page {
                                 ui.text("颜色（#RRGGBB）").text_sm().muted();
                                 ui.text_input(&mut self.overlay_color_hex)
                                     .placeholder("#FFC98A")
-                                    .small()
                                     .mono()
                                     .disabled(busy);
                             });
@@ -2270,7 +2249,6 @@ impl Page {
                             if ui
                                 .button("应用遮罩设置")
                                 .outline()
-                                .small()
                                 .disabled(busy)
                                 .clicked()
                             {
@@ -2304,7 +2282,6 @@ impl Page {
                             if ui
                                 .button("切换遮罩")
                                 .outline()
-                                .small()
                                 .disabled(busy)
                                 .clicked()
                             {
@@ -2330,13 +2307,11 @@ impl Page {
                             ui.text_input(&mut self.legacy_ini_path)
                                 .placeholder("C:\\path\\to\\CareUEyes.ini")
                                 .w_fill()
-                                .small()
                                 .mono()
                                 .disabled(busy);
                             if ui
                                 .button("导入")
                                 .outline()
-                                .small()
                                 .disabled(busy)
                                 .clicked()
                             {
@@ -2378,7 +2353,6 @@ impl Page {
                             if ui
                                 .button("读取配置")
                                 .outline()
-                                .small()
                                 .disabled(busy)
                                 .clicked()
                             {
@@ -2410,7 +2384,6 @@ impl Page {
                                                 .text_input(&mut hk.gesture)
                                                 .placeholder(default_gesture.as_str())
                                                 .w(128)
-                                                .small()
                                                 .mono()
                                                 .disabled(busy)
                                                 .changed()
@@ -2448,7 +2421,6 @@ impl Page {
                                     .button("保存快捷键")
                                     .icon(IconName::Save)
                                     .primary()
-                                    .small()
                                     .disabled(busy || !self.hotkeys_dirty)
                                     .clicked()
                                 {
@@ -2466,7 +2438,6 @@ impl Page {
                                     .button("重新同步")
                                     .icon(IconName::Refresh)
                                     .outline()
-                                    .small()
                                     .disabled(busy)
                                     .clicked()
                                 {
@@ -2540,7 +2511,6 @@ impl Page {
                                 if ui
                                     .button("重新检测屏幕")
                                     .outline()
-                                    .small()
                                     .disabled(busy)
                                     .clicked()
                                 {
@@ -2552,7 +2522,6 @@ impl Page {
                                 if ui
                                     .button("恢复默认屏幕色彩")
                                     .outline()
-                                    .small()
                                     .disabled(busy)
                                     .clicked()
                                 {
@@ -2597,7 +2566,6 @@ impl Page {
                                                 if ui
                                                     .button("预览当前模式")
                                                     .outline()
-                                                    .small()
                                                     .disabled(busy)
                                                     .clicked()
                                                 {

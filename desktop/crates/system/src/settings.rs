@@ -7,8 +7,8 @@ use cpui::{IconName, Style, Ui};
 use serde_json::{Map, Value, json};
 
 use crate::model::{
-    FieldKind, ModuleSettingsData, SchemaField, SnapshotData, normalize_theme, state_label,
-    state_tone, theme_label,
+    FieldKind, ModuleSettingsData, SchemaField, SnapshotData, normalize_theme, normalize_ui_scale,
+    state_label, state_tone, theme_label, ui_scale_label,
 };
 
 #[derive(Debug, Clone)]
@@ -390,11 +390,11 @@ pub(crate) fn show(
     let mut cmd: Option<(String, Value)> = None;
     let t = ui.theme();
 
-    // Appearance section.
+    // Appearance & display scale section.
     ui.column()
         .w_fill()
-        .p(12)
-        .gap(10)
+        .p(16)
+        .gap(12)
         .bg_surface()
         .border(1, t.border)
         .rounded_lg()
@@ -405,8 +405,8 @@ pub(crate) fn show(
                 .items_center()
                 .gap(12)
                 .children(|ui| {
-                    ui.row().gap(8).items_center().children(|ui| {
-                        ui.icon(IconName::Palette).size(16).text_color(t.accent);
+                    ui.row().gap(10).items_center().children(|ui| {
+                        ui.icon(IconName::Palette).size(18).text_color(t.accent);
                         ui.column().gap(2).children(|ui| {
                             ui.text("外观主题").font_semibold();
                             ui.text(format_args!(
@@ -420,7 +420,6 @@ pub(crate) fn show(
                     let mut current_theme = normalize_theme(&data.theme).to_owned();
                     let changed = ui.row().disabled(data.busy).children(|ui| {
                         ui.segmented(&mut current_theme)
-                            .small()
                             .aria_label("外观主题")
                             .children(|group| {
                                 group
@@ -434,6 +433,42 @@ pub(crate) fn show(
                         cmd = Some(("theme".to_owned(), json!({ "theme": current_theme })));
                     }
                 });
+
+            ui.separator();
+
+            ui.row()
+                .w_fill()
+                .justify_between()
+                .items_center()
+                .gap(12)
+                .children(|ui| {
+                    ui.row().gap(10).items_center().children(|ui| {
+                        ui.icon(IconName::Monitor).size(18).text_color(t.accent);
+                        ui.column().gap(2).children(|ui| {
+                            ui.text("界面缩放").font_semibold();
+                            ui.text(format_args!(
+                                "当前：{}。整体放大或缩小文字与按钮，立即生效。",
+                                ui_scale_label(&data.ui_scale)
+                            ))
+                            .text_sm()
+                            .muted();
+                        });
+                    });
+                    let mut current_scale = normalize_ui_scale(&data.ui_scale).to_owned();
+                    let scale_changed = ui.row().disabled(data.busy).children(|ui| {
+                        ui.segmented(&mut current_scale)
+                            .aria_label("界面缩放")
+                            .children(|group| {
+                                group.item("compact".to_owned(), "紧凑");
+                                group.item("standard".to_owned(), "标准");
+                                group.item("comfortable".to_owned(), "舒适");
+                                group.item("large".to_owned(), "偏大");
+                            })
+                    });
+                    if scale_changed && cmd.is_none() {
+                        cmd = Some(("ui-scale".to_owned(), json!({ "uiScale": current_scale })));
+                    }
+                });
         });
 
     // Quick links matching GeneralSettingsView.
@@ -442,7 +477,6 @@ pub(crate) fn show(
             .button("管理组件")
             .icon(IconName::Modules)
             .outline()
-            .small()
             .clicked()
             && cmd.is_none()
         {
@@ -452,7 +486,6 @@ pub(crate) fn show(
             .button("系统维护")
             .icon(IconName::Wrench)
             .outline()
-            .small()
             .clicked()
             && cmd.is_none()
         {
@@ -462,7 +495,6 @@ pub(crate) fn show(
             .button("键盘快捷键")
             .icon(IconName::Keyboard)
             .outline()
-            .small()
             .clicked()
             && cmd.is_none()
         {
@@ -472,7 +504,6 @@ pub(crate) fn show(
             .button("查看日志")
             .icon(IconName::FileText)
             .outline()
-            .small()
             .clicked()
             && cmd.is_none()
         {
@@ -484,8 +515,8 @@ pub(crate) fn show(
     let selected = state.resolve_selected_module(data).map(ToOwned::to_owned);
     ui.column()
         .w_fill()
-        .p(12)
-        .gap(10)
+        .p(16)
+        .gap(12)
         .bg_surface()
         .border(1, t.border)
         .rounded_lg()
@@ -496,8 +527,8 @@ pub(crate) fn show(
                 .items_center()
                 .gap(8)
                 .children(|ui| {
-                    ui.row().gap(8).items_center().children(|ui| {
-                        ui.icon(IconName::Settings).size(16).text_color(t.accent);
+                    ui.row().gap(10).items_center().children(|ui| {
+                        ui.icon(IconName::Settings).size(18).text_color(t.accent);
                         ui.text("模块设置").font_semibold();
                     });
                     if let Some(module_id) = &selected
@@ -505,7 +536,6 @@ pub(crate) fn show(
                             .button("加载设置")
                             .icon(IconName::Refresh)
                             .outline()
-                            .small()
                             .disabled(data.busy)
                             .clicked()
                         && cmd.is_none()
@@ -522,12 +552,12 @@ pub(crate) fn show(
             }
 
             // Module picker chips.
-            ui.flow().w_fill().gap(6).children(|ui| {
+            ui.flow().w_fill().gap(8).children(|ui| {
                 for module_id in &data.settings_modules {
                     let is_selected = selected.as_deref() == Some(module_id.as_str());
                     let label = module_picker_label(data, module_id);
                     let clicked = ui.key(module_id, |ui| {
-                        let btn = ui.button(&label).small().disabled(data.busy);
+                        let btn = ui.button(&label).disabled(data.busy);
                         if is_selected {
                             btn.primary().clicked()
                         } else {
@@ -559,7 +589,6 @@ pub(crate) fn show(
                         if ui
                             .button("立即加载")
                             .primary()
-                            .small()
                             .disabled(data.busy)
                             .clicked()
                             && cmd.is_none()
@@ -610,7 +639,7 @@ pub(crate) fn show(
                             "该设置已更新为 v{latest_rev}，建议先同步最新内容后再修改。"
                         ))
                         .warning();
-                        if ui.button("同步最新").outline().small().clicked() {
+                        if ui.button("同步最新").outline().clicked() {
                             state.load_from_snapshot(&module_id, settings);
                         }
                     });
@@ -767,7 +796,6 @@ pub(crate) fn show(
                             .button("重试保存")
                             .icon(IconName::Refresh)
                             .danger()
-                            .small()
                             .disabled(!dirty || has_errors || data.busy)
                             .clicked()
                             && cmd.is_none()
@@ -821,7 +849,6 @@ pub(crate) fn show(
                         if ui
                             .button("放弃修改")
                             .outline()
-                            .small()
                             .disabled(!dirty || data.busy)
                             .clicked()
                         {
@@ -831,7 +858,6 @@ pub(crate) fn show(
                             .button("保存设置")
                             .icon(IconName::Save)
                             .primary()
-                            .small()
                             .disabled(!dirty || has_errors || data.busy)
                             .clicked()
                             && cmd.is_none()
@@ -846,8 +872,8 @@ pub(crate) fn show(
     // Per-module keyboard shortcuts section (links to shortcut center; displays real entries when provided).
     ui.column()
         .w_fill()
-        .p(12)
-        .gap(10)
+        .p(16)
+        .gap(12)
         .bg_surface()
         .border(1, t.border)
         .rounded_lg()
@@ -858,8 +884,8 @@ pub(crate) fn show(
                 .items_center()
                 .gap(12)
                 .children(|ui| {
-                    ui.row().gap(8).items_center().children(|ui| {
-                        ui.icon(IconName::Keyboard).size(16).text_color(t.accent);
+                    ui.row().gap(10).items_center().children(|ui| {
+                        ui.icon(IconName::Keyboard).size(18).text_color(t.accent);
                         ui.column().gap(2).children(|ui| {
                             ui.text("组件快捷键").font_semibold();
                             ui.text("可在快捷键设置中统一查看和修改快捷键。")
@@ -871,7 +897,6 @@ pub(crate) fn show(
                         .button("打开快捷键中心")
                         .icon(IconName::ExternalLink)
                         .outline()
-                        .small()
                         .clicked()
                         && cmd.is_none()
                     {

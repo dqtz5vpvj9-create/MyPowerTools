@@ -12,7 +12,7 @@ use tool_readiness::Readiness;
 use activation::{Options,Route};
 use anyhow::{Result,Context};
 use clap::Parser;
-use cpui::{App,AppControl,Ui,Window};
+use cpui::{App,AppControl,Appearance,Locale,Ui,Window};
 use pages::{Intent,Pages};
 use serde::{Deserialize,Serialize};
 use serde_json::{Value,json};
@@ -29,6 +29,50 @@ const MAX_VALID_COORD: f32 = 32_000.0;
 const MIN_VALID_WIDTH: f32 = 300.0;
 const MIN_VALID_HEIGHT: f32 = 200.0;
 const PLACEMENT_SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
+
+fn normalize_ui_scale(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "compact" => "compact",
+        "comfortable" => "comfortable",
+        "large" => "large",
+        _ => "standard",
+    }
+}
+
+fn ui_scale_zoom(raw: &str) -> f32 {
+    match normalize_ui_scale(raw) {
+        "compact" => 0.90,
+        "comfortable" => 1.15,
+        "large" => 1.30,
+        _ => 1.0,
+    }
+}
+
+fn parse_appearance(raw: &str) -> Appearance {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "light" => Appearance::Light,
+        "dark" => Appearance::Dark,
+        _ => Appearance::System,
+    }
+}
+
+fn load_saved_shell_preferences(root: &Path) -> (String, String) {
+    let path = root.join("state").join("shell-preferences.json");
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return ("system".to_owned(), "standard".to_owned());
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return ("system".to_owned(), "standard".to_owned());
+    };
+    let theme = match val.get("theme").and_then(Value::as_str).unwrap_or("system").trim().to_ascii_lowercase().as_str() {
+        "light" => "light",
+        "dark" => "dark",
+        _ => "system",
+    }
+    .to_owned();
+    let ui_scale = normalize_ui_scale(val.get("uiScale").and_then(Value::as_str).unwrap_or("standard")).to_owned();
+    (theme, ui_scale)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 struct WindowPlacement {
@@ -159,7 +203,9 @@ impl PlacementTracker {
         }
         let maximized = ui.window_maximized();
         let pos = ui.window_position();
-        let size = ui.window_size();
+        let zoom = ui.zoom().max(0.5);
+        let raw_size = ui.window_size();
+        let size = (raw_size.0 * zoom, raw_size.1 * zoom);
         self.record_sample(pos, size, maximized, Instant::now());
     }
 
@@ -293,22 +339,26 @@ struct Desktop {
     closing:bool,
     focus:bool,
     event_seq:u64,
+    applied_theme:String,
+    applied_zoom:f32,
     placement:PlacementTracker,
     #[cfg(windows)] rest:rest::Rest,
 }
 
 impl Desktop {
-    fn new(route:Route,tx:async_queue::Sender<Action>)->Self{
+    fn new(route:Route,tx:async_queue::Sender<Action>,saved_theme:String,saved_ui_scale:String)->Self{
         let (send,rx)=mpsc::channel();
         #[cfg(windows)] let prompt=rest::matches_route(&route);
         #[cfg(windows)] let route=if prompt{Route::new("home","")}else{route};
         #[cfg(windows)] let mut rest=rest::Rest::default();
         #[cfg(windows)] {rest.only=prompt;rest.requested=prompt;}
         let bus=Bus{send,waker:Arc::new(OnceLock::new())};
+        let initial_zoom=ui_scale_zoom(&saved_ui_scale);
         Self{#[cfg(windows)] rest,shell:Default::default(),pages:Default::default(),current:route,previous:Route::new("home",""),
-            data:json!({"connected":false,"_busy":false,"theme":"system","logs":[],"moduleSettings":{}}),
+            data:json!({"connected":false,"_busy":false,"theme":saved_theme,"uiScale":saved_ui_scale,"logs":[],"moduleSettings":{}}),
             local:HashMap::new(),read_states:HashMap::new(),recent:VecDeque::new(),pending:HashMap::new(),serial:0,
-            rx,tx,bus,start:None,connected:false,closing:false,focus:false,event_seq:0,placement:PlacementTracker::default()}
+            rx,tx,bus,start:None,connected:false,closing:false,focus:false,event_seq:0,
+            applied_theme:saved_theme,applied_zoom:initial_zoom,placement:PlacementTracker::default()}
     }
     fn key(&self)->&str{&self.current.id}
     fn tool(&self,key:&str)->Option<&Value>{
@@ -435,6 +485,16 @@ impl Desktop {
             let was=self.tool(id).is_some_and(|t|t["favorite"]==true);
             args["favorite"]=json!(!was);
         }
+        if name=="theme"{
+            if let Some(theme)=args["theme"].as_str(){
+                self.data["theme"]=json!(theme);
+            }
+        }
+        if name=="ui-scale"{
+            if let Some(scale)=args["uiScale"].as_str(){
+                self.data["uiScale"]=json!(normalize_ui_scale(scale));
+            }
+        }
         if name=="logs.export"{
             let text=self.data["logs"].as_array().into_iter().flatten().map(|r|{
                 format!("{} [{}] {}  {}\n",r["time"].as_str().unwrap_or_default(),r["level"].as_str().unwrap_or_default(),
@@ -467,7 +527,7 @@ impl Desktop {
             self.publish_read_states();
         }
         match a.command.as_str(){
-            "favorite"|"opened"|"theme"|"shortcuts.apply"=>{
+            "favorite"|"opened"|"theme"|"ui-scale"|"shortcuts.apply"=>{
                 if value.is_object(){merge(&mut self.data,value);set_favorites(&mut self.data);self.publish_read_states();}
             }
             "settings.load"|"settings.save"=>{
@@ -629,11 +689,17 @@ impl App for Desktop{
         if track_main {
             self.placement.observe(ui);
         }
-        match self.data["theme"].as_str(){
-            Some("light")=>ui.with_theme(mpt_workspace::light_theme(),|ui|self.draw(ui)),
-            Some("dark")=>ui.with_theme(mpt_workspace::dark_theme(),|ui|self.draw(ui)),
-            _=>self.draw(ui),
+        let desired_theme = self.data["theme"].as_str().unwrap_or("system");
+        if self.applied_theme != desired_theme {
+            ui.set_appearance(parse_appearance(desired_theme));
+            self.applied_theme = desired_theme.to_owned();
         }
+        let desired_zoom = ui_scale_zoom(self.data["uiScale"].as_str().unwrap_or("standard"));
+        if (self.applied_zoom - desired_zoom).abs() > 0.001 {
+            ui.set_zoom(desired_zoom);
+            self.applied_zoom = desired_zoom;
+        }
+        self.draw(ui);
     }
     fn close_requested(&mut self, window:Window)->bool{
         #[cfg(windows)] self.rest_close(window);
@@ -668,7 +734,10 @@ pub fn run()->Result<()>{
     let route=options.route()?;
     let root=match options.data_root{Some(root)=>root,None=>mpt_catalog::data_root()?};
     let (tx,requests)=async_queue::channel(48);
-    let mut desktop=Desktop::new(route.clone(),tx);
+    let (saved_theme, saved_ui_scale) = load_saved_shell_preferences(&root);
+    let initial_appearance = parse_appearance(&saved_theme);
+    let initial_zoom = ui_scale_zoom(&saved_ui_scale);
+    let mut desktop=Desktop::new(route.clone(),tx,saved_theme,saved_ui_scale);
     let Some(_instance)=activation::Instance::acquire(&root,&route,desktop.bus.clone())? else{return Ok(())};
     let saved_placement=WindowPlacement::load(&root);
     desktop.placement.attach(root.clone(),saved_placement);
@@ -677,7 +746,10 @@ pub fn run()->Result<()>{
     desktop.start=Some((root,requests,runtime.handle().clone()));
     let title=if std::env::var_os("MPT_RUST_DEV").is_some(){"MyPowerTools Dev"}else{"MyPowerTools"};
     let settings=cpui::Options::new(title).min_size(MIN_WINDOW_WIDTH,MIN_WINDOW_HEIGHT)
-        .themes(mpt_workspace::light_theme(),mpt_workspace::dark_theme());
+        .themes(mpt_workspace::light_theme(),mpt_workspace::dark_theme())
+        .appearance(initial_appearance)
+        .zoom(initial_zoom)
+        .locale(Locale::zh_cn());
     let settings=if let Some(p)=saved_placement{
         settings.size(p.width,p.height).position(p.x,p.y).maximized(p.maximized)
     }else{
@@ -822,6 +894,32 @@ mod window_placement_tests {
             .expect("should reposition onto primary");
         assert!(primary.contains(moved.0, moved.1));
         assert_eq!(moved, (40.0, 40.0));
+    }
+
+    #[test]
+    fn saved_shell_preferences_load_theme_and_ui_scale() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert_eq!(
+            load_saved_shell_preferences(dir.path()),
+            ("system".to_owned(), "standard".to_owned())
+        );
+
+        let state_dir = dir.path().join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::write(
+            state_dir.join("shell-preferences.json"),
+            r#"{"theme":"Dark","uiScale":"comfortable"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            load_saved_shell_preferences(dir.path()),
+            ("dark".to_owned(), "comfortable".to_owned())
+        );
+        assert!((ui_scale_zoom("compact") - 0.90).abs() < f32::EPSILON);
+        assert!((ui_scale_zoom("standard") - 1.0).abs() < f32::EPSILON);
+        assert!((ui_scale_zoom("comfortable") - 1.15).abs() < f32::EPSILON);
+        assert!((ui_scale_zoom("large") - 1.30).abs() < f32::EPSILON);
+        assert!((ui_scale_zoom("invalid") - 1.0).abs() < f32::EPSILON);
     }
 }
 

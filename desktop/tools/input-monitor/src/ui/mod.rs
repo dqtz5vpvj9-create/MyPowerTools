@@ -390,7 +390,6 @@ impl Page {
                     ui.alert(err_body).danger().title(err_title);
                     if ui
                         .button(if is_capture_err { "刷新状态" } else { "重试" })
-                        .small()
                         .outline()
                         .disabled(busy)
                         .clicked()
@@ -941,7 +940,6 @@ impl Page {
             ui.alert(body).tone(tone).title(title);
             if ui
                 .button(btn_label)
-                .small()
                 .when(primary, |b| b.primary())
                 .when(!primary, |b| b.outline())
                 .icon(btn_icon)
@@ -1056,7 +1054,6 @@ impl Page {
                 .children(|ui| {
                     if ui
                         .button("刷新")
-                        .small()
                         .primary()
                         .icon(IconName::Refresh)
                         .disabled(busy)
@@ -1090,14 +1087,13 @@ impl Page {
 
             ui.spacer();
 
-            ui.segmented(&mut self.tab).small().children(|g| {
+            ui.segmented(&mut self.tab).children(|g| {
                 g.item(PageTab::Overview, "概览");
                 g.item(PageTab::Settings, "设置");
             });
 
             if ui
                 .button("开始休息")
-                .small()
                 .outline()
                 .disabled(busy)
                 .clicked()
@@ -1112,7 +1108,6 @@ impl Page {
             };
             if ui
                 .button(pause_label)
-                .small()
                 .when(self.cached.is_paused, |b| b.primary())
                 .when(!self.cached.is_paused, |b| b.outline())
                 .icon(if self.cached.is_paused {
@@ -1139,7 +1134,6 @@ impl Page {
             };
             if ui
                 .button(cap_label)
-                .small()
                 .outline()
                 .icon(cap_icon)
                 .disabled(busy || cap_pending)
@@ -1150,7 +1144,6 @@ impl Page {
 
             if ui
                 .button("刷新")
-                .small()
                 .outline()
                 .icon(IconName::Refresh)
                 .disabled(busy)
@@ -1161,7 +1154,6 @@ impl Page {
 
             if ui
                 .button("清除数据")
-                .small()
                 .outline()
                 .icon(IconName::Trash)
                 .disabled(busy)
@@ -1194,7 +1186,7 @@ impl Page {
             ui.flow().w_fill().gap(12).items_center().children(|ui| {
                 ui.row().gap(6).items_center().children(|ui| {
                     ui.text("周期").text_sm().muted();
-                    let changed = ui.segmented(&mut self.grain).small().children(|g| {
+                    let changed = ui.segmented(&mut self.grain).children(|g| {
                         g.item("day", "日");
                         g.item("month", "月");
                         g.item("quarter", "季");
@@ -1207,7 +1199,7 @@ impl Page {
 
                 ui.row().gap(6).items_center().children(|ui| {
                     ui.text("内容").text_sm().muted();
-                    let changed = ui.segmented(&mut self.dimension).small().children(|g| {
+                    let changed = ui.segmented(&mut self.dimension).children(|g| {
                         g.item("all", "所有");
                         g.item("keyboard", "键盘");
                         g.item("mouse", "鼠标");
@@ -1222,7 +1214,6 @@ impl Page {
                     ui.text("应用类型").text_sm().muted();
                     if ui
                         .select(&mut self.category, &FILTER_CATEGORIES)
-                        .small()
                         .w(110)
                         .changed()
                         && !busy
@@ -1269,7 +1260,6 @@ impl Page {
                     if self.show_back_to_today()
                         && ui
                             .button(self.current_period_label())
-                            .small()
                             .outline()
                             .disabled(busy)
                             .clicked()
@@ -1502,7 +1492,6 @@ impl Page {
                                     .text_align(Align::End);
                                 if ui
                                     .select(&mut chosen_cat, &OVERRIDE_CATEGORIES)
-                                    .small()
                                     .w(88)
                                     .changed()
                                     && !busy
@@ -1544,12 +1533,11 @@ impl Page {
                         .text_sm()
                         .muted();
                     ui.row().w_fill().gap(8).justify_end().children(|ui| {
-                        if ui.button("取消").small().outline().clicked() {
+                        if ui.button("取消").outline().clicked() {
                             self.show_clear_confirm = false;
                         }
                         if ui
                             .button("确认清除")
-                            .small()
                             .danger()
                             .disabled(busy)
                             .clicked()

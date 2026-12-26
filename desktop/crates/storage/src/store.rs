@@ -377,6 +377,14 @@ impl Store {
         self.appearance.set_theme(theme)
     }
 
+    pub fn ui_scale(&self) -> String {
+        self.appearance.current_ui_scale()
+    }
+
+    pub fn set_ui_scale(&self, scale: &str) -> Result<ShellPreferences> {
+        self.appearance.set_ui_scale(scale)
+    }
+
     pub fn get_label(&self, key: &str) -> Option<String> {
         self.labels.get(key)
     }

@@ -819,7 +819,7 @@ pub(crate) fn draw_file_badge(ui: &mut Ui<'_>, label: &str, is_image: bool) {
         .bg(bg)
         .center()
         .children(|ui| {
-            ui.text(label).text_size(10).font_bold().text_color(fg);
+            ui.text(label).text_sm().font_bold().text_color(fg);
         });
 }
 
@@ -958,7 +958,6 @@ pub(crate) fn draw_receive_settings_fields(
             .button("选目录")
             .icon(IconName::FolderOpen)
             .outline()
-            .small()
             .clicked()
         {
             ui.show_file_dialog(
@@ -1001,7 +1000,6 @@ pub(crate) fn draw_receive_settings_fields(
     if ui
         .button("保存设置")
         .primary()
-        .small()
         .disabled(page.state.meta.busy)
         .clicked()
     {
@@ -1024,7 +1022,7 @@ pub(crate) fn draw_receive_settings_fields(
 }
 
 pub(crate) fn copy_code_button(ui: &mut Ui<'_>, label: &str, value: &str) -> bool {
-    if ui.button(label).icon(IconName::Copy).outline().small().clicked() {
+    if ui.button(label).icon(IconName::Copy).outline().clicked() {
         ui.copy_text(value);
         true
     } else {

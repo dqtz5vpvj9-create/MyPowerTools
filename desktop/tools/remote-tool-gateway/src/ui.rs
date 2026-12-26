@@ -88,46 +88,44 @@ impl Page {
             emitted = Some(inspect_with_catalog_command());
         }
 
-        let compact = ui.theme().compact();
-        ui.with_theme(compact, |ui| {
-            ui.column().fill().p(12).gap(10).children(|ui| {
-                self.render_status_bar(ui, &view, &mut emitted);
+        ui.column().fill().p(16).gap(12).children(|ui| {
+            self.render_status_bar(ui, &view, &mut emitted);
 
-                if !view.host_error.is_empty() {
-                    let msg = plain_user_message(
-                        &view.host_error,
-                        "暂时没能完成这次操作，请点击刷新后重试。",
-                    );
-                    ui.alert(msg).danger().title("操作失败");
-                }
-                if !view.listener_error.is_empty() {
-                    let msg = plain_user_message(
-                        &view.listener_error,
-                        "当前没能开启连接监听，请检查网络地址和端口后重试。",
-                    );
-                    ui.alert(msg).warning().title("监听提示");
-                }
-                if !view.catalog_error.is_empty()
-                    || (view.has_gateway_data && view.catalog.is_empty())
+            if !view.host_error.is_empty() {
+                let msg = plain_user_message(
+                    &view.host_error,
+                    "暂时没能完成这次操作，请点击刷新后重试。",
+                );
+                ui.alert(msg).danger().title("操作失败");
+            }
+            if !view.listener_error.is_empty() {
+                let msg = plain_user_message(
+                    &view.listener_error,
+                    "当前没能开启连接监听，请检查网络地址和端口后重试。",
+                );
+                ui.alert(msg).warning().title("监听提示");
+            }
+            if !view.catalog_error.is_empty()
+                || (view.has_gateway_data && view.catalog.is_empty())
+            {
+                self.render_catalog_recovery_banner(ui, &view, &mut emitted);
+            }
+            if !self.last_claimed_notice.is_empty() {
+                if ui
+                    .alert(self.last_claimed_notice.as_str())
+                    .primary()
+                    .title("已同意执行")
+                    .closable()
+                    .closed()
                 {
-                    self.render_catalog_recovery_banner(ui, &view, &mut emitted);
+                    self.last_claimed_notice.clear();
                 }
-                if !self.last_claimed_notice.is_empty() {
-                    if ui
-                        .alert(self.last_claimed_notice.as_str())
-                        .primary()
-                        .title("已同意执行")
-                        .closable()
-                        .closed()
-                    {
-                        self.last_claimed_notice.clear();
-                    }
-                }
+            }
 
-                // Surface pending desktop confirmations prominently on every tab.
-                let waiting_count = view.pending.iter().filter(|p| !p.claimed).count();
-                if waiting_count > 0 && self.tab != Tab::Pending {
-                    let msg = format!(
+            // Surface pending desktop confirmations prominently on every tab.
+            let waiting_count = view.pending.iter().filter(|p| !p.claimed).count();
+            if waiting_count > 0 && self.tab != Tab::Pending {
+                let msg = format!(
                         "有 {waiting_count} 条来自手机的敏感操作正在等待电脑确认；点击确认后才会执行。"
                     );
                     ui.row()
@@ -142,7 +140,7 @@ impl Page {
                         .children(|ui| {
                             ui.icon(IconName::Warning).size(15);
                             ui.text(msg).text_sm().w_fill();
-                            if ui.button("立即查看").outline().small().clicked() {
+                            if ui.button("立即查看").outline().clicked() {
                                 self.tab = Tab::Pending;
                             }
                         });
@@ -183,10 +181,9 @@ impl Page {
                             self.render_grants_list_card(ui, &view, &mut emitted);
                             self.render_grant_editor_card(ui, &view, &mut emitted);
                         }
-                        Tab::Activity => {
-                            self.render_activity_section(ui, &view);
-                        }
-                    });
+                    Tab::Activity => {
+                        self.render_activity_section(ui, &view);
+                    }
                 });
             });
         });
@@ -321,7 +318,6 @@ impl Page {
                 if ui
                     .button("刷新")
                     .outline()
-                    .small()
                     .icon(IconName::Refresh)
                     .disabled(view.busy)
                     .clicked()
@@ -373,7 +369,6 @@ impl Page {
                 if ui
                     .button(CATALOG_REFRESH_LABEL)
                     .outline()
-                    .small()
                     .icon(IconName::Refresh)
                     .disabled(view.busy)
                     .clicked()
@@ -418,7 +413,6 @@ impl Page {
                 if ui
                     .button(nav_label)
                     .primary()
-                    .small()
                     .icon(IconName::Key)
                     .clicked()
                 {
@@ -428,7 +422,6 @@ impl Page {
                     && ui
                         .button(START_LISTENER_NOW_LABEL)
                         .outline()
-                        .small()
                         .icon(IconName::Play)
                         .disabled(view.busy)
                         .clicked()
@@ -447,7 +440,6 @@ impl Page {
                     && ui
                         .button(OPERATION_REFRESH_LABEL)
                         .outline()
-                        .small()
                         .icon(IconName::Refresh)
                         .disabled(view.busy)
                         .clicked()
@@ -484,7 +476,6 @@ impl Page {
                     .text_input(&mut self.address_draft)
                     .placeholder("本机 Tailscale IP")
                     .mono()
-                    .small()
                     .w_fill()
                     .changed()
                 {
@@ -494,7 +485,6 @@ impl Page {
                     .text_input(&mut self.port_draft)
                     .placeholder("49541")
                     .mono()
-                    .small()
                     .w(104)
                     .changed()
                 {
@@ -533,7 +523,6 @@ impl Page {
                 if ui
                     .button("开启监听 / 应用地址")
                     .primary()
-                    .small()
                     .icon(IconName::Play)
                     .disabled(view.busy || port_invalid)
                     .clicked()
@@ -550,7 +539,6 @@ impl Page {
                 if ui
                     .button("停止监听")
                     .outline()
-                    .small()
                     .icon(IconName::Stop)
                     .disabled(view.busy || !view.listener.running)
                     .clicked()
@@ -664,7 +652,6 @@ impl Page {
                             if ui
                                 .button("在本机执行并确认")
                                 .primary()
-                                .small()
                                 .icon(IconName::Check)
                                 .disabled(view.busy)
                                 .clicked()
@@ -677,7 +664,6 @@ impl Page {
                             if ui
                                 .button("拒绝")
                                 .danger()
-                                .small()
                                 .icon(IconName::Close)
                                 .disabled(view.busy)
                                 .clicked()
@@ -731,7 +717,6 @@ impl Page {
                 if ui
                     .button("复制连接码")
                     .primary()
-                    .small()
                     .icon(IconName::Copy)
                     .clicked()
                 {
@@ -740,7 +725,6 @@ impl Page {
                 if ui
                     .button("隐藏并清除")
                     .outline()
-                    .small()
                     .icon(IconName::EyeOff)
                     .clicked()
                 {
@@ -770,7 +754,6 @@ impl Page {
                         && ui
                             .button(OPEN_LISTENER_NAV_LABEL)
                             .outline()
-                            .small()
                             .clicked()
                     {
                         self.tab = Tab::Overview;
@@ -809,7 +792,6 @@ impl Page {
                                     if ui
                                         .button("显示连接码")
                                         .outline()
-                                        .small()
                                         .icon(IconName::Key)
                                         .disabled(view.busy || !view.listener.running)
                                         .clicked()
@@ -822,7 +804,6 @@ impl Page {
                                     if ui
                                         .button("编辑权限")
                                         .outline()
-                                        .small()
                                         .icon(IconName::Edit)
                                         .disabled(view.busy)
                                         .clicked()
@@ -837,7 +818,6 @@ impl Page {
                                     if ui
                                         .button("撤销授权")
                                         .danger()
-                                        .small()
                                         .icon(IconName::Trash)
                                         .disabled(view.busy)
                                         .clicked()
@@ -883,7 +863,7 @@ impl Page {
                 })
                 .font_semibold();
                 ui.spacer();
-                if is_editing && ui.button("取消编辑").ghost().small().clicked() {
+                if is_editing && ui.button("取消编辑").ghost().clicked() {
                     self.editing_grant_id.clear();
                     self.device_name_draft.clear();
                     self.allow_elevated_draft = false;
@@ -893,14 +873,12 @@ impl Page {
 
             ui.text_input(&mut self.device_name_draft)
                 .placeholder("设备名称，例如：我的手机")
-                .small()
                 .w_fill();
             ui.checkbox(&mut self.allow_elevated_draft, GRANT_ALLOW_HIGH_IMPACT_LABEL);
             ui.text_input(&mut self.command_filter)
                 .placeholder("筛选操作名称、编号或模块")
                 .icon(IconName::Search)
                 .clearable()
-                .small()
                 .w_fill();
 
             let filter = self.command_filter.trim().to_ascii_lowercase();
@@ -932,7 +910,6 @@ impl Page {
                                     if ui
                                         .button(OPERATION_REFRESH_LABEL)
                                         .outline()
-                                        .small()
                                         .icon(IconName::Refresh)
                                         .disabled(view.busy)
                                         .clicked()
@@ -989,7 +966,6 @@ impl Page {
                     if ui
                         .button(OPEN_LISTENER_NAV_LABEL)
                         .outline()
-                        .small()
                         .clicked()
                     {
                         self.tab = Tab::Overview;
@@ -1005,7 +981,6 @@ impl Page {
             if ui
                 .button(btn_label)
                 .primary()
-                .small()
                 .disabled(!can_submit)
                 .clicked()
             {

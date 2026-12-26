@@ -62,7 +62,6 @@ pub fn draw_overview(
                     if ui
                         .button("重试连接")
                         .primary()
-                        .small()
                         .disabled(busy)
                         .clicked()
                     {
@@ -72,7 +71,6 @@ pub fn draw_overview(
                     if ui
                         .button("前往参数设置")
                         .outline()
-                        .small()
                         .disabled(busy)
                         .clicked()
                     {
@@ -82,7 +80,6 @@ pub fn draw_overview(
                     if ui
                         .button("读取本地状态")
                         .outline()
-                        .small()
                         .disabled(busy)
                         .clicked()
                     {
@@ -100,7 +97,6 @@ pub fn draw_overview(
                     if ui
                         .button("重试连接")
                         .primary()
-                        .small()
                         .disabled(busy)
                         .clicked()
                     {
@@ -110,7 +106,6 @@ pub fn draw_overview(
                     if ui
                         .button("前往参数设置")
                         .outline()
-                        .small()
                         .disabled(busy)
                         .clicked()
                     {
@@ -205,7 +200,6 @@ pub fn draw_overview(
                 if ui
                     .button("检测状态")
                     .outline()
-                    .small()
                     .disabled(busy)
                     .clicked()
                 {
@@ -215,7 +209,6 @@ pub fn draw_overview(
                 if ui
                     .button("设备检查")
                     .outline()
-                    .small()
                     .disabled(busy)
                     .clicked()
                 {
@@ -225,7 +218,6 @@ pub fn draw_overview(
                 if ui
                     .button("一键自检")
                     .outline()
-                    .small()
                     .disabled(busy)
                     .clicked()
                 {
@@ -235,7 +227,6 @@ pub fn draw_overview(
                 if ui
                     .button("启动后台服务")
                     .outline()
-                    .small()
                     .disabled(busy)
                     .clicked()
                 {
@@ -245,7 +236,6 @@ pub fn draw_overview(
                 if ui
                     .button("启动功耗监测")
                     .outline()
-                    .small()
                     .disabled(busy)
                     .clicked()
                 {
@@ -255,7 +245,6 @@ pub fn draw_overview(
                 if ui
                     .button("停止功耗监测")
                     .outline()
-                    .small()
                     .disabled(busy)
                     .clicked()
                 {
@@ -265,7 +254,6 @@ pub fn draw_overview(
                 if ui
                     .button("在浏览器中打开面板")
                     .link()
-                    .small()
                     .disabled(busy)
                     .tooltip("在浏览器中打开本机管理网页")
                     .clicked()
@@ -289,13 +277,11 @@ pub fn draw_overview(
             ui.row().w_fill().gap(8).items_center().children(|ui| {
                 ui.text("重启原因").text_sm().muted();
                 ui.text_input(&mut state.restart_reason)
-                    .small()
                     .placeholder("填写重启备注（可选）")
                     .w_fill();
                 if ui
                     .button("重启后台服务")
                     .danger()
-                    .small()
                     .disabled(busy)
                     .clicked()
                 {
@@ -346,7 +332,6 @@ pub fn draw_charts(
                 if ui
                     .button("立即记录")
                     .primary()
-                    .small()
                     .disabled(busy)
                     .clicked()
                 {
@@ -355,7 +340,6 @@ pub fn draw_charts(
                 if ui
                     .button("清空曲线")
                     .outline()
-                    .small()
                     .icon(IconName::Trash)
                     .disabled(busy || state.history.is_empty())
                     .clicked()
@@ -468,14 +452,12 @@ pub fn draw_events(
                 }
             }
             ui.text_input(&mut state.events_filter)
-                .small()
                 .placeholder("搜索记录")
                 .w(220);
             ui.spacer();
             if ui
                 .button("刷新记录")
                 .primary()
-                .small()
                 .icon(IconName::Refresh)
                 .disabled(busy)
                 .clicked()
@@ -575,7 +557,6 @@ pub fn draw_config(
             if ui
                 .button("重新读取")
                 .outline()
-                .small()
                 .disabled(busy)
                 .clicked()
             {
@@ -613,7 +594,6 @@ fn draw_facade_config(
             if ui
                 .button("保存设置")
                 .primary()
-                .small()
                 .disabled(busy)
                 .clicked()
             {
@@ -630,21 +610,20 @@ fn draw_facade_config(
         let d = &mut state.facade_draft;
         ui.grid_cols(2).gap(10).children(|ui| {
             ui.field("面板地址（自动生成）").children(|ui| {
-                ui.text_input(&mut d.base_url).mono().small().read_only();
+                ui.text_input(&mut d.base_url).mono().read_only();
             });
             ui.field("系统任务名称（固定）").children(|ui| {
                 ui.text_input(&mut d.scheduled_task_name)
                     .mono()
-                    .small()
                     .read_only();
             });
             ui.field("状态路径").children(|ui| {
-                if ui.text_input(&mut d.status_path).mono().small().changed() {
+                if ui.text_input(&mut d.status_path).mono().changed() {
                     state.facade_dirty = true;
                 }
             });
             ui.field("记录路径").children(|ui| {
-                if ui.text_input(&mut d.events_path).mono().small().changed() {
+                if ui.text_input(&mut d.events_path).mono().changed() {
                     state.facade_dirty = true;
                 }
             });
@@ -653,7 +632,6 @@ fn draw_facade_config(
                     if ui
                         .text_input(&mut d.energy_server_base_url)
                         .mono()
-                        .small()
                         .changed()
                     {
                         state.facade_dirty = true;
@@ -663,14 +641,13 @@ fn draw_facade_config(
                 if ui
                     .text_input(&mut d.energy_status_path)
                     .mono()
-                    .small()
                     .changed()
                 {
                     state.facade_dirty = true;
                 }
             });
             ui.field("ADB 路径").children(|ui| {
-                if ui.text_input(&mut d.adb_path).mono().small().changed() {
+                if ui.text_input(&mut d.adb_path).mono().changed() {
                     state.facade_dirty = true;
                 }
             });
@@ -679,7 +656,6 @@ fn draw_facade_config(
                     if ui
                         .text_input(&mut d.service_log_path)
                         .mono()
-                        .small()
                         .changed()
                     {
                         state.facade_dirty = true;
@@ -691,7 +667,6 @@ fn draw_facade_config(
             ui.field("目标温度 (°C, 0–120)").children(|ui| {
                 if ui
                     .text_input(&mut d.target_temperature_c)
-                    .small()
                     .changed()
                 {
                     state.facade_dirty = true;
@@ -700,14 +675,13 @@ fn draw_facade_config(
             ui.field("刷新间隔（秒，5–3600）").children(|ui| {
                 if ui
                     .text_input(&mut d.poll_interval_seconds)
-                    .small()
                     .changed()
                 {
                     state.facade_dirty = true;
                 }
             });
             ui.field("最多保留记录数（1–500）").children(|ui| {
-                if ui.text_input(&mut d.event_limit).small().changed() {
+                if ui.text_input(&mut d.event_limit).changed() {
                     state.facade_dirty = true;
                 }
             });
@@ -732,7 +706,6 @@ fn draw_runtime_config(
             if ui
                 .button("测试连接")
                 .outline()
-                .small()
                 .disabled(busy)
                 .clicked()
             {
@@ -747,7 +720,6 @@ fn draw_runtime_config(
             if ui
                 .button("仅保存")
                 .outline()
-                .small()
                 .disabled(busy)
                 .tooltip("仅保存设置，不重启正在运行的后台服务")
                 .clicked()
@@ -763,7 +735,6 @@ fn draw_runtime_config(
             if ui
                 .button("保存并重启服务")
                 .primary()
-                .small()
                 .disabled(busy)
                 .clicked()
             {
@@ -805,7 +776,6 @@ fn draw_runtime_config(
         ui.field("ADB 设备编号（多个用逗号隔开）").children(|ui| {
             if ui
                 .text_input(&mut d.adb_serials)
-                .small()
                 .mono()
                 .placeholder("例如 host:5555,device-serial")
                 .changed()
@@ -854,7 +824,6 @@ fn draw_runtime_config(
                         ui.text_input(&mut state.amap_key_input)
                             .password()
                             .revealable()
-                            .small()
                             .placeholder(amap_placeholder);
                     });
             });
@@ -893,14 +862,13 @@ fn draw_runtime_config(
         ui.grid_cols(4).gap(8).children(|ui| {
             labeled_input(ui, "功耗监测地址", &mut draft.energy_server_url, dirty, true);
             ui.field("连接方式").children(|ui| {
-                if ui.select(&mut backend, ENERGY_BACKENDS).small().w_fill().changed() {
+                if ui.select(&mut backend, ENERGY_BACKENDS).w_fill().changed() {
                     *dirty = true;
                 }
             });
             ui.field("选择方式").children(|ui| {
                 if ui
                     .select(&mut selector_mode, METER_SELECTORS)
-                    .small()
                     .w_fill()
                     .changed()
                 {
@@ -956,7 +924,6 @@ fn draw_runtime_config(
                     ui.text_input(&mut state.smtp_password_input)
                         .password()
                         .revealable()
-                        .small()
                         .placeholder(smtp_placeholder);
                 });
         });
@@ -993,14 +960,12 @@ pub fn draw_logs(
         ui.flow().w_fill().gap(8).items_center().children(|ui| {
             ui.tabs(&mut state.log_view_mode, LOG_MODES).line();
             ui.text_input(&mut state.log_filter)
-                .small()
                 .placeholder("搜索日志")
                 .w(200);
             ui.spacer();
             if ui
                 .button("刷新日志")
                 .outline()
-                .small()
                 .icon(IconName::Refresh)
                 .disabled(busy)
                 .clicked()
@@ -1010,7 +975,6 @@ pub fn draw_logs(
             if ui
                 .button("设备检查")
                 .outline()
-                .small()
                 .disabled(busy)
                 .clicked()
             {
@@ -1019,7 +983,6 @@ pub fn draw_logs(
             if ui
                 .button("一键自检")
                 .primary()
-                .small()
                 .disabled(busy)
                 .clicked()
             {
@@ -1197,7 +1160,6 @@ fn draw_saved_schedules_card(ui: &mut Ui<'_>, state: &mut PageState, busy: bool)
             if ui
                 .button("调整计划")
                 .outline()
-                .small()
                 .disabled(busy)
                 .clicked()
             {
@@ -1352,7 +1314,7 @@ fn labeled_input(
     mono: bool,
 ) {
     ui.field(label).children(|ui| {
-        let input = ui.text_input(value).small();
+        let input = ui.text_input(value);
         let resp = if mono {
             input.mono().response()
         } else {

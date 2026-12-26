@@ -88,7 +88,7 @@ pub fn sidebar_section_label(ui: &mut Ui<'_>, label: impl Display) {
     let t = ui.theme();
     ui.row().w_fill().px(10).pt(10).pb(3).children(|ui| {
         ui.text(label)
-            .text_size(11)
+            .text_sm()
             .font_semibold()
             .letter_spacing(0.4)
             .text_color(t.muted_foreground)

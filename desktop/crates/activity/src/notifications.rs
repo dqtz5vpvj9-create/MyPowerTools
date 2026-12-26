@@ -145,7 +145,6 @@ pub fn show(
                             IconName::EyeOff
                         })
                         .outline()
-                        .small()
                         .disabled(item.id.is_empty());
                     if btn.clicked() {
                         emit_cmd(
@@ -159,7 +158,6 @@ pub fn show(
                     .button("刷新")
                     .icon(IconName::Refresh)
                     .outline()
-                    .small()
                     .loading(data.busy)
                     .clicked()
                 {
@@ -169,7 +167,6 @@ pub fn show(
                     .button("清空通知")
                     .icon(IconName::Trash)
                     .danger()
-                    .small()
                     .disabled(total == 0);
                 if clear_btn.clicked() {
                     ui.open_dialog(CLEAR_DIALOG_KEY);
@@ -203,7 +200,6 @@ pub fn show(
                 .placeholder("搜索标题、正文、模块或时间…")
                 .icon(IconName::Search)
                 .clearable()
-                .small()
                 .w(260)
                 .response();
             state.search_focused = search_resp.focused();
@@ -214,7 +210,6 @@ pub fn show(
             }
 
             ui.segmented(&mut state.read_filter)
-                .small()
                 .aria_label("已读状态筛选")
                 .children(|group| {
                     group.item(ReadFilter::All, "全部");
@@ -223,7 +218,6 @@ pub fn show(
                 });
 
             ui.segmented(&mut state.level_filter)
-                .small()
                 .aria_label("通知级别筛选")
                 .children(|group| {
                     group.item(LevelFilter::All, "全部级别");
@@ -240,7 +234,6 @@ pub fn show(
                     .button("清除筛选")
                     .icon(IconName::Close)
                     .ghost()
-                    .small()
                     .clicked()
             {
                 state.reset_filters();
@@ -272,7 +265,6 @@ pub fn show(
                         .button("刷新")
                         .icon(IconName::Refresh)
                         .primary()
-                        .small()
                         .loading(data.busy)
                         .clicked()
                     {
@@ -289,7 +281,6 @@ pub fn show(
                     .button("清除筛选")
                     .icon(IconName::Close)
                     .outline()
-                    .small()
                     .clicked()
                 {
                     state.reset_filters();
@@ -574,7 +565,6 @@ fn render_notification_detail(
                     })
                     .when(target_read, |b| b.primary())
                     .when(!target_read, |b| b.outline())
-                    .small()
                     .disabled(item.id.is_empty())
                     .clicked()
                 {
@@ -584,7 +574,6 @@ fn render_notification_detail(
                     .button("复制详情")
                     .icon(IconName::Copy)
                     .outline()
-                    .small()
                     .clicked()
                 {
                     *copy_req = Some(("通知详情", format_notification_copy(item)));
@@ -594,7 +583,6 @@ fn render_notification_detail(
                         .button("打开模块")
                         .icon(IconName::ExternalLink)
                         .outline()
-                        .small()
                         .clicked()
                     {
                         *nav_req = Some(item.module.clone());
@@ -608,7 +596,6 @@ fn render_notification_detail(
                         .icon(IconName::Rollback)
                         .when(is_urgent, |b| b.danger())
                         .when(!is_urgent, |b| b.outline())
-                        .small()
                         .clicked()
                     {
                         *restart_req = Some(item.module.clone());

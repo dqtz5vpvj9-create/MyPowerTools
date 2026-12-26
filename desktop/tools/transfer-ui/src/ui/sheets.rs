@@ -90,7 +90,7 @@ pub(super) fn show(page: &mut Page, ui: &mut Ui<'_>) {
             });
 
             ui.row().w_fill().justify_end().gap(8).children(|ui| {
-                if ui.button("关闭").outline().small().clicked() {
+                if ui.button("关闭").outline().clicked() {
                     page.close_sheet(ui);
                 }
             });
@@ -133,7 +133,7 @@ fn draw_setup(page: &mut Page, ui: &mut Ui<'_>) {
                     ui.icon(icon).size(18);
                     ui.column().w_fill().gap(1).children(|ui| {
                         ui.text(title).font_semibold().text_sm();
-                        ui.text(desc).text_size(11).muted();
+                        ui.text(desc).text_sm().muted();
                     });
                     ui.icon(IconName::ChevronRight).size(14);
                 });
@@ -232,7 +232,7 @@ fn draw_pair(page: &mut Page, ui: &mut Ui<'_>) {
             );
 
         ui.row().gap(8).children(|ui| {
-            if ui.button("粘贴").icon(IconName::Clipboard).outline().small().clicked()
+            if ui.button("粘贴").icon(IconName::Clipboard).outline().clicked()
                 && let Some(clip) = ui.clipboard_text()
             {
                 page.forms.pair_code_input = clip.trim().to_owned();
@@ -240,7 +240,6 @@ fn draw_pair(page: &mut Page, ui: &mut Ui<'_>) {
             if ui
                 .button("查看设备信息")
                 .outline()
-                .small()
                 .disabled(!can_preview)
                 .clicked()
             {
@@ -253,7 +252,6 @@ fn draw_pair(page: &mut Page, ui: &mut Ui<'_>) {
             if ui
                 .button("确认添加")
                 .primary()
-                .small()
                 .disabled(!can_import)
                 .clicked()
             {
@@ -275,10 +273,10 @@ fn draw_pair(page: &mut Page, ui: &mut Ui<'_>) {
             if copy_code_button(ui, "复制连接码", &code) {
                 page.set_sheet_feedback("文件互传码已复制。", false);
             }
-            if ui.button("重新生成").outline().small().clicked() {
+            if ui.button("重新生成").outline().clicked() {
                 page.emit(commands::PAIRING, json!({}));
             }
-            if ui.button("清空").ghost().small().clicked() {
+            if ui.button("清空").ghost().clicked() {
                 page.state.legacy.last_pair_code = None;
                 page.state.legacy.last_pair_preview = None;
                 page.forms.pair_code_input.clear();
@@ -317,10 +315,10 @@ fn draw_link(page: &mut Page, ui: &mut Ui<'_>) {
             if copy_code_button(ui, "复制连接码", &code) {
                 page.set_sheet_feedback("共享会话连接码已复制。", false);
             }
-            if ui.button("刷新连接码").icon(IconName::Refresh).outline().small().clicked() {
+            if ui.button("刷新连接码").icon(IconName::Refresh).outline().clicked() {
                 page.emit(commands::ASSISTANT_LINK_EXPORT, json!({}));
             }
-            if ui.button("清空").ghost().small().clicked() {
+            if ui.button("清空").ghost().clicked() {
                 page.state.legacy.last_link_code = None;
                 page.state.legacy.last_link_preview = None;
                 page.forms.link_code_input.clear();
@@ -359,10 +357,10 @@ fn draw_link(page: &mut Page, ui: &mut Ui<'_>) {
             Some(CodeKind::AssistantLink | CodeKind::Pair)
         );
     ui.row().gap(8).children(|ui| {
-        if ui.button("查看内容").outline().small().disabled(trimmed.is_empty()).clicked() {
+        if ui.button("查看内容").outline().disabled(trimmed.is_empty()).clicked() {
             page.emit(commands::ASSISTANT_LINK_PREVIEW, json!({ "code": trimmed }));
         }
-        if ui.button("加入这台设备").primary().small().disabled(!valid).clicked() {
+        if ui.button("加入这台设备").primary().disabled(!valid).clicked() {
             if preview::detect_code_kind(&trimmed) == Some(CodeKind::Pair) {
                 page.emit(commands::PAIR_IMPORT, json!({ "code": trimmed }));
             } else {
@@ -401,7 +399,7 @@ fn draw_public_room(page: &mut Page, ui: &mut Ui<'_>) {
             },
         );
         ui.text("同一服务的所有已授权用户可见。授权在本机完成，无需另一台设备或连接码。")
-            .text_size(11)
+            .text_sm()
             .muted();
     });
 
@@ -448,7 +446,7 @@ fn draw_device_card(page: &mut Page, ui: &mut Ui<'_>) {
             .size(22);
             ui.column().w_fill().gap(2).children(|ui| {
                 ui.text(&peer.name).font_semibold();
-                ui.text(peer.platform_text()).text_size(11).muted();
+                ui.text(peer.platform_text()).text_sm().muted();
             });
             if peer.available {
                 ui.badge("在线").success();
@@ -469,7 +467,7 @@ fn draw_device_card(page: &mut Page, ui: &mut Ui<'_>) {
             },
         );
         ui.text(format!("设备标识 · {}", peer.device_id))
-            .text_size(11)
+            .text_sm()
             .mono()
             .muted()
             .selectable();
@@ -498,11 +496,11 @@ fn draw_device_card(page: &mut Page, ui: &mut Ui<'_>) {
         ui.alert("移除后需要重新配对才能互传，已有聊天记录会保留。")
             .warning();
         ui.row().gap(8).children(|ui| {
-            if ui.button("确认移除").danger().small().clicked() {
+            if ui.button("确认移除").danger().clicked() {
                 page.emit(commands::PEERS_REMOVE, json!({ "deviceId": peer.device_id }));
                 page.close_sheet(ui);
             }
-            if ui.button("取消").outline().small().clicked() {
+            if ui.button("取消").outline().clicked() {
                 page.forms.confirm_remove_peer = false;
             }
         });
@@ -515,7 +513,7 @@ fn draw_conversation_details(page: &mut Page, ui: &mut Ui<'_>) {
             ui.column().gap(2).children(|ui| {
                 ui.text(clean_device_label(page.state.assistant.identity.display_name()))
                     .font_semibold();
-                ui.text("当前设备").text_size(11).muted();
+                ui.text("当前设备").text_sm().muted();
             });
             ui.badge("本机").primary();
         });
@@ -527,9 +525,9 @@ fn draw_conversation_details(page: &mut Page, ui: &mut Ui<'_>) {
             ui.row().w_fill().justify_between().items_center().children(|ui| {
                 ui.column().gap(2).children(|ui| {
                     ui.text(&member.name).font_medium().text_sm();
-                    ui.text("已加入共享会话").text_size(11).muted();
+                    ui.text("已加入共享会话").text_sm().muted();
                 });
-                ui.text(member.platform_text()).text_size(11).muted();
+                ui.text(member.platform_text()).text_sm().muted();
             });
         }
     });
@@ -545,7 +543,7 @@ fn draw_conversation_details(page: &mut Page, ui: &mut Ui<'_>) {
 
 fn draw_device_picker(page: &mut Page, ui: &mut Ui<'_>) {
     let is_forward = page.forms.forward_item.is_some();
-    if ui.button("重新查找附近设备").icon(IconName::Refresh).outline().small().clicked() {
+    if ui.button("重新查找附近设备").icon(IconName::Refresh).outline().clicked() {
         page.emit(commands::ASSISTANT_DEVICES, json!({}));
     }
     if !page.state.assistant.discovery_message.is_empty() {
@@ -581,7 +579,7 @@ fn draw_device_picker(page: &mut Page, ui: &mut Ui<'_>) {
                 .size(16);
                 ui.column().w_fill().gap(1).children(|ui| {
                     ui.text(&name).font_semibold().text_sm();
-                    ui.text(&preview).text_size(11).muted().truncate();
+                    ui.text(&preview).text_sm().muted().truncate();
                 });
             });
         if resp.clicked() {
@@ -610,11 +608,11 @@ fn draw_forward_confirm(page: &mut Page, ui: &mut Ui<'_>) {
     ui.card().children(|ui| {
         ui.text(item.display_name()).text_sm();
         if item.is_file() {
-            ui.text(item.size_text()).text_size(11).muted();
+            ui.text(item.size_text()).text_sm().muted();
         }
     });
     ui.text("转发不会携带当前输入框中的草稿内容。")
-        .text_size(11)
+        .text_sm()
         .muted();
 
     if ui.button("确认转发").icon(IconName::Send).primary().w_fill().clicked() {
@@ -664,7 +662,7 @@ fn draw_receive(page: &mut Page, ui: &mut Ui<'_>) {
             },
         );
         if !page.state.assistant.receiving_note.is_empty() {
-            ui.text(&page.state.assistant.receiving_note).text_size(11).muted();
+            ui.text(&page.state.assistant.receiving_note).text_sm().muted();
         }
     });
 
@@ -749,10 +747,10 @@ fn draw_diagnostics(page: &mut Page, ui: &mut Ui<'_>) {
             .warning();
     }
     ui.row().gap(8).children(|ui| {
-        if ui.button("立即检查连接").icon(IconName::Sync).primary().small().clicked() {
+        if ui.button("立即检查连接").icon(IconName::Sync).primary().clicked() {
             page.emit(commands::ASSISTANT_SYNC, json!({}));
         }
-        if ui.button("查找设备").icon(IconName::Search).outline().small().clicked() {
+        if ui.button("查找设备").icon(IconName::Search).outline().clicked() {
             page.emit(commands::ASSISTANT_DEVICES, json!({}));
         }
     });
@@ -769,11 +767,11 @@ fn draw_storage(page: &mut Page, ui: &mut Ui<'_>) {
         ))
         .font_semibold();
         ui.text("清理只会删除软件里的临时副本，聊天记录和已保存到本地的文件都不会受影响。")
-            .text_size(11)
+            .text_sm()
             .muted();
     });
 
-    if ui.button("刷新空间统计").icon(IconName::Refresh).outline().small().clicked() {
+    if ui.button("刷新空间统计").icon(IconName::Refresh).outline().clicked() {
         page.emit(commands::ASSISTANT_STORAGE_INSPECT, json!({}));
     }
 
@@ -781,7 +779,7 @@ fn draw_storage(page: &mut Page, ui: &mut Ui<'_>) {
         ui.alert(format!("已释放 {}", format_storage_size(freed))).success();
         if !page.state.storage.last_errors.is_empty() {
             ui.text(page.state.storage.last_errors.join("\n"))
-                .text_size(11)
+                .text_sm()
                 .text_color(t.warning);
         }
     }
@@ -840,7 +838,7 @@ fn draw_webdrop(page: &mut Page, ui: &mut Ui<'_>) {
             ui.text_input(&mut page.forms.drop_file_path)
                 .placeholder("选择或输入本机文件路径")
                 .w_fill();
-            if ui.button("选文件").icon(IconName::FolderOpen).outline().small().clicked() {
+            if ui.button("选文件").icon(IconName::FolderOpen).outline().clicked() {
                 ui.show_file_dialog(
                     FILE_DIALOG_DROP_FILE,
                     FileDialog::open_file().title("选择要共享的文件"),
@@ -894,7 +892,7 @@ fn draw_webdrop(page: &mut Page, ui: &mut Ui<'_>) {
         })
         .font_semibold()
         .text_sm();
-        if ui.button("刷新列表").icon(IconName::Refresh).ghost().small().clicked() {
+        if ui.button("刷新列表").icon(IconName::Refresh).ghost().clicked() {
             page.emit(commands::DROP_LIST, json!({}));
         }
     });
@@ -924,10 +922,10 @@ fn draw_webdrop(page: &mut Page, ui: &mut Ui<'_>) {
                     format_size(drop_item.size_bytes),
                     format_date_time(&drop_item.expires_at)
                 ))
-                .text_size(11)
+                .text_sm()
                 .muted();
                 if !drop_item.primary_url.is_empty() {
-                    ui.text(&drop_item.primary_url).text_size(11).mono().selectable();
+                    ui.text(&drop_item.primary_url).text_sm().mono().selectable();
                 }
                 ui.row().gap(6).children(|ui| {
                     if !drop_item.primary_url.is_empty()
@@ -942,7 +940,7 @@ fn draw_webdrop(page: &mut Page, ui: &mut Ui<'_>) {
                     }
                     if drop_item.active
                         && !drop_item.revoked
-                        && ui.button("撤销").icon(IconName::Trash).danger().small().clicked()
+                        && ui.button("撤销").icon(IconName::Trash).danger().clicked()
                     {
                         page.emit(commands::DROP_REVOKE, json!({ "id": drop_item.id }));
                     }

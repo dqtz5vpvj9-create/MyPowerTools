@@ -144,7 +144,6 @@ impl Page {
                 if ui
                     .button("读取上次结果")
                     .outline()
-                    .small()
                     .icon(IconName::Refresh)
                     .disabled(busy)
                     .clicked()
@@ -154,7 +153,6 @@ impl Page {
                 if ui
                     .button("5 秒快速扫描")
                     .primary()
-                    .small()
                     .disabled(busy)
                     .clicked()
                 {
@@ -163,7 +161,6 @@ impl Page {
                 if ui
                     .button("15 秒深度扫描")
                     .outline()
-                    .small()
                     .disabled(busy)
                     .clicked()
                 {
@@ -172,7 +169,6 @@ impl Page {
                 if ui
                     .button("深度文件占用检测（需管理员）")
                     .outline()
-                    .small()
                     .disabled(busy || self.report.is_none())
                     .tooltip("使用管理员权限深入检查占用系统文件的程序")
                     .clicked()
@@ -185,7 +181,6 @@ impl Page {
                 if ui
                     .button("查看待处理项")
                     .outline()
-                    .small()
                     .disabled(busy)
                     .clicked()
                 {
@@ -401,10 +396,10 @@ impl Page {
                 ui.badge(format!("健康分 {} / 100", snap.health_score()))
                     .tone(sev_tone);
                 ui.spacer();
-                if ui.button("查看详细数据").outline().small().clicked() {
+                if ui.button("查看详细数据").outline().clicked() {
                     next_tab = Some(Tab::Details);
                 }
-                if ui.button("前往一键修复").outline().small().clicked() {
+                if ui.button("前往一键修复").outline().clicked() {
                     next_tab = Some(Tab::Actions);
                 }
             });
@@ -609,9 +604,8 @@ impl Page {
         ui.row().w_fill().gap(6).items_center().children(|ui| {
             ui.text_input(&mut self.filter_text)
                 .placeholder("按进程名、问题标题或关键词筛选")
-                .small()
                 .w(240);
-            if !self.filter_text.is_empty() && ui.button("清除").ghost().small().clicked() {
+            if !self.filter_text.is_empty() && ui.button("清除").ghost().clicked() {
                 self.filter_text.clear();
             }
         });
@@ -964,7 +958,7 @@ impl Page {
                     ("关闭高占用 WeFlow", "local-lag-cleaner.plan.weflow"),
                 ];
                 for (label, cmd) in user_actions {
-                    if ui.button(label).outline().small().disabled(busy).clicked() {
+                    if ui.button(label).outline().disabled(busy).clicked() {
                         self.auto_apply_pending = true;
                         emit = Some((cmd.to_string(), json!({})));
                     }
@@ -996,7 +990,7 @@ impl Page {
                             ),
                         ];
                         for (label, cmd) in service_actions {
-                            if ui.button(label).outline().small().disabled(busy).clicked() {
+                            if ui.button(label).outline().disabled(busy).clicked() {
                                 self.auto_apply_pending = true;
                                 emit = Some((cmd.to_string(), json!({})));
                             }
@@ -1085,7 +1079,6 @@ impl Page {
                     if ui
                         .button("立即开始处理")
                         .danger()
-                        .small()
                         .icon(IconName::Check)
                         .disabled(busy)
                         .clicked()
@@ -1095,7 +1088,6 @@ impl Page {
                     if ui
                         .button("取消本次操作")
                         .outline()
-                        .small()
                         .icon(IconName::Trash)
                         .disabled(busy)
                         .clicked()
@@ -1159,7 +1151,6 @@ impl Page {
                 if ui
                     .button("刷新记录")
                     .outline()
-                    .small()
                     .icon(IconName::Refresh)
                     .disabled(busy)
                     .clicked()
@@ -1238,7 +1229,6 @@ impl Page {
                 if ui
                     .button("刷新历史")
                     .outline()
-                    .small()
                     .icon(IconName::Refresh)
                     .disabled(busy)
                     .clicked()
@@ -1304,7 +1294,6 @@ fn render_first_run_guide(ui: &mut Ui<'_>, busy: bool) -> Option<(String, Value)
             if ui
                 .button("立即 5 秒快速扫描")
                 .primary()
-                .small()
                 .disabled(busy)
                 .clicked()
             {
@@ -1313,7 +1302,6 @@ fn render_first_run_guide(ui: &mut Ui<'_>, busy: bool) -> Option<(String, Value)
             if ui
                 .button("15 秒深度扫描")
                 .outline()
-                .small()
                 .disabled(busy)
                 .clicked()
             {
@@ -1322,7 +1310,6 @@ fn render_first_run_guide(ui: &mut Ui<'_>, busy: bool) -> Option<(String, Value)
             if ui
                 .button("读取上次结果")
                 .outline()
-                .small()
                 .icon(IconName::Refresh)
                 .disabled(busy)
                 .clicked()

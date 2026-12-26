@@ -31,8 +31,8 @@ pub mod spacing {
     pub const S10: f32 = 40.0;
     /// 48 px.
     pub const S12: f32 = 48.0;
-    /// Compact base unit applied to `cpui::Theme::spacing`.
-    pub const UNIT: f32 = 6.0;
+    /// Native CPUI base unit applied to `cpui::Theme::spacing`.
+    pub const UNIT: f32 = 8.0;
 }
 
 /// Corner radius scale in logical pixels (adapted from `ui/design-tokens.json`).
@@ -42,7 +42,7 @@ pub mod radius {
     /// Buttons, inputs, and standard controls (`radius.control`).
     pub const CONTROL: f32 = 6.0;
     /// Cards and grouped sections (`radius.card`).
-    pub const CARD: f32 = 12.0;
+    pub const CARD: f32 = 10.0;
     /// Floating panels and popovers (`radius.panel`).
     pub const PANEL: f32 = 16.0;
     /// Top-level window chrome (`radius.window`).
@@ -55,20 +55,20 @@ pub mod radius {
 pub mod typography {
     /// Large hero display size (`typography.display.size`).
     pub const DISPLAY: f32 = 28.0;
-    /// Page title size (`typography.title.size`).
-    pub const TITLE: f32 = 22.0;
-    /// Section / tool subtitle size (`typography.subtitle.size`).
-    pub const SUBTITLE: f32 = 16.0;
-    /// Compact desktop body text size.
-    pub const BODY: f32 = 13.0;
+    /// Page title size (aligned with CPUI native title scale).
+    pub const TITLE: f32 = 24.0;
+    /// Section / tool heading size (aligned with CPUI native heading scale).
+    pub const SUBTITLE: f32 = 18.0;
+    /// Native desktop body text size.
+    pub const BODY: f32 = 14.0;
     /// Relaxed reading body text size (`typography.body.size`).
-    pub const BODY_RELAXED: f32 = 14.0;
+    pub const BODY_RELAXED: f32 = 15.0;
     /// Captions, metadata, badges, and helper copy (`typography.caption.size`).
     pub const CAPTION: f32 = 12.0;
     /// Monospace code size (`typography.code.size`).
     pub const CODE: f32 = 13.0;
-    /// Compact uppercase section labels and micro counters.
-    pub const MICRO: f32 = 11.0;
+    /// Secondary section labels and counters.
+    pub const MICRO: f32 = 12.0;
 
     /// Regular font weight.
     pub const WEIGHT_NORMAL: u16 = 400;
@@ -104,19 +104,19 @@ pub mod layout {
     /// Maximum width of a dashboard card (`layout.dashboardCardMaxWidth`).
     pub const DASHBOARD_CARD_MAX_WIDTH: f32 = 420.0;
     /// Maximum main content width (`layout.contentMaxWidth`).
-    pub const CONTENT_MAX_WIDTH: f32 = 1180.0;
+    pub const CONTENT_MAX_WIDTH: f32 = 1360.0;
     /// Width of a secondary detail pane (`layout.rightPanelWidth`).
     pub const RIGHT_PANEL_WIDTH: f32 = 360.0;
     /// Recommended navigation sidebar width.
-    pub const SIDEBAR_WIDTH: f32 = 224.0;
-    /// Compact control height for small buttons and toolbar actions.
+    pub const SIDEBAR_WIDTH: f32 = 228.0;
+    /// Small control height for compact icon buttons and secondary toolbar actions.
     pub const CONTROL_HEIGHT_SM: f32 = 24.0;
-    /// Compact default control height.
-    pub const CONTROL_HEIGHT: f32 = 28.0;
-    /// Large control height.
-    pub const CONTROL_HEIGHT_LG: f32 = 34.0;
-    /// Compact row height for sidebar items and simple rows.
-    pub const ROW_HEIGHT: f32 = 26.0;
+    /// Native CPUI default control height.
+    pub const CONTROL_HEIGHT: f32 = 32.0;
+    /// Native CPUI large control height.
+    pub const CONTROL_HEIGHT_LG: f32 = 40.0;
+    /// Native CPUI row height for sidebar items and list rows.
+    pub const ROW_HEIGHT: f32 = 28.0;
 }
 
 /// Extended color palette matching `ui/design-tokens.json` roles for light and dark modes.

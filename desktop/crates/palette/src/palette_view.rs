@@ -357,7 +357,7 @@ impl PaletteState {
                                     ui.select_text(&search_resp, 0..self.query.len());
                                     self.select_all_search = false;
                                 }
-                                if ui.button("关闭").ghost().small().clicked() {
+                                if ui.button("关闭").ghost().clicked() {
                                     emitted = Some(("close".to_owned(), json!({})));
                                 }
                             });
@@ -384,7 +384,6 @@ impl PaletteState {
                             .justify_between()
                             .children(|ui| {
                                 ui.segmented(&mut self.filter)
-                                    .small()
                                     .aria_label("结果筛选")
                                     .children(|g| {
                                         g.item(PaletteFilter::All, "全部");
@@ -744,7 +743,6 @@ impl PaletteState {
                                 if ui
                                     .button("返回")
                                     .ghost()
-                                    .small()
                                     .aria_label("返回搜索结果")
                                     .clicked()
                                 {
@@ -801,7 +799,7 @@ impl PaletteState {
                                     ui.alert(&message).warning().title("当前暂不可执行");
                                     if let Some(ref tool) = owner_tool {
                                         let open_label = format!("打开“{}”", tool.title);
-                                        if ui.button(&open_label).outline().small().clicked() {
+                                        if ui.button(&open_label).outline().clicked() {
                                             emitted = Some((
                                                 "navigate".to_owned(),
                                                 json!({
@@ -938,7 +936,6 @@ impl PaletteState {
                                                 if ui
                                                     .button("检查参数")
                                                     .outline()
-                                                    .small()
                                                     .disabled(data.busy || disabled)
                                                     .clicked()
                                                 {

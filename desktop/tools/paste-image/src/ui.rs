@@ -157,13 +157,12 @@ impl Page {
                         ui.alert(&text).tone(tone);
                         if !copy_path.is_empty() && tone == Tone::Success {
                             ui.flow().gap(8).items_center().children(|ui| {
-                                if ui.button("复制路径").outline().small().clicked() {
+                                if ui.button("复制路径").outline().clicked() {
                                     ui.copy_text(&copy_path);
                                 }
                                 if ui
                                     .button("粘贴到前台")
                                     .outline()
-                                    .small()
                                     .disabled(busy)
                                     .clicked()
                                 {
@@ -703,7 +702,7 @@ impl Page {
         ui.card().p(14).gap(10).children(|ui| {
             ui.row().w_fill().justify_between().items_center().children(|ui| {
                 ui.text("设置").font_semibold();
-                if ui.button("重新读取").ghost().small().disabled(busy).clicked() {
+                if ui.button("重新读取").ghost().disabled(busy).clicked() {
                     emit(emitted, "paste-image.settings.get", json!({}));
                 }
             });
@@ -835,7 +834,7 @@ impl Page {
         ui.card().p(14).gap(8).children(|ui| {
             ui.row().w_fill().justify_between().items_center().children(|ui| {
                 ui.text("最近上传记录").font_semibold();
-                if ui.button("刷新").ghost().small().clicked() {
+                if ui.button("刷新").ghost().clicked() {
                     emit(emitted, "paste-image.history", json!({}));
                 }
             });

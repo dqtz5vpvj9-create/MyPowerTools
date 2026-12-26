@@ -147,7 +147,6 @@ pub fn show(
                     .button("刷新")
                     .icon(IconName::Refresh)
                     .outline()
-                    .small()
                     .loading(data.busy)
                     .clicked()
                 {
@@ -157,7 +156,6 @@ pub fn show(
                     .button("复制当前")
                     .icon(IconName::Copy)
                     .outline()
-                    .small()
                     .disabled(filtered.is_empty())
                     .clicked()
                 {
@@ -167,7 +165,6 @@ pub fn show(
                     .button("导出日志")
                     .icon(IconName::Download)
                     .primary()
-                    .small()
                     .clicked()
                 {
                     if state.export_path.trim().is_empty() {
@@ -205,7 +202,6 @@ pub fn show(
                 .placeholder("搜索日志消息、模块、状态或时间…")
                 .icon(IconName::Search)
                 .clearable()
-                .small()
                 .w(280)
                 .response();
             state.search_focused = search_resp.focused();
@@ -216,7 +212,6 @@ pub fn show(
             }
 
             ui.segmented(&mut state.level_filter)
-                .small()
                 .aria_label("日志级别筛选")
                 .children(|group| {
                     group.item(LevelFilter::All, "全部");
@@ -233,7 +228,6 @@ pub fn show(
             };
             if ui
                 .button(wrap_label)
-                .small()
                 .when(state.wrap_lines, |b| b.outline())
                 .when(!state.wrap_lines, |b| b.ghost())
                 .clicked()
@@ -246,7 +240,6 @@ pub fn show(
                     .button("清除筛选")
                     .icon(IconName::Close)
                     .ghost()
-                    .small()
                     .clicked()
             {
                 state.reset_filters();
@@ -276,7 +269,6 @@ pub fn show(
                         .button("刷新")
                         .icon(IconName::Refresh)
                         .primary()
-                        .small()
                         .loading(data.busy)
                         .clicked()
                     {
@@ -293,7 +285,6 @@ pub fn show(
                     .button("清除筛选")
                     .icon(IconName::Close)
                     .outline()
-                    .small()
                     .clicked()
                 {
                     state.reset_filters();
@@ -542,7 +533,6 @@ fn render_log_detail(
                     .button("复制本条")
                     .icon(IconName::Copy)
                     .primary()
-                    .small()
                     .clicked()
                 {
                     *copy_req = Some(("日志条目", format_log_line(item)));
@@ -551,7 +541,6 @@ fn render_log_detail(
                     .button("复制全部")
                     .icon(IconName::Copy)
                     .outline()
-                    .small()
                     .disabled(filtered.is_empty())
                     .clicked()
                 {
@@ -562,7 +551,6 @@ fn render_log_detail(
                         .button("打开模块")
                         .icon(IconName::ExternalLink)
                         .outline()
-                        .small()
                         .clicked()
                     {
                         *nav_req = Some(item.module.clone());
@@ -573,7 +561,6 @@ fn render_log_detail(
                         .icon(IconName::Rollback)
                         .when(is_err, |b| b.danger())
                         .when(!is_err, |b| b.outline())
-                        .small()
                         .clicked()
                     {
                         *restart_req = Some(item.module.clone());

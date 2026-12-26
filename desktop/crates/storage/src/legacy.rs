@@ -3031,9 +3031,15 @@ fn parse_shell_preferences_bytes(bytes: &[u8], path: &Path) -> Result<ShellPrefe
             ));
         }
     };
+    let raw_ui_scale = match obj.remove("uiScale").or_else(|| obj.remove("UiScale")) {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => s,
+        Some(_) => String::new(),
+    };
     let extra: BTreeMap<String, Value> = obj.into_iter().collect();
     Ok(ShellPreferences {
         theme: normalize_theme(&raw_theme).to_string(),
+        ui_scale: crate::preferences::normalize_ui_scale(&raw_ui_scale).to_string(),
         extra,
     })
 }

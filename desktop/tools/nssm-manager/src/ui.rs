@@ -770,7 +770,6 @@ impl Page {
                     .button("刷新")
                     .icon(IconName::Refresh)
                     .primary()
-                    .small()
                     .disabled(busy)
                     .clicked()
                 {
@@ -781,7 +780,6 @@ impl Page {
                     .button("新建服务")
                     .icon(IconName::Plus)
                     .outline()
-                    .small()
                     .disabled(busy || read_only_platform)
                     .clicked()
                 {
@@ -791,7 +789,6 @@ impl Page {
                     .button("检查环境")
                     .icon(IconName::Info)
                     .outline()
-                    .small()
                     .disabled(busy)
                     .clicked()
                 {
@@ -832,14 +829,12 @@ impl Page {
                     .placeholder("搜索名称、显示名或程序路径")
                     .icon(IconName::Search)
                     .clearable()
-                    .small()
                     .w_fill();
                 ui.row().w_fill().gap(6).items_center().children(|ui| {
                     ui.text("状态").text_sm().muted();
                     ui.select(&mut self.state_filter, STATE_FILTER_OPTIONS)
-                        .small()
                         .w_fill();
-                    if has_filters && ui.button("重置").ghost().small().clicked() {
+                    if has_filters && ui.button("重置").ghost().clicked() {
                         self.search_text.clear();
                         self.state_filter = ServiceStateFilter::All;
                     }
@@ -855,7 +850,6 @@ impl Page {
                                     .button("刷新")
                                     .icon(IconName::Refresh)
                                     .primary()
-                                    .small()
                                     .disabled(busy)
                                     .clicked()
                                 {
@@ -867,7 +861,7 @@ impl Page {
                             .icon(IconName::Search)
                             .description("没有匹配当前搜索或状态筛选的服务。")
                             .children(|ui| {
-                                if ui.button("清除筛选").outline().small().clicked() {
+                                if ui.button("清除筛选").outline().clicked() {
                                     self.search_text.clear();
                                     self.state_filter = ServiceStateFilter::All;
                                 }
@@ -1123,7 +1117,6 @@ impl Page {
                                 .button(label)
                                 .icon(icon)
                                 .outline()
-                                .small()
                                 .disabled(!enabled)
                                 .tooltip("变更当前服务运行状态，执行后自动刷新列表。")
                                 .clicked()
@@ -1262,7 +1255,6 @@ impl Page {
             ui.text_input(&mut self.draft.application)
                 .placeholder(r"C:\path\application.exe")
                 .mono()
-                .small()
                 .w_fill();
         });
         ui.field("启动参数").children(|ui| {
@@ -1276,13 +1268,11 @@ impl Page {
             ui.text_input(&mut self.draft.app_directory)
                 .placeholder("留空默认取程序所在目录")
                 .mono()
-                .small()
                 .w_fill();
         });
         ui.grid_cols(2).gap(10).children(|ui| {
             ui.field("进程优先级").children(|ui| {
                 ui.select(&mut self.draft.priority_index, PRIORITY_OPTIONS)
-                    .small()
                     .w_fill();
             });
             ui.field("CPU 核心限制").children(|ui| {
@@ -1295,7 +1285,6 @@ impl Page {
                     ui.text_input(&mut self.draft.affinity)
                         .placeholder("0-3,6")
                         .mono()
-                        .small()
                         .w_fill()
                         .disabled(self.draft.affinity_all);
                 });
@@ -1325,20 +1314,17 @@ impl Page {
                 ui.text_input(&mut self.draft.name)
                     .placeholder("my-service")
                     .mono()
-                    .small()
                     .when(is_existing, |i| i.read_only())
                     .w_fill();
             });
             ui.field("启动类型").children(|ui| {
                 ui.select(&mut self.draft.startup_type, STARTUP_OPTIONS)
-                    .small()
                     .w_fill();
             });
         });
         ui.field("显示名").children(|ui| {
             ui.text_input(&mut self.draft.display_name)
                 .placeholder("可选显示名称")
-                .small()
                 .w_fill();
         });
         ui.field("服务描述").children(|ui| {
@@ -1359,7 +1345,6 @@ impl Page {
                 ui.text_input(&mut self.draft.service_account)
                     .placeholder(r"LocalSystem 或 DOMAIN\User")
                     .mono()
-                    .small()
                     .w_fill();
             });
         if is_local_system {
@@ -1373,7 +1358,6 @@ impl Page {
                     ui.text_input(&mut self.draft.service_password)
                         .password()
                         .placeholder("输入自定义账户密码（留空则不修改）")
-                        .small()
                         .w_fill();
                 });
         }
@@ -1412,14 +1396,12 @@ impl Page {
             ui.text_input(&mut self.draft.app_stdin)
                 .placeholder(r"可选，如 C:\logs\in.txt")
                 .mono()
-                .small()
                 .w_fill();
         });
         ui.field("标准输出日志文件").children(|ui| {
             ui.text_input(&mut self.draft.app_stdout)
                 .placeholder(r"C:\logs\stdout.log")
                 .mono()
-                .small()
                 .w_fill();
         });
         ui.checkbox(
@@ -1430,7 +1412,6 @@ impl Page {
             ui.text_input(&mut self.draft.app_stderr)
                 .placeholder(r"C:\logs\stderr.log")
                 .mono()
-                .small()
                 .w_fill();
         });
         ui.checkbox(
@@ -1448,27 +1429,24 @@ impl Page {
                 ui.text("属性标记").text_sm().muted();
 
                 ui.text("标准输入").text_sm();
-                ui.number_input(&mut self.draft.app_stdin_share, 0..=7).small().w_fill();
-                ui.number_input(&mut self.draft.app_stdin_disposition, 1..=5).small().w_fill();
+                ui.number_input(&mut self.draft.app_stdin_share, 0..=7).w_fill();
+                ui.number_input(&mut self.draft.app_stdin_disposition, 1..=5).w_fill();
                 ui.number_input(&mut self.draft.app_stdin_flags, 0..=u32::MAX)
                     .no_steppers()
-                    .small()
                     .w_fill();
 
                 ui.text("标准输出").text_sm();
-                ui.number_input(&mut self.draft.app_stdout_share, 0..=7).small().w_fill();
-                ui.number_input(&mut self.draft.app_stdout_disposition, 1..=5).small().w_fill();
+                ui.number_input(&mut self.draft.app_stdout_share, 0..=7).w_fill();
+                ui.number_input(&mut self.draft.app_stdout_disposition, 1..=5).w_fill();
                 ui.number_input(&mut self.draft.app_stdout_flags, 0..=u32::MAX)
                     .no_steppers()
-                    .small()
                     .w_fill();
 
                 ui.text("错误输出").text_sm();
-                ui.number_input(&mut self.draft.app_stderr_share, 0..=7).small().w_fill();
-                ui.number_input(&mut self.draft.app_stderr_disposition, 1..=5).small().w_fill();
+                ui.number_input(&mut self.draft.app_stderr_share, 0..=7).w_fill();
+                ui.number_input(&mut self.draft.app_stderr_disposition, 1..=5).w_fill();
                 ui.number_input(&mut self.draft.app_stderr_flags, 0..=u32::MAX)
                     .no_steppers()
-                    .small()
                     .w_fill();
             });
         });
@@ -1483,21 +1461,18 @@ impl Page {
             ui.field("触发切分的最小体积（字节）").children(|ui| {
                 ui.number_input(&mut self.draft.rotate_bytes, 0..=u64::MAX)
                     .no_steppers()
-                    .small()
                     .w_fill()
                     .disabled(!self.draft.rotate_files);
             });
             ui.field("触发切分的最短时长（秒）").children(|ui| {
                 ui.number_input(&mut self.draft.rotate_seconds, 0..=u32::MAX)
                     .no_steppers()
-                    .small()
                     .w_fill()
                     .disabled(!self.draft.rotate_files);
             });
             ui.field("切分后等待时间（毫秒）").children(|ui| {
                 ui.number_input(&mut self.draft.rotate_delay_ms, 0..=u32::MAX)
                     .no_steppers()
-                    .small()
                     .w_fill();
             });
         });
@@ -1506,7 +1481,6 @@ impl Page {
     fn render_tab_exit_stop(&mut self, ui: &mut Ui<'_>) {
         ui.field("默认退出动作").children(|ui| {
             ui.select(&mut self.draft.default_exit_action, EXIT_ACTION_OPTIONS)
-                .small()
                 .w(220);
         });
         ui.field("按退出码设置动作（每行如 0=Exit）").children(|ui| {
@@ -1520,19 +1494,16 @@ impl Page {
             ui.field("重启延迟（毫秒）").children(|ui| {
                 ui.number_input(&mut self.draft.restart_delay_ms, 0..=u32::MAX)
                     .no_steppers()
-                    .small()
                     .w_fill();
             });
             ui.field("频繁重启保护间隔（毫秒）").children(|ui| {
                 ui.number_input(&mut self.draft.throttle_delay_ms, 0..=u32::MAX)
                     .no_steppers()
-                    .small()
                     .w_fill();
             });
         });
         ui.field("跳过停止方式（掩码值）").children(|ui| {
             ui.number_input(&mut self.draft.stop_method_skip, 0..=15)
-                .small()
                 .w(140);
         });
         let skip = self.draft.stop_method_skip;
@@ -1540,21 +1511,18 @@ impl Page {
             ui.field("控制台退出等待（毫秒）").children(|ui| {
                 ui.number_input(&mut self.draft.stop_console_ms, 0..=u32::MAX)
                     .no_steppers()
-                    .small()
                     .w_fill()
                     .disabled((skip & 1) != 0);
             });
             ui.field("窗口关闭等待（毫秒）").children(|ui| {
                 ui.number_input(&mut self.draft.stop_window_ms, 0..=u32::MAX)
                     .no_steppers()
-                    .small()
                     .w_fill()
                     .disabled((skip & 2) != 0);
             });
             ui.field("线程退出等待（毫秒）").children(|ui| {
                 ui.number_input(&mut self.draft.stop_threads_ms, 0..=u32::MAX)
                     .no_steppers()
-                    .small()
                     .w_fill()
                     .disabled((skip & 4) != 0);
             });
@@ -1581,7 +1549,6 @@ impl Page {
             ui.field("事件").children(|ui| {
                 if ui
                     .select(&mut self.selected_hook_event, HOOK_EVENT_OPTIONS)
-                    .small()
                     .w_fill()
                     .changed()
                 {
@@ -1592,7 +1559,6 @@ impl Page {
             ui.field("动作").children(|ui| {
                 if ui
                     .select(&mut self.selected_hook_action, &action_options)
-                    .small()
                     .w_fill()
                     .changed()
                 {
@@ -1606,14 +1572,13 @@ impl Page {
                 ui.text_input(&mut self.selected_hook_command)
                     .placeholder(r"C:\scripts\hook.cmd")
                     .mono()
-                    .small()
                     .w_fill();
-                if ui.button("写入").outline().small().clicked() {
+                if ui.button("写入").outline().clicked() {
                     self.draft
                         .set_hook_command(event_name, action_name, &self.selected_hook_command);
                     self.status_message = "已更新事件脚本。".to_string();
                 }
-                if ui.button("清除").ghost().small().clicked() {
+                if ui.button("清除").ghost().clicked() {
                     self.selected_hook_command.clear();
                     self.draft.set_hook_command(event_name, action_name, "");
                     self.status_message = "已清除事件脚本。".to_string();
@@ -1678,7 +1643,6 @@ impl Page {
             if ui
                 .button("迁移到本工具托管")
                 .outline()
-                .small()
                 .disabled(!can_migrate)
                 .tooltip("先预览变更，确认后再迁移并自动保留恢复备份。")
                 .clicked()
@@ -1689,7 +1653,6 @@ impl Page {
                 .button("还原迁移前配置")
                 .icon(IconName::Rollback)
                 .outline()
-                .small()
                 .disabled(!can_rollback)
                 .tooltip("先预览变更，确认后再还原为迁移前的配置。")
                 .clicked()
@@ -1700,7 +1663,6 @@ impl Page {
                 .button("检查配置")
                 .icon(IconName::Check)
                 .outline()
-                .small()
                 .disabled(busy)
                 .clicked()
             {
@@ -1710,7 +1672,6 @@ impl Page {
                 .button("刷新预览")
                 .icon(IconName::Refresh)
                 .outline()
-                .small()
                 .disabled(busy)
                 .clicked()
             {
@@ -1768,13 +1729,12 @@ impl Page {
                     if ui
                         .button(action_label)
                         .danger()
-                        .small()
                         .disabled(!ready)
                         .clicked()
                     {
                         self.submit_confirmed(selected, emitted);
                     }
-                    if ui.button("取消").ghost().small().clicked() {
+                    if ui.button("取消").ghost().clicked() {
                         self.reset_confirmation();
                         self.status_message = "已取消待确认操作。".to_string();
                     }
@@ -1811,7 +1771,6 @@ impl Page {
                         .button("删除服务")
                         .icon(IconName::Trash)
                         .danger()
-                        .small()
                         .disabled(busy || !is_existing || self.supported_platform == Some(false))
                         .clicked()
                     {
@@ -1820,7 +1779,6 @@ impl Page {
                     if ui
                         .button(save_label)
                         .primary()
-                        .small()
                         .disabled(busy || self.supported_platform == Some(false))
                         .clicked()
                     {

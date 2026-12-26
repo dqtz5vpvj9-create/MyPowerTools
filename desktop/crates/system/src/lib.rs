@@ -162,66 +162,71 @@ impl Page {
                 .children(|ui| {
                     ui.column()
                         .w_fill()
-                        .max_w(1020)
-                        .p(16)
-                        .gap(12)
+                        .p(20)
+                        .items_center()
                         .children(|ui| {
-                            let nav_cmd = match views::show_header(ui, &data, failed_banner) {
-                                Some(HeaderAction::Command(cmd, args)) => Some((cmd, args)),
-                                Some(HeaderAction::RetryFailed) => {
-                                    retry_triggered = true;
-                                    None
-                                }
-                                Some(HeaderAction::DismissFailed) => {
-                                    dismiss_failed = true;
-                                    None
-                                }
-                                None => None,
-                            };
+                            ui.column()
+                                .w_fill()
+                                .max_w(1360)
+                                .gap(14)
+                                .children(|ui| {
+                                    let nav_cmd = match views::show_header(ui, &data, failed_banner) {
+                                        Some(HeaderAction::Command(cmd, args)) => Some((cmd, args)),
+                                        Some(HeaderAction::RetryFailed) => {
+                                            retry_triggered = true;
+                                            None
+                                        }
+                                        Some(HeaderAction::DismissFailed) => {
+                                            dismiss_failed = true;
+                                            None
+                                        }
+                                        None => None,
+                                    };
 
-                            let mut open_settings_module = None;
-                            let body_cmd = match data.route {
-                                Route::System => views::show_system_hub(ui, &data),
-                                Route::Settings => {
-                                    settings::show(ui, &mut self.settings, &data, failed_save.as_ref())
-                                }
-                                Route::Modules => views::show_modules(
-                                    ui,
-                                    &data,
-                                    &mut self.modules_search,
-                                    &mut self.modules_filter,
-                                    &mut open_settings_module,
-                                    &mut self.pending_confirm,
-                                ),
-                                Route::Services => views::show_services(
-                                    ui,
-                                    &data,
-                                    &mut self.services_search,
-                                    &mut self.services_filter,
-                                    &mut self.pending_confirm,
-                                ),
-                                Route::Packages => views::show_packages(
-                                    ui,
-                                    &data,
-                                    &mut self.packages_search,
-                                    &mut self.packages_filter,
-                                    &mut open_settings_module,
-                                    &mut self.pending_confirm,
-                                ),
-                                Route::Permissions => {
-                                    views::show_permissions(
-                                        ui,
-                                        &data,
-                                        &mut self.audit_search,
-                                        &mut self.audit_filter,
-                                    );
-                                    None
-                                }
-                            };
-                            if let Some(module_id) = open_settings_module {
-                                self.settings.select_module(module_id);
-                            }
-                            nav_cmd.or(body_cmd)
+                                    let mut open_settings_module = None;
+                                    let body_cmd = match data.route {
+                                        Route::System => views::show_system_hub(ui, &data),
+                                        Route::Settings => {
+                                            settings::show(ui, &mut self.settings, &data, failed_save.as_ref())
+                                        }
+                                        Route::Modules => views::show_modules(
+                                            ui,
+                                            &data,
+                                            &mut self.modules_search,
+                                            &mut self.modules_filter,
+                                            &mut open_settings_module,
+                                            &mut self.pending_confirm,
+                                        ),
+                                        Route::Services => views::show_services(
+                                            ui,
+                                            &data,
+                                            &mut self.services_search,
+                                            &mut self.services_filter,
+                                            &mut self.pending_confirm,
+                                        ),
+                                        Route::Packages => views::show_packages(
+                                            ui,
+                                            &data,
+                                            &mut self.packages_search,
+                                            &mut self.packages_filter,
+                                            &mut open_settings_module,
+                                            &mut self.pending_confirm,
+                                        ),
+                                        Route::Permissions => {
+                                            views::show_permissions(
+                                                ui,
+                                                &data,
+                                                &mut self.audit_search,
+                                                &mut self.audit_filter,
+                                            );
+                                            None
+                                        }
+                                    };
+                                    if let Some(module_id) = open_settings_module {
+                                        self.settings.select_module(module_id);
+                                    }
+                                    nav_cmd.or(body_cmd)
+                                })
                         })
                 });
 

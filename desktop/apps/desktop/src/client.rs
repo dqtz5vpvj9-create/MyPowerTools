@@ -227,7 +227,7 @@ impl Client {
                     Ok(())
                 }).await??;
             }
-            "favorite"|"opened"|"theme"|"shortcuts.apply"=>return self.execute(&format!("desktop.{}",a.command),args).await,
+            "favorite"|"opened"|"theme"|"ui-scale"|"shortcuts.apply"=>return self.execute(&format!("desktop.{}",a.command),args).await,
             "xbrd.open.panel"=>{
                 let data=self.execute("xbrd.open.panel",args).await?;
                 return crate::external::run("xbrd","web.open",&data).await;

@@ -391,12 +391,12 @@ impl Page {
             });
 
             let page_cmd = ui.scroll().fill().bg(t.background).children(|ui| {
-                ui.column()
-                    .w_fill()
-                    .max_w(1020)
-                    .p(16)
-                    .gap(12)
-                    .children(|ui| {
+                ui.column().w_fill().p(20).items_center().children(|ui| {
+                    ui.column()
+                        .w_fill()
+                        .max_w(1360)
+                        .gap(14)
+                        .children(|ui| {
                         let mut emitted: Option<(String, Value)> = None;
 
                         // Header row with title, static busy/read-only badges, and back button.
@@ -427,7 +427,6 @@ impl Page {
                                     .button("返回系统状态")
                                     .icon(IconName::ChevronLeft)
                                     .outline()
-                                    .small()
                                     .clicked()
                                     && emitted.is_none()
                                 {
@@ -444,7 +443,6 @@ impl Page {
                                 .button("刷新状态")
                                 .icon(IconName::Refresh)
                                 .outline()
-                                .small()
                                 .disabled(snap.busy)
                                 .clicked()
                                 && emitted.is_none()
@@ -456,7 +454,6 @@ impl Page {
                                 .button("查看记录")
                                 .icon(IconName::FileText)
                                 .outline()
-                                .small()
                                 .disabled(snap.busy)
                                 .clicked()
                                 && emitted.is_none()
@@ -468,7 +465,6 @@ impl Page {
                                 .button("执行更新")
                                 .icon(IconName::Play)
                                 .primary()
-                                .small()
                                 .disabled(snap.busy || !can_update)
                                 .clicked()
                             {
@@ -580,7 +576,8 @@ impl Page {
                         }
 
                         emitted
-                    })
+                        })
+                })
             });
 
             if dismiss_failed {

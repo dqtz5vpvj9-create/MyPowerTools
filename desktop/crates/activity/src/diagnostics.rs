@@ -139,7 +139,6 @@ pub fn show(
                     .icon(IconName::Code)
                     .when(state.show_raw_json, |b| b.primary())
                     .when(!state.show_raw_json, |b| b.outline())
-                    .small()
                     .disabled(raw_json_text.is_empty())
                     .clicked()
                 {
@@ -149,7 +148,6 @@ pub fn show(
                     .button("复制诊断信息")
                     .icon(IconName::Copy)
                     .outline()
-                    .small()
                     .disabled(raw_json_text.is_empty())
                     .clicked()
                 {
@@ -159,7 +157,6 @@ pub fn show(
                     .button("刷新")
                     .icon(IconName::Refresh)
                     .outline()
-                    .small()
                     .loading(data.busy)
                     .clicked()
                 {
@@ -186,7 +183,6 @@ pub fn show(
                     .button("重试连接")
                     .icon(IconName::Refresh)
                     .danger()
-                    .small()
                     .loading(data.busy)
                     .clicked()
                 {
@@ -362,7 +358,6 @@ fn show_modules_tab(
                 .placeholder("搜索模块名称、ID、状态或摘要…")
                 .icon(IconName::Search)
                 .clearable()
-                .small()
                 .w(260)
                 .response();
             state.search_focused = search_resp.focused();
@@ -373,7 +368,6 @@ fn show_modules_tab(
             }
 
             ui.segmented(&mut state.state_filter)
-                .small()
                 .aria_label("模块健康状态筛选")
                 .children(|group| {
                     group.item(DiagStateFilter::All, format!("全部 ({total})"));
@@ -387,7 +381,6 @@ fn show_modules_tab(
                     .button("清除筛选")
                     .icon(IconName::Close)
                     .ghost()
-                    .small()
                     .clicked()
             {
                 state.reset_module_filters();
@@ -412,7 +405,6 @@ fn show_modules_tab(
                         .button("刷新")
                         .icon(IconName::Refresh)
                         .primary()
-                        .small()
                         .loading(data.busy)
                         .clicked()
                     {
@@ -429,7 +421,6 @@ fn show_modules_tab(
                     .button("清除筛选")
                     .icon(IconName::Close)
                     .outline()
-                    .small()
                     .clicked()
                 {
                     state.reset_module_filters();
@@ -573,7 +564,6 @@ fn show_processes_tab(
                 .placeholder("搜索进程名称或 PID…")
                 .icon(IconName::Search)
                 .clearable()
-                .small()
                 .w(240)
                 .response();
             state.search_focused = search_resp.focused();
@@ -584,7 +574,6 @@ fn show_processes_tab(
             }
 
             ui.segmented(&mut state.process_sort)
-                .small()
                 .aria_label("进程排序方式")
                 .children(|group| {
                     group.item(ProcessSort::Default, "默认");
@@ -599,7 +588,6 @@ fn show_processes_tab(
                     .button("清除筛选")
                     .icon(IconName::Close)
                     .ghost()
-                    .small()
                     .clicked()
             {
                 state.reset_process_filters();
@@ -611,7 +599,6 @@ fn show_processes_tab(
                 .button("复制进程列表")
                 .icon(IconName::Copy)
                 .outline()
-                .small()
                 .disabled(filtered.is_empty())
                 .clicked()
             {
@@ -648,7 +635,6 @@ fn show_processes_tab(
                         .button("刷新")
                         .icon(IconName::Refresh)
                         .primary()
-                        .small()
                         .loading(data.busy)
                         .clicked()
                     {
@@ -665,7 +651,6 @@ fn show_processes_tab(
                     .button("清除筛选")
                     .icon(IconName::Close)
                     .outline()
-                    .small()
                     .clicked()
                 {
                     state.reset_process_filters();
@@ -790,7 +775,6 @@ fn show_broker_audit_tab(
                 .placeholder("搜索模块、操作、原因或结果…")
                 .icon(IconName::Search)
                 .clearable()
-                .small()
                 .w(260)
                 .response();
             state.search_focused = search_resp.focused();
@@ -801,7 +785,6 @@ fn show_broker_audit_tab(
             }
 
             ui.segmented(&mut state.audit_result_filter)
-                .small()
                 .aria_label("结果筛选")
                 .children(|group| {
                     group.item(BrokerAuditResultFilter::All, format!("全部 ({total})"));
@@ -824,7 +807,6 @@ fn show_broker_audit_tab(
                     .button("清除筛选")
                     .icon(IconName::Close)
                     .ghost()
-                    .small()
                     .clicked()
             {
                 state.reset_audit_filters();
@@ -836,7 +818,6 @@ fn show_broker_audit_tab(
                 .button("复制权限记录")
                 .icon(IconName::Copy)
                 .outline()
-                .small()
                 .disabled(filtered.is_empty())
                 .clicked()
             {
@@ -868,7 +849,6 @@ fn show_broker_audit_tab(
                         .button("刷新")
                         .icon(IconName::Refresh)
                         .primary()
-                        .small()
                         .loading(data.busy)
                         .clicked()
                     {
@@ -885,7 +865,6 @@ fn show_broker_audit_tab(
                     .button("清除筛选")
                     .icon(IconName::Close)
                     .outline()
-                    .small()
                     .clicked()
                 {
                     state.reset_audit_filters();
@@ -1177,7 +1156,6 @@ fn render_module_detail(
                         .icon(IconName::Rollback)
                         .when(abnormal, |b| b.danger())
                         .when(!abnormal, |b| b.primary())
-                        .small()
                         .clicked()
                     {
                         *restart_req = Some(module.id.clone());
@@ -1186,7 +1164,6 @@ fn render_module_detail(
                         .button("打开模块")
                         .icon(IconName::ExternalLink)
                         .outline()
-                        .small()
                         .clicked()
                     {
                         *nav_req = Some(module.id.clone());
@@ -1196,7 +1173,6 @@ fn render_module_detail(
                     .button("复制信息")
                     .icon(IconName::Copy)
                     .outline()
-                    .small()
                     .clicked()
                 {
                     *copy_req = Some(("模块诊断信息", format_module_copy(module)));
@@ -1359,7 +1335,6 @@ fn render_process_detail(
                     .button("复制信息")
                     .icon(IconName::Copy)
                     .primary()
-                    .small()
                     .clicked()
                 {
                     *copy_req = Some(("进程信息", format_process_copy(entry)));
@@ -1368,7 +1343,6 @@ fn render_process_detail(
                     .button("复制全部")
                     .icon(IconName::Copy)
                     .outline()
-                    .small()
                     .disabled(filtered.is_empty())
                     .clicked()
                 {
@@ -1539,7 +1513,6 @@ fn render_audit_detail(
                     .button("复制详情")
                     .icon(IconName::Copy)
                     .primary()
-                    .small()
                     .clicked()
                 {
                     *copy_req = Some(("权限记录详情", format_broker_audit_copy(entry)));
@@ -1549,7 +1522,6 @@ fn render_audit_detail(
                         .button("打开模块")
                         .icon(IconName::ExternalLink)
                         .outline()
-                        .small()
                         .clicked()
                 {
                     *nav_req = Some(entry.module.clone());

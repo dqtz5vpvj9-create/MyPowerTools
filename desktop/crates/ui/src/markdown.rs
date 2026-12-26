@@ -1584,7 +1584,7 @@ fn render_code_block(
                 .rounded_t(radius::CONTROL - 1.0)
                 .children(|ui| {
                     ui.text(language.unwrap_or("text"))
-                        .text_size(11)
+                        .text_sm()
                         .mono()
                         .font_medium()
                         .text_color(t.muted_foreground);

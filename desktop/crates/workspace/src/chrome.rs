@@ -12,10 +12,10 @@ use crate::widgets::{
 };
 use crate::{Workspace, WorkspaceEvent, emit};
 
-pub(crate) const SIDEBAR_WIDTH: f32 = 216.0;
+pub(crate) const SIDEBAR_WIDTH: f32 = 228.0;
 pub(crate) const SIDEBAR_RAIL_WIDTH: f32 = 52.0;
-pub(crate) const HEADER_HEIGHT: f32 = 44.0;
-pub(crate) const STATUS_BAR_HEIGHT: f32 = 26.0;
+pub(crate) const HEADER_HEIGHT: f32 = 48.0;
+pub(crate) const STATUS_BAR_HEIGHT: f32 = 28.0;
 pub(crate) const AUTO_COLLAPSE_WIDTH: f32 = 820.0;
 pub(crate) const HARD_COLLAPSE_WIDTH: f32 = 620.0;
 
@@ -271,7 +271,6 @@ fn render_sidebar(
             brand_mark(ui, palette, 22.0);
             if !collapsed {
                 ui.text("MyPowerTools")
-                    .text_size(13.5)
                     .font_semibold()
                     .text_color(t.foreground)
                     .truncate();
@@ -500,7 +499,7 @@ fn sidebar_section_label(ui: &mut Ui<'_>, palette: &WorkspacePalette, text: &str
     let fg = palette.theme.muted_foreground;
     ui.row().w_fill().px(8).pt(4).pb(2).children(|ui| {
         ui.text(text)
-            .text_size(11)
+            .text_sm()
             .font_medium()
             .text_color(fg.alpha(0.88))
             .truncate();
@@ -703,7 +702,6 @@ fn render_header(
                 }
             } else {
                 ui.text(route_display_title(route, snapshot))
-                    .text_size(13.5)
                     .font_semibold()
                     .text_color(t.foreground)
                     .truncate();
@@ -730,7 +728,7 @@ fn render_header(
                 } else {
                     (272.0 * t.text_scale.clamp(1.0, 1.25)).round()
                 };
-                let trigger_height = (28.0_f32).max(t.control_height - 2.0);
+                let trigger_height = t.control_height;
                 let activated = focus_surface(
                     ui,
                     Role::Button,
@@ -882,7 +880,7 @@ fn render_status_bar(
                     build: move |ui: &mut Ui<'_>| {
                         status_dot(ui, dot_color, 6.0);
                         ui.text(conn_text)
-                            .text_size(11.5)
+                            .text_sm()
                             .text_color(t.muted_foreground)
                             .truncate();
                     },
@@ -893,7 +891,7 @@ fn render_status_bar(
             }
 
             ui.text("·")
-                .text_size(11.5)
+                .text_sm()
                 .text_color(t.muted_foreground.alpha(0.55));
 
             let unread_text = format!("{} 条未读", snapshot.unread);
@@ -918,7 +916,7 @@ fn render_status_bar(
                             t.muted_foreground
                         };
                         ui.text(&unread_text)
-                            .text_size(11.5)
+                            .text_sm()
                             .text_color(color)
                             .truncate();
                     },
@@ -930,7 +928,7 @@ fn render_status_bar(
 
             if active_tasks > 0 {
                 ui.text("·")
-                    .text_size(11.5)
+                    .text_sm()
                     .text_color(t.muted_foreground.alpha(0.55));
                 let task_text = format!("{active_tasks} 项任务进行中");
                 let task_activated = focus_surface(
@@ -949,7 +947,7 @@ fn render_status_bar(
                         radius: t.radius_sm,
                         build: |ui: &mut Ui<'_>| {
                             ui.text(&task_text)
-                                .text_size(11.5)
+                                .text_sm()
                                 .text_color(palette.cobalt_ink)
                                 .truncate();
                         },
@@ -966,10 +964,10 @@ fn render_status_bar(
             if let Some(mib) = snapshot.core_mib {
                 ui.row().gap(5).items_center().children(|ui| {
                     ui.text("后台内存")
-                        .text_size(11.5)
+                        .text_sm()
                         .text_color(t.muted_foreground);
                     ui.text(format_core_memory(mib))
-                        .text_size(11.5)
+                        .text_sm()
                         .font_medium()
                         .tabular_nums(true)
                         .text_color(t.foreground.alpha(0.84));

@@ -791,7 +791,6 @@ impl Page {
                 .button("连接详情")
                 .icon(detail_icon)
                 .ghost()
-                .small()
                 .clicked()
             {
                 self.connection_expanded = !self.connection_expanded;
@@ -804,7 +803,6 @@ impl Page {
                 .button("刷新")
                 .icon(IconName::History)
                 .ghost()
-                .small()
                 .tooltip("刷新通知列表")
                 .disabled(busy)
                 .clicked()
@@ -815,7 +813,6 @@ impl Page {
                 .button("立即同步")
                 .icon(IconName::Refresh)
                 .primary()
-                .small()
                 .loading(busy)
                 .tooltip("立即检查并获取最新通知")
                 .clicked()
@@ -836,7 +833,6 @@ impl Page {
                     .button("搜索")
                     .icon(IconName::Search)
                     .outline()
-                    .small()
                     .tooltip("搜索通知内容 (Ctrl/Cmd+F)")
                     .clicked()
                 {
@@ -851,7 +847,6 @@ impl Page {
                     .button("已读")
                     .icon(IconName::Check)
                     .outline()
-                    .small()
                     .tooltip("清除当前列表未读标记")
                     .disabled(visible_messages.is_empty())
                     .clicked()
@@ -870,7 +865,6 @@ impl Page {
                     .button("复制时间线")
                     .icon(IconName::Copy)
                     .ghost()
-                    .small()
                     .disabled(visible_messages.is_empty())
                     .clicked()
                 {
@@ -885,7 +879,6 @@ impl Page {
                     .button("清空")
                     .icon(IconName::Trash)
                     .ghost()
-                    .small()
                     .tooltip("清空全部已保存通知")
                     .disabled(total_count == 0)
                     .clicked()
@@ -1024,14 +1017,13 @@ impl Page {
                 } else {
                     "查看详情"
                 };
-                if ui.button(label).ghost().small().clicked() {
+                if ui.button(label).ghost().clicked() {
                     self.error_details_expanded = !self.error_details_expanded;
                 }
                 if ui
                     .button("重试同步")
                     .icon(IconName::Refresh)
                     .outline()
-                    .small()
                     .disabled(busy)
                     .clicked()
                 {
@@ -1074,10 +1066,9 @@ impl Page {
                         .placeholder("搜索通知内容、标签或频道…")
                         .icon(IconName::Search)
                         .clearable()
-                        .small()
                         .w_fill();
                     ui.text(format!("{result_count} 条结果")).text_sm().muted();
-                    if ui.button("关闭").icon(IconName::Close).ghost().small().clicked() {
+                    if ui.button("关闭").icon(IconName::Close).ghost().clicked() {
                         self.search_visible = false;
                         self.search_query.clear();
                         self.search_all = false;
@@ -1223,7 +1214,6 @@ impl Page {
                         .button("返回最新")
                         .icon(IconName::History)
                         .ghost()
-                        .small()
                         .tooltip("回到最新一页通知")
                         .disabled(!can_newest || busy)
                         .clicked()
@@ -1234,7 +1224,6 @@ impl Page {
                         .button("上一页")
                         .icon(IconName::ChevronLeft)
                         .outline()
-                        .small()
                         .tooltip("返回上一页")
                         .disabled(!can_prev || busy)
                         .clicked()
@@ -1245,7 +1234,6 @@ impl Page {
                         .button("下一页")
                         .icon_end(IconName::ChevronRight)
                         .outline()
-                        .small()
                         .tooltip("查看更早的通知")
                         .disabled(!can_next || busy)
                         .clicked()
@@ -1319,7 +1307,6 @@ impl Page {
                             .button("返回最新")
                             .icon(IconName::History)
                             .primary()
-                            .small()
                             .clicked()
                         {
                             empty_newest = true;
@@ -1328,7 +1315,6 @@ impl Page {
                         .button("立即同步")
                         .icon(IconName::Refresh)
                         .primary()
-                        .small()
                         .clicked()
                     {
                         empty_sync = true;
@@ -1590,7 +1576,6 @@ impl Page {
                         .button("上一条")
                         .icon(IconName::ChevronLeft)
                         .outline()
-                        .small()
                         .disabled(prev_id.is_none())
                         .clicked()
                         && let Some(pid) = prev_id
@@ -1601,7 +1586,6 @@ impl Page {
                         .button("下一条")
                         .icon_end(IconName::ChevronRight)
                         .outline()
-                        .small()
                         .disabled(next_id.is_none())
                         .clicked()
                         && let Some(nid) = next_id
@@ -1614,7 +1598,6 @@ impl Page {
                     .button("复制原文")
                     .icon(IconName::Copy)
                     .primary()
-                    .small()
                     .clicked()
                 {
                     ui.copy_text(&item.message);
@@ -1625,7 +1608,6 @@ impl Page {
                         .button("复制会话 ID")
                         .icon(IconName::Copy)
                         .outline()
-                        .small()
                         .clicked()
                 {
                     ui.copy_text(&item.session_id);
@@ -1636,7 +1618,6 @@ impl Page {
                         .button("复制引用")
                         .icon(IconName::Copy)
                         .ghost()
-                        .small()
                         .clicked()
                 {
                     ui.copy_text(&item.quoted_request);
@@ -1646,7 +1627,6 @@ impl Page {
                     .button("关闭")
                     .icon(IconName::Close)
                     .outline()
-                    .small()
                     .clicked()
                 {
                     self.selected_detail_id = None;
@@ -1685,7 +1665,8 @@ impl Page {
             .unwrap_or(false);
 
         ui.scroll().fill().children(|ui| {
-            ui.column().w_fill().max_w(760).gap(12).children(|ui| {
+            ui.column().w_fill().items_center().children(|ui| {
+                ui.column().w_fill().max_w(1120).gap(12).children(|ui| {
                 ui.card().children(|ui| {
                     ui.heading("通知接收设置");
                     ui.text("设置通知服务器地址、频道、自动检查间隔和密钥文件，保存后立即生效。")
@@ -1767,14 +1748,14 @@ impl Page {
                     }
 
                     ui.flow().w_fill().gap(8).justify_end().children(|ui| {
-                        if ui.button("恢复更改").outline().small().disabled(busy).clicked() {
+                        if ui.button("恢复更改").outline().disabled(busy).clicked() {
                             self.settings_loaded = false;
                             *emitted = Some((
                                 "remote-notifications.settings.reset".to_owned(),
                                 json!({ "toDefault": false }),
                             ));
                         }
-                        if ui.button("恢复默认").ghost().small().disabled(busy).clicked() {
+                        if ui.button("恢复默认").ghost().disabled(busy).clicked() {
                             self.settings_loaded = false;
                             *emitted = Some((
                                 "remote-notifications.settings.reset".to_owned(),
@@ -1784,7 +1765,6 @@ impl Page {
                         if ui
                             .button("测试连接")
                             .outline()
-                            .small()
                             .loading(busy)
                             .disabled(busy || !draft_valid)
                             .clicked()
@@ -1797,7 +1777,6 @@ impl Page {
                         if ui
                             .button("保存并应用")
                             .primary()
-                            .small()
                             .loading(busy)
                             .disabled(busy || !draft_valid)
                             .clicked()
@@ -1841,7 +1820,6 @@ impl Page {
                             .button("检查连接状态")
                             .icon(IconName::Info)
                             .outline()
-                            .small()
                             .disabled(busy)
                             .clicked()
                         {
@@ -1854,7 +1832,6 @@ impl Page {
                             .button("发送测试通知")
                             .icon(IconName::Bell)
                             .outline()
-                            .small()
                             .disabled(busy)
                             .clicked()
                         {
@@ -1868,6 +1845,7 @@ impl Page {
                         }
                     });
                 });
+            });
             });
         });
     }

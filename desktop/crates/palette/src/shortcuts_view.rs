@@ -260,7 +260,6 @@ impl ShortcutsState {
                             if ui
                                 .button("返回快捷搜索")
                                 .outline()
-                                .small()
                                 .disabled(was_recording)
                                 .clicked()
                             {
@@ -328,10 +327,8 @@ impl ShortcutsState {
                         }
                         ui.select(&mut self.owner_filter, &owner_options)
                             .w(150)
-                            .small()
                             .aria_label("按工具筛选");
                         ui.segmented(&mut self.filter)
-                            .small()
                             .aria_label("按状态筛选")
                             .children(|g| {
                                 g.item(ShortcutFilter::All, "全部");
@@ -346,7 +343,6 @@ impl ShortcutsState {
                             .button("撤销上次修改")
                             .icon(IconName::Undo)
                             .outline()
-                            .small()
                             .disabled(undo_disabled)
                             .clicked()
                             && let Some(edits) = self.last_undo_edits.clone()
@@ -384,7 +380,6 @@ impl ShortcutsState {
                             .button(transfer_label)
                             .icon(IconName::Download)
                             .outline()
-                            .small()
                             .disabled(data.busy)
                             .clicked()
                         {
@@ -419,7 +414,6 @@ impl ShortcutsState {
                                         .button("复制备份内容")
                                         .icon(IconName::Copy)
                                         .outline()
-                                        .small()
                                         .clicked()
                                     {
                                         ui.copy_text(&export_payload);
@@ -459,7 +453,6 @@ impl ShortcutsState {
                                     if ui
                                         .button("导入设置")
                                         .primary()
-                                        .small()
                                         .disabled(data.busy || self.import_text.trim().is_empty())
                                         .clicked()
                                     {
@@ -795,7 +788,6 @@ impl ShortcutsState {
                 ui.column().gap(4).disabled(was_recording).children(|ui| {
                     ui.text("编辑目标平台").text_sm().muted();
                     ui.segmented(&mut edit_platform)
-                        .small()
                         .aria_label("编辑目标平台")
                         .children(|g| {
                             g.item("windows".to_owned(), "Windows");
@@ -804,11 +796,10 @@ impl ShortcutsState {
                         });
                 });
                 let record_btn = if was_recording {
-                    ui.button("停止录制").danger().small().disabled(!self.recording)
+                    ui.button("停止录制").danger().disabled(!self.recording)
                 } else {
                     ui.button("录制按键")
                         .outline()
-                        .small()
                         .disabled(data.busy)
                 };
                 if record_btn.clicked() {
@@ -928,7 +919,6 @@ impl ShortcutsState {
                 if ui
                     .button("保存绑定")
                     .primary()
-                    .small()
                     .disabled(data.busy || has_syntax_error)
                     .clicked()
                     && let Ok(gestures) = parsed
@@ -966,7 +956,6 @@ impl ShortcutsState {
                 if ui
                     .button(toggle_label)
                     .outline()
-                    .small()
                     .disabled(data.busy)
                     .clicked()
                 {
@@ -1004,7 +993,6 @@ impl ShortcutsState {
                 if ui
                     .button("恢复默认")
                     .outline()
-                    .small()
                     .disabled(data.busy)
                     .clicked()
                 {
@@ -1038,7 +1026,6 @@ impl ShortcutsState {
                 if ui
                     .button("放弃修改")
                     .ghost()
-                    .small()
                     .disabled(data.busy)
                     .clicked()
                 {

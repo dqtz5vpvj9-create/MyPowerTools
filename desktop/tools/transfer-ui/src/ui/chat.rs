@@ -93,7 +93,7 @@ pub(super) fn show(page: &mut Page, ui: &mut Ui<'_>, show_back: bool) {
                 ui.text(title).font_semibold().text_size(14).truncate();
                 ui.row().gap(5).items_center().children(|ui| {
                     draw_status_dot(ui, is_live);
-                    ui.text(&header_status).text_size(11).muted().truncate();
+                    ui.text(&header_status).text_sm().muted().truncate();
                 });
             });
             if !is_archive
@@ -101,7 +101,6 @@ pub(super) fn show(page: &mut Page, ui: &mut Ui<'_>, show_back: bool) {
                     .button("同步")
                     .icon(IconName::Sync)
                     .ghost()
-                    .small()
                     .loading(busy)
                     .tooltip("同步新消息与接收回执")
                     .clicked()
@@ -185,7 +184,6 @@ pub(super) fn show(page: &mut Page, ui: &mut Ui<'_>, show_back: bool) {
                             IconName::Play
                         })
                         .outline()
-                        .small()
                         .disabled(busy)
                         .tooltip(if receiving {
                             "暂停本机接收"
@@ -200,7 +198,6 @@ pub(super) fn show(page: &mut Page, ui: &mut Ui<'_>, show_back: bool) {
                         .button("接收设置")
                         .icon(IconName::Settings)
                         .ghost()
-                        .small()
                         .tooltip("修改收件目录、本机名称和接收上限")
                         .clicked()
                     {
@@ -304,13 +301,13 @@ pub(super) fn show(page: &mut Page, ui: &mut Ui<'_>, show_back: bool) {
                             }
                         }
                         ui.row().gap(8).children(|ui| {
-                            if ui.button("接收").primary().small().clicked() {
+                            if ui.button("接收").primary().clicked() {
                                 deferred_cmd = Some(commands::cmd(
                                     commands::ASSISTANT_RECEIVE_RESPOND,
                                     commands::receive_respond_args(&req_id, true, remember),
                                 ));
                             }
-                            if ui.button("拒绝").outline().small().clicked() {
+                            if ui.button("拒绝").outline().clicked() {
                                 deferred_cmd = Some(commands::cmd(
                                     commands::ASSISTANT_RECEIVE_RESPOND,
                                     commands::receive_respond_args(&req_id, false, false),
@@ -343,7 +340,7 @@ pub(super) fn show(page: &mut Page, ui: &mut Ui<'_>, show_back: bool) {
                         .icon(IconName::Cloud)
                         .description(desc)
                         .children(|ui| {
-                            if ui.button("刷新会话").primary().small().clicked() {
+                            if ui.button("刷新会话").primary().clicked() {
                                 deferred_cmd = Some(commands::cmd(commands::ASSISTANT_INSPECT, json!({})));
                             }
                         });
@@ -367,7 +364,7 @@ pub(super) fn show(page: &mut Page, ui: &mut Ui<'_>, show_back: bool) {
                         .icon(IconName::Globe)
                         .description(note)
                         .children(|ui| {
-                            if show_join && ui.button("重新申请加入").primary().small().clicked() {
+                            if show_join && ui.button("重新申请加入").primary().clicked() {
                                 deferred_cmd =
                                     Some(commands::cmd(commands::ASSISTANT_PUBLIC_JOIN, json!({})));
                             }
@@ -377,7 +374,7 @@ pub(super) fn show(page: &mut Page, ui: &mut Ui<'_>, show_back: bool) {
                         .icon(IconName::Link)
                         .description("可以直接开启本机接收或先选择文件。尚未添加其他设备，内容会暂存于本机，添加设备后即可互传。")
                         .children(|ui| {
-                            if ui.button("连接我的设备").primary().small().clicked() {
+                            if ui.button("连接我的设备").primary().clicked() {
                                 deferred_sheet = Some(SheetKind::Link);
                             }
                         });
@@ -502,15 +499,15 @@ pub(super) fn show(page: &mut Page, ui: &mut Ui<'_>, show_back: bool) {
                     "部分附件已不可用，请重新添加：{}",
                     draft.missing_attachments.join("、")
                 ))
-                .text_size(11)
+                .text_sm()
                 .text_color(t.warning);
             }
 
             if let Some((hint, sheet, btn_label)) = delivery_hint {
                 ui.row().w_fill().gap(6).flex_wrap().items_center().children(|ui| {
                     ui.icon(IconName::Info).size(13).text_color(t.warning);
-                    ui.text(hint).text_size(11).text_color(t.warning);
-                    if ui.button(btn_label).link().small().clicked() {
+                    ui.text(hint).text_sm().text_color(t.warning);
+                    if ui.button(btn_label).link().clicked() {
                         composer_sheet = Some(sheet);
                     }
                 });
@@ -529,7 +526,6 @@ pub(super) fn show(page: &mut Page, ui: &mut Ui<'_>, show_back: bool) {
                     .button("文件")
                     .icon(IconName::Paperclip)
                     .ghost()
-                    .small()
                     .tooltip("添加文件附件（也可直接拖入窗口）")
                     .clicked()
                 {
@@ -542,7 +538,6 @@ pub(super) fn show(page: &mut Page, ui: &mut Ui<'_>, show_back: bool) {
                     .button("图片")
                     .icon(IconName::Image)
                     .ghost()
-                    .small()
                     .tooltip("添加图片")
                     .clicked()
                 {
@@ -557,7 +552,6 @@ pub(super) fn show(page: &mut Page, ui: &mut Ui<'_>, show_back: bool) {
                     .button("粘贴")
                     .icon(IconName::Clipboard)
                     .ghost()
-                    .small()
                     .tooltip("从剪贴板粘贴文字")
                     .clicked()
                     && let Some(text) = ui.clipboard_text()
@@ -568,12 +562,11 @@ pub(super) fn show(page: &mut Page, ui: &mut Ui<'_>, show_back: bool) {
                 }
                 ui.spacer();
                 if page.forms.draft_dirty {
-                    ui.text("草稿未保存").text_size(11).muted();
+                    ui.text("草稿未保存").text_sm().muted();
                 }
                 if ui
                     .button("存草稿")
                     .ghost()
-                    .small()
                     .disabled(busy)
                     .tooltip("保存当前草稿")
                     .clicked()
@@ -732,7 +725,7 @@ fn draw_message_row(ui: &mut Ui<'_>, item: &AssistantItem, mine: bool) -> Option
                                                     .font_semibold()
                                                     .text_sm()
                                                     .line_clamp(2);
-                                                ui.text(subtitle).text_size(11).muted();
+                                                ui.text(subtitle).text_sm().muted();
                                             });
                                         });
                                     if resp.clicked() {
@@ -767,9 +760,9 @@ fn draw_message_row(ui: &mut Ui<'_>, item: &AssistantItem, mine: bool) -> Option
                         t.muted_foreground
                     };
                     ui.row().gap(6).items_center().children(|ui| {
-                        ui.text(meta).text_size(11).text_color(meta_color).truncate();
+                        ui.text(meta).text_sm().text_color(meta_color).truncate();
                         if !time_str.is_empty() {
-                            ui.text(time_str).text_size(10).muted();
+                            ui.text(time_str).text_sm().muted();
                         }
                     });
                 });

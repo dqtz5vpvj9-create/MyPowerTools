@@ -24,7 +24,7 @@ pub(super) fn show(page: &mut Page, ui: &mut Ui<'_>) {
         .bg_surface()
         .items_center()
         .children(|ui| {
-            if ui.button("返回会话").icon(IconName::ArrowLeft).ghost().small().clicked() {
+            if ui.button("返回会话").icon(IconName::ArrowLeft).ghost().clicked() {
                 page.forms.adv_webdav_pass.clear();
                 page.forms.adv_pair_input.clear();
                 page.forms.adv_cloud_code_input.clear();
@@ -35,7 +35,7 @@ pub(super) fn show(page: &mut Page, ui: &mut Ui<'_>) {
             if busy {
                 ui.spinner();
             }
-            if ui.button("刷新").icon(IconName::Refresh).outline().small().clicked() {
+            if ui.button("刷新").icon(IconName::Refresh).outline().clicked() {
                 page.emit(commands::INSPECT, json!({}));
             }
         });
@@ -69,7 +69,7 @@ fn draw_batch_send(page: &mut Page, ui: &mut Ui<'_>, busy: bool) {
         ui.row().w_fill().justify_between().items_center().children(|ui| {
             ui.text("批量发送").font_semibold();
             ui.row().gap(6).children(|ui| {
-                if ui.button("选择文件").icon(IconName::FolderOpen).outline().small().clicked() {
+                if ui.button("选择文件").icon(IconName::FolderOpen).outline().clicked() {
                     ui.show_file_dialog(
                         FILE_DIALOG_ADVANCED_FILES,
                         FileDialog::open_files().title("选择要发送的文件"),
@@ -78,7 +78,6 @@ fn draw_batch_send(page: &mut Page, ui: &mut Ui<'_>, busy: bool) {
                 if ui
                     .button("清空")
                     .ghost()
-                    .small()
                     .disabled(page.forms.adv_files.is_empty())
                     .clicked()
                 {
@@ -114,7 +113,7 @@ fn draw_batch_send(page: &mut Page, ui: &mut Ui<'_>, busy: bool) {
             } else {
                 ui.select(&mut page.forms.adv_peer_id, &peer_options).w(280);
             }
-            ui.segmented(&mut page.forms.adv_route).small().children(|g| {
+            ui.segmented(&mut page.forms.adv_route).children(|g| {
                 g.item(LegacyRoute::Direct, "设备直传");
                 g.item(LegacyRoute::Relay, "网盘中转");
             });
@@ -124,7 +123,7 @@ fn draw_batch_send(page: &mut Page, ui: &mut Ui<'_>, busy: bool) {
             page.forms.adv_route == LegacyRoute::Relay && !page.state.legacy.cloud_configured;
         if relay_blocked {
             ui.text("网盘中转尚未配置，请先在下方连接 OpenList / WebDAV。")
-                .text_size(11)
+                .text_sm()
                 .text_color(t.warning);
         }
 
@@ -134,7 +133,7 @@ fn draw_batch_send(page: &mut Page, ui: &mut Ui<'_>, busy: bool) {
             && !relay_blocked;
 
         ui.row().gap(8).children(|ui| {
-            if ui.button("发送").icon(IconName::Send).primary().small().disabled(!can_send).clicked() {
+            if ui.button("发送").icon(IconName::Send).primary().disabled(!can_send).clicked() {
                 page.forms.adv_batch_counter += 1;
                 let batch_id = format!("cpui-batch-{}", page.forms.adv_batch_counter);
                 let cmd_id = if page.forms.adv_route == LegacyRoute::Relay {
@@ -149,7 +148,7 @@ fn draw_batch_send(page: &mut Page, ui: &mut Ui<'_>, busy: bool) {
                 );
                 page.emit(cmd_id, args);
             }
-            if ui.button("取消传输").icon(IconName::Close).danger().small().disabled(!busy).clicked() {
+            if ui.button("取消传输").icon(IconName::Close).danger().disabled(!busy).clicked() {
                 page.emit(commands::CANCEL, json!({}));
             }
         });
@@ -165,7 +164,7 @@ fn draw_batch_send(page: &mut Page, ui: &mut Ui<'_>, busy: bool) {
                 format_size(page.state.legacy.progress_done),
                 format_size(page.state.legacy.progress_total)
             ))
-            .text_size(11)
+            .text_sm()
             .muted();
         }
 
@@ -188,7 +187,6 @@ fn draw_receive_and_settings(page: &mut Page, ui: &mut Ui<'_>) {
                     .button(if receiving { "停止接收" } else { "开启接收" })
                     .icon(if receiving { IconName::Pause } else { IconName::Play })
                     .outline()
-                    .small()
                     .disabled(page.state.meta.busy)
                     .clicked()
                 {
@@ -218,7 +216,7 @@ fn draw_pairing_section(page: &mut Page, ui: &mut Ui<'_>) {
     let t = ui.theme();
     ui.collapsible("连接新设备（配对码）").children(|ui| {
         ui.card().gap(8).children(|ui| {
-            if ui.button("生成 / 刷新本机连接码").outline().small().clicked() {
+            if ui.button("生成 / 刷新本机连接码").outline().clicked() {
                 page.emit(commands::PAIRING, json!({}));
             }
             if let Some(code) = page.state.legacy.last_pair_code.clone() {
@@ -245,7 +243,6 @@ fn draw_pairing_section(page: &mut Page, ui: &mut Ui<'_>) {
             if ui
                 .button("添加设备")
                 .primary()
-                .small()
                 .disabled(!can_pair_import)
                 .clicked()
             {
@@ -272,7 +269,7 @@ fn draw_openlist_section(page: &mut Page, ui: &mut Ui<'_>) {
             }
             ui.row().gap(6).children(|ui| {
                 if !running {
-                    if ui.button("启用本机 OpenList").primary().small().clicked() {
+                    if ui.button("启用本机 OpenList").primary().clicked() {
                         page.emit(commands::OPENLIST_START, json!({}));
                     }
                 } else {
@@ -286,7 +283,7 @@ fn draw_openlist_section(page: &mut Page, ui: &mut Ui<'_>) {
                     {
                         page.set_notice("管理员密码已复制（用户名 admin）。", false);
                     }
-                    if ui.button("停止 OpenList").danger().small().clicked() {
+                    if ui.button("停止 OpenList").danger().clicked() {
                         page.emit(commands::OPENLIST_STOP, json!({}));
                     }
                 }
@@ -315,7 +312,6 @@ fn draw_openlist_section(page: &mut Page, ui: &mut Ui<'_>) {
                     && ui
                         .button("连接本机 OpenList 目录")
                         .outline()
-                        .small()
                         .disabled(page.forms.adv_webdav_url.trim().is_empty())
                         .clicked()
                 {
@@ -324,7 +320,7 @@ fn draw_openlist_section(page: &mut Page, ui: &mut Ui<'_>) {
                         json!({ "url": page.forms.adv_webdav_url.trim() }),
                     );
                 }
-                if ui.button("保存手动配置").primary().small().clicked() {
+                if ui.button("保存手动配置").primary().clicked() {
                     let mut args = json!({
                         "webDavUrl": page.forms.adv_webdav_url.trim(),
                     });
@@ -336,7 +332,7 @@ fn draw_openlist_section(page: &mut Page, ui: &mut Ui<'_>) {
                     }
                     page.emit(commands::CONFIGURE, args);
                 }
-                if ui.button("测试连接").outline().small().clicked() {
+                if ui.button("测试连接").outline().clicked() {
                     page.emit(commands::CLOUD_CHECK, json!({}));
                 }
             });
@@ -347,7 +343,7 @@ fn draw_openlist_section(page: &mut Page, ui: &mut Ui<'_>) {
                 } else {
                     "中转网盘暂时无法连接"
                 })
-                .text_size(11)
+                .text_sm()
                 .text_color(if reachable { t.success } else { t.warning });
             }
 
@@ -370,7 +366,6 @@ fn draw_openlist_section(page: &mut Page, ui: &mut Ui<'_>) {
                 if ui
                     .button("导入网盘连接码")
                     .primary()
-                    .small()
                     .disabled(!can_cloud_import)
                     .clicked()
                 {
@@ -379,7 +374,7 @@ fn draw_openlist_section(page: &mut Page, ui: &mut Ui<'_>) {
                         json!({ "code": page.forms.adv_cloud_code_input.trim() }),
                     );
                 }
-                if ui.button("生成本机网盘连接码").outline().small().clicked() {
+                if ui.button("生成本机网盘连接码").outline().clicked() {
                     page.emit(commands::CLOUD_EXPORT, json!({}));
                 }
                 if let Some(code) = page.state.legacy.last_cloud_code.clone()
@@ -396,7 +391,7 @@ fn draw_cloud_inbox(page: &mut Page, ui: &mut Ui<'_>) {
     ui.card().gap(6).children(|ui| {
         ui.row().w_fill().justify_between().items_center().children(|ui| {
             ui.text("网盘收件箱").font_semibold();
-            if ui.button("刷新收件箱").icon(IconName::Refresh).outline().small().clicked() {
+            if ui.button("刷新收件箱").icon(IconName::Refresh).outline().clicked() {
                 page.emit(commands::CLOUD_LIST, json!({}));
             }
         });
@@ -425,7 +420,7 @@ fn draw_cloud_inbox(page: &mut Page, ui: &mut Ui<'_>) {
                 ui.key(("inbox", idx), |ui| {
                     ui.row().w_fill().justify_between().items_center().children(|ui| {
                         ui.text(detail).text_sm().truncate().w_fill();
-                        if ui.button("下载").icon(IconName::Download).outline().small().clicked() {
+                        if ui.button("下载").icon(IconName::Download).outline().clicked() {
                             page.emit(commands::CLOUD_DOWNLOAD, json!({ "file": file }));
                         }
                     });

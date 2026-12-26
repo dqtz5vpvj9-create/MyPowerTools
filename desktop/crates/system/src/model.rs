@@ -779,6 +779,7 @@ pub(crate) struct SnapshotData {
     pub(crate) maintenance_enrolled: bool,
     pub(crate) error: String,
     pub(crate) theme: String,
+    pub(crate) ui_scale: String,
     pub(crate) modules: Vec<ModuleEntry>,
     pub(crate) services: Vec<ServiceEntry>,
     pub(crate) packages: Vec<PackageEntry>,
@@ -802,6 +803,7 @@ impl SnapshotData {
             .unwrap_or(false);
         let error = get_str(snapshot, "_error").trim().to_owned();
         let theme = normalize_theme(get_str(snapshot, "theme")).to_owned();
+        let ui_scale = normalize_ui_scale(get_str(snapshot, "uiScale")).to_owned();
 
         let tools = parse_tools(snapshot.get("tools"));
         let modules = group_modules(&tools);
@@ -826,6 +828,7 @@ impl SnapshotData {
             maintenance_enrolled,
             error,
             theme,
+            ui_scale,
             modules,
             services,
             packages,
@@ -902,6 +905,24 @@ pub(crate) fn theme_label(theme: &str) -> &'static str {
         "light" => "浅色",
         "dark" => "深色",
         _ => "跟随系统",
+    }
+}
+
+pub(crate) fn normalize_ui_scale(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "compact" => "compact",
+        "comfortable" => "comfortable",
+        "large" => "large",
+        _ => "standard",
+    }
+}
+
+pub(crate) fn ui_scale_label(scale: &str) -> &'static str {
+    match normalize_ui_scale(scale) {
+        "compact" => "紧凑 (90%)",
+        "comfortable" => "舒适 (115%)",
+        "large" => "偏大 (130%)",
+        _ => "标准 (100%)",
     }
 }
 

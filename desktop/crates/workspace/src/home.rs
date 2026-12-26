@@ -36,7 +36,7 @@ pub(crate) fn render_home(
         ui.column().w_fill().p(pad).items_center().children(|ui| {
             ui.column()
                 .w_fill()
-                .max_w(1120)
+                .max_w(1360)
                 .gap(outer_gap)
                 .children(|ui| {
                     render_home_header(ui, snapshot, palette, event);
@@ -97,7 +97,6 @@ fn render_home_header(
             .button("全部工具")
             .icon(IconName::Modules)
             .outline()
-            .small()
             .clicked()
         {
             emit(event, "navigate", json!({ "id": "tools" }));
@@ -124,7 +123,7 @@ fn render_service_error_banner(
             ui.alert(error).danger().title(title);
         }
         ui.row().w_fill().justify_end().children(|ui| {
-            if ui.button("查看系统状态").outline().small().clicked() {
+            if ui.button("查看系统状态").outline().clicked() {
                 emit(event, "navigate", json!({ "id": "system" }));
             }
         });
@@ -216,7 +215,6 @@ fn render_task_row(
     ui.column().w_fill().px(14).py(11).gap(8).children(|ui| {
         ui.row().w_fill().gap(8).items_center().children(|ui| {
             ui.text(&task.title)
-                .text_size(13)
                 .font_medium()
                 .text_color(t.foreground)
                 .truncate()
@@ -391,7 +389,6 @@ fn render_alert_row_body(
     ui.column().w_fill().gap(2).children(|ui| {
         ui.row().w_fill().gap(6).items_center().children(|ui| {
             ui.text(title)
-                .text_size(13)
                 .font_medium()
                 .text_color(t.foreground)
                 .truncate();
@@ -403,7 +400,7 @@ fn render_alert_row_body(
                     .rounded(t.radius_sm)
                     .children(|ui| {
                         ui.text(level_info.label)
-                            .text_size(11)
+                            .text_sm()
                             .font_medium()
                             .text_color(badge_fg);
                     });
@@ -418,13 +415,13 @@ fn render_alert_row_body(
     });
     if let Some(label) = tool_label {
         ui.row()
-            .px(5)
+            .px(6)
             .py(2)
             .bg(t.muted)
             .rounded(t.radius_sm)
             .children(|ui| {
                 ui.text(label)
-                    .text_size(11)
+                    .text_sm()
                     .text_color(t.muted_foreground)
                     .truncate();
             });
@@ -454,9 +451,8 @@ fn render_quick_actions_section(
             .gap(6)
             .items_center()
             .children(|ui| {
-                ui.icon(IconName::Zap).size(14).text_color(t.muted_foreground);
+                ui.icon(IconName::Zap).size(15).text_color(t.muted_foreground);
                 ui.text("快捷操作")
-                    .text_size(13)
                     .font_semibold()
                     .text_color(t.foreground)
                     .truncate();
@@ -489,14 +485,13 @@ fn render_quick_actions_section(
                         tool_icon_tile(ui, palette, IconName::Modules, 32.0, false);
                         ui.column().w_fill().gap(2).children(|ui| {
                             ui.text("暂无可用工具")
-                                .text_size(13)
                                 .font_medium()
                                 .text_color(t.foreground);
                             ui.text("已安装并启用的工具将在此处快捷显示。")
                                 .text_sm()
                                 .muted();
                         });
-                        if ui.button("浏览工具").outline().small().clicked() {
+                        if ui.button("浏览工具").outline().clicked() {
                             emit(event, "navigate", json!({ "id": "tools" }));
                         }
                     });
@@ -576,7 +571,6 @@ fn render_quick_tool_tile(
                     tool_icon_tile(ui, palette, icon, 30.0, tool.favorite && enabled);
                     ui.column().w_fill().gap(1).children(|ui| {
                         ui.text(&tool.title)
-                            .text_size(13)
                             .font_semibold()
                             .text_color(t.foreground)
                             .truncate();
@@ -588,7 +582,7 @@ fn render_quick_tool_tile(
                             info.label.as_str()
                         };
                         ui.text(meta)
-                            .text_size(11.5)
+                            .text_sm()
                             .text_color(t.muted_foreground)
                             .truncate();
                     });
@@ -617,7 +611,7 @@ fn render_quick_tool_tile(
                     ui.row().w_fill().gap(6).items_center().children(|ui| {
                         status_pill(ui, palette, &info.label, info.tone);
                         ui.text(hint)
-                            .text_size(11.5)
+                            .text_sm()
                             .text_color(match info.tone {
                                 Tone::Warning | Tone::Danger => {
                                     tone_text_color(palette, info.tone)
@@ -757,19 +751,18 @@ fn render_activity_body(
     status_dot(ui, palette.cobalt_ink.alpha(0.75), 5.0);
     ui.column().w_fill().gap(1).children(|ui| {
         ui.text(&item.title)
-            .text_size(12.5)
             .text_color(t.foreground)
             .truncate();
         if let Some(label) = tool_label {
             ui.text(label)
-                .text_size(11)
+                .text_sm()
                 .text_color(t.muted_foreground)
                 .truncate();
         }
     });
     if !item.time.is_empty() {
         ui.text(&item.time)
-            .text_size(11.5)
+            .text_sm()
             .tabular_nums(true)
             .text_color(t.muted_foreground)
             .truncate();

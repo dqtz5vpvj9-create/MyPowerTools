@@ -159,7 +159,8 @@ pub use policies::{
 pub use preferences::{
     AppearanceStore, DARK_THEME, LIGHT_THEME, LabelsSnapshot, LabelsStore, MAX_RECENT_TOOLS,
     ProductIdNormalizer, SYSTEM_THEME, ShellPreferences, ToolPreferences, ToolPreferencesStore,
-    canonical_tool_product_id, normalize_theme,
+    UI_SCALE_COMFORTABLE, UI_SCALE_COMPACT, UI_SCALE_LARGE, UI_SCALE_STANDARD,
+    canonical_tool_product_id, normalize_theme, normalize_ui_scale, ui_scale_factor,
 };
 pub use redactor::redact_log_message;
 pub use settings::{

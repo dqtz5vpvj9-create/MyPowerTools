@@ -182,7 +182,6 @@ fn render_route_bar(
                 if ui
                     .button(text)
                     .icon(icon)
-                    .small()
                     .when(active, |b| b.primary())
                     .when(!active, |b| b.ghost())
                     .aria_description(format!("切换到{label}页面"))
@@ -229,7 +228,6 @@ fn render_error_banner(
                         IconName::Copy
                     })
                     .outline()
-                    .small()
                     .clicked()
                 {
                     ui.copy_text(error);
@@ -239,7 +237,6 @@ fn render_error_banner(
                     .button("重试")
                     .icon(IconName::Refresh)
                     .danger()
-                    .small()
                     .loading(busy)
                     .clicked()
                 {
@@ -270,7 +267,7 @@ fn render_unknown_route(
         .description(description)
         .children(|ui| {
             for (route_id, label, icon) in NAV_ROUTES {
-                if ui.button(label).icon(icon).outline().small().clicked() {
+                if ui.button(label).icon(icon).outline().clicked() {
                     emit_navigate(cmd, route_id);
                 }
             }
@@ -278,7 +275,6 @@ fn render_unknown_route(
                 .button("刷新")
                 .icon(IconName::Refresh)
                 .primary()
-                .small()
                 .loading(busy)
                 .clicked()
             {

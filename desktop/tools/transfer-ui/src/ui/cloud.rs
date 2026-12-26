@@ -14,7 +14,6 @@ pub(super) fn show(page: &mut Page, ui: &mut Ui<'_>) {
             .button("返回我的网盘")
             .icon(IconName::ArrowLeft)
             .ghost()
-            .small()
             .clicked()
     {
         if page.forms.cloud_page == CloudSubPage::Authorization
@@ -50,7 +49,7 @@ fn draw_home(page: &mut Page, ui: &mut Ui<'_>) {
     let t = ui.theme();
     ui.row().w_fill().justify_between().items_center().children(|ui| {
         ui.text("从这台设备发送时，按需用网盘中转。").text_sm().muted();
-        if ui.button("刷新").icon(IconName::Refresh).ghost().small().clicked() {
+        if ui.button("刷新").icon(IconName::Refresh).ghost().clicked() {
             page.emit(commands::CLOUD_ACCOUNTS_INSPECT, json!({}));
         }
     });
@@ -64,9 +63,9 @@ fn draw_home(page: &mut Page, ui: &mut Ui<'_>) {
         ui.card().children(|ui| {
             ui.text("仅经网盘已开启").font_semibold().text_sm();
             ui.text("网盘不可用时，文件会暂时留在待发列表，不会自动切换其他方式。")
-                .text_size(11)
+                .text_sm()
                 .muted();
-            if ui.button("更改使用方式").outline().small().clicked() {
+            if ui.button("更改使用方式").outline().clicked() {
                 page.forms.cloud_policy_mode = page.state.cloud.mode_or_auto().to_owned();
                 page.forms.cloud_page = CloudSubPage::Policy;
             }
@@ -99,16 +98,16 @@ fn draw_home(page: &mut Page, ui: &mut Ui<'_>) {
                         "{}仅这台设备",
                         if is_default { "默认中转盘 · " } else { "" }
                     ))
-                    .text_size(11)
+                    .text_sm()
                     .muted();
-                    ui.text(acc.space_label()).text_size(11).muted();
+                    ui.text(acc.space_label()).text_sm().muted();
                     if !acc.folder_name.is_empty() {
-                        ui.text(format!("存放位置 · {}", acc.folder_name)).text_size(11).muted();
+                        ui.text(format!("存放位置 · {}", acc.folder_name)).text_sm().muted();
                     }
                     if !acc.is_ready() && !acc.status_message.is_empty() {
-                        ui.text(&acc.status_message).text_size(11).text_color(t.warning);
+                        ui.text(&acc.status_message).text_sm().text_color(t.warning);
                     }
-                    if ui.button("管理账号").outline().small().clicked() {
+                    if ui.button("管理账号").outline().clicked() {
                         page.forms.cloud_account_id = acc.id.clone();
                         page.forms.cloud_page = CloudSubPage::Manage;
                     }
@@ -144,11 +143,11 @@ fn draw_home(page: &mut Page, ui: &mut Ui<'_>) {
             .unwrap_or_else(|| "尚未选择".to_owned());
         spacer_line_label(ui, "默认中转盘", &def_label);
         ui.row().gap(6).children(|ui| {
-            if ui.button("使用方式").outline().small().clicked() {
+            if ui.button("使用方式").outline().clicked() {
                 page.forms.cloud_policy_mode = page.state.cloud.mode_or_auto().to_owned();
                 page.forms.cloud_page = CloudSubPage::Policy;
             }
-            if ui.button("默认中转盘").outline().small().clicked() {
+            if ui.button("默认中转盘").outline().clicked() {
                 page.forms.cloud_default_choice = page
                     .state
                     .cloud
@@ -157,7 +156,7 @@ fn draw_home(page: &mut Page, ui: &mut Ui<'_>) {
                     .unwrap_or_default();
                 page.forms.cloud_page = CloudSubPage::DefaultAccount;
             }
-            if ui.button("清理说明").outline().small().clicked() {
+            if ui.button("清理说明").outline().clicked() {
                 page.forms.cloud_page = CloudSubPage::Cleanup;
             }
         });
@@ -196,7 +195,7 @@ impl Widget for ProviderRow<'_> {
                 ui.icon(IconName::Cloud).size(18);
                 ui.column().w_fill().gap(2).children(|ui| {
                     ui.text(self.name).font_semibold().text_sm();
-                    ui.text(self.subtitle).text_size(11).muted();
+                    ui.text(self.subtitle).text_sm().muted();
                 });
                 ui.icon(IconName::ChevronRight).size(14);
                 ui.row().absolute().inset(0).children(|ui| {
@@ -217,7 +216,7 @@ fn draw_providers(page: &mut Page, ui: &mut Ui<'_>) {
     let providers = page.state.cloud.providers.clone();
     if providers.is_empty() {
         ui.text("暂未获取到可连接的网盘，请重试。").text_sm().muted();
-        if ui.button("重试").outline().small().clicked() {
+        if ui.button("重试").outline().clicked() {
             page.emit(commands::CLOUD_ACCOUNTS_INSPECT, json!({}));
         }
         return;
@@ -325,17 +324,17 @@ fn draw_authorization(page: &mut Page, ui: &mut Ui<'_>) {
             .text_sm()
             .muted();
             ui.text("授权完成后主程序会自动更新状态，也可以点击下方按钮手动刷新。")
-                .text_size(11)
+                .text_sm()
                 .muted();
         });
         ui.row().gap(8).children(|ui| {
-            if ui.button("检查登录结果").outline().small().clicked() {
+            if ui.button("检查登录结果").outline().clicked() {
                 page.emit(
                     commands::CLOUD_ACCOUNTS_AUTHORIZE_STATUS,
                     json!({ "operationId": op.operation_id }),
                 );
             }
-            if ui.button("取消授权").danger().small().clicked() {
+            if ui.button("取消授权").danger().clicked() {
                 page.emit(
                     commands::CLOUD_ACCOUNTS_AUTHORIZE_CANCEL,
                     json!({ "operationId": op.operation_id }),
@@ -372,9 +371,9 @@ fn draw_manage(page: &mut Page, ui: &mut Ui<'_>) {
     ui.card().gap(4).children(|ui| {
         ui.text(&acc.display_name).font_semibold();
         ui.text(format!("{} · 仅这台设备", acc.status_label())).text_sm().muted();
-        ui.text(acc.space_label()).text_size(11).muted();
+        ui.text(acc.space_label()).text_sm().muted();
         if !acc.folder_name.is_empty() {
-            ui.text(format!("存放位置 · {}", acc.folder_name)).text_size(11).muted();
+            ui.text(format!("存放位置 · {}", acc.folder_name)).text_sm().muted();
         }
     });
 
@@ -503,7 +502,7 @@ fn draw_folders(page: &mut Page, ui: &mut Ui<'_>) {
     }
     if !page.forms.cloud_folder_parent_id.is_empty() {
         ui.row().gap(8).children(|ui| {
-            if ui.button("使用此位置").primary().small().clicked() {
+            if ui.button("使用此位置").primary().clicked() {
                 page.emit(
                     commands::CLOUD_ACCOUNTS_DIRECTORY,
                     json!({
@@ -513,7 +512,7 @@ fn draw_folders(page: &mut Page, ui: &mut Ui<'_>) {
                 );
                 page.forms.cloud_page = CloudSubPage::Home;
             }
-            if ui.button("回到根目录").outline().small().clicked() {
+            if ui.button("回到根目录").outline().clicked() {
                 page.forms.cloud_folder_parent_id.clear();
                 page.emit(
                     commands::CLOUD_ACCOUNTS_FOLDERS,

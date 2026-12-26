@@ -416,13 +416,12 @@ impl Page {
             ui.spacer();
             ui.switch(&mut self.auto_refresh_enabled, "自动刷新（10秒）");
             if parsed.workflow_active
-                && ui.button("取消共享").small().danger().clicked()
+                && ui.button("取消共享").danger().clicked()
             {
                 emit_once(emitted, "adb-forwarder.workflow.cancel", json!({}));
             }
             if ui
                 .button("读取状态")
-                .small()
                 .outline()
                 .disabled(busy)
                 .clicked()
@@ -433,7 +432,6 @@ impl Page {
             if ui
                 .button("扫描设备")
                 .icon(IconName::Refresh)
-                .small()
                 .primary()
                 .loading(busy)
                 .disabled(busy)
@@ -562,7 +560,6 @@ impl Page {
                     ui.badge(format!("{} 台", parsed.detected_devices.len()));
                     if ui
                         .button("仅扫描 ADB")
-                        .small()
                         .outline()
                         .disabled(busy)
                         .clicked()
@@ -658,28 +655,23 @@ impl Page {
             ui.flow().w_fill().gap(6).children(|ui| {
                 ui.text_input(&mut self.quick_wifi_name)
                     .placeholder("名称（可选）")
-                    .small()
                     .w(110);
                 ui.text_input(&mut self.quick_wifi_host)
                     .placeholder("手机 IP 或主机名")
-                    .small()
                     .mono()
                     .w(150);
                 ui.text_input(&mut self.quick_wifi_port)
                     .placeholder("5555")
-                    .small()
                     .mono()
                     .w(72);
                 ui.text_input(&mut self.quick_wifi_usb_serial)
                     .placeholder("配对 USB 序列号")
-                    .small()
                     .mono()
                     .w(140);
                 let ready = !self.quick_wifi_host.trim().is_empty()
                     && !self.quick_wifi_usb_serial.trim().is_empty();
                 if ui
                     .button("添加并连接")
-                    .small()
                     .icon(IconName::Plus)
                     .disabled(busy || !ready)
                     .clicked()
@@ -723,7 +715,7 @@ impl Page {
                 ui.card().p(10).gap(6).children(|ui| {
                     ui.row().w_fill().justify_between().items_center().children(|ui| {
                         ui.text("Forward（电脑 → 手机）").font_semibold().text_sm();
-                        if ui.button("刷新").small().outline().disabled(busy).clicked() {
+                        if ui.button("刷新").outline().disabled(busy).clicked() {
                             emit_once(emitted, "adb-forwarder.forwards.list", json!({}));
                         }
                     });
@@ -760,22 +752,18 @@ impl Page {
                     ui.flow().w_fill().gap(6).children(|ui| {
                         ui.text_input(&mut self.new_forward_serial)
                             .placeholder("序列号（可选）")
-                            .small()
                             .mono()
                             .w(110);
                         ui.text_input(&mut self.new_forward_local)
                             .placeholder("本机端口（如 15556）")
-                            .small()
                             .mono()
                             .w(126);
                         ui.text_input(&mut self.new_forward_remote)
                             .placeholder("手机端口（如 5555）")
-                            .small()
                             .mono()
                             .w(120);
                         if ui
                             .button("添加转发")
-                            .small()
                             .primary()
                             .icon(IconName::Plus)
                             .disabled(
@@ -815,7 +803,7 @@ impl Page {
                 ui.card().p(10).gap(6).children(|ui| {
                     ui.row().w_fill().justify_between().items_center().children(|ui| {
                         ui.text("Reverse（手机 → 电脑）").font_semibold().text_sm();
-                        if ui.button("刷新").small().outline().disabled(busy).clicked() {
+                        if ui.button("刷新").outline().disabled(busy).clicked() {
                             emit_once(emitted, "adb-forwarder.reverses.list", json!({}));
                         }
                     });
@@ -852,22 +840,18 @@ impl Page {
                     ui.flow().w_fill().gap(6).children(|ui| {
                         ui.text_input(&mut self.new_reverse_serial)
                             .placeholder("序列号（可选）")
-                            .small()
                             .mono()
                             .w(110);
                         ui.text_input(&mut self.new_reverse_remote)
                             .placeholder("手机端口（如 8080）")
-                            .small()
                             .mono()
                             .w(120);
                         ui.text_input(&mut self.new_reverse_local)
                             .placeholder("本机端口（如 8080）")
-                            .small()
                             .mono()
                             .w(126);
                         if ui
                             .button("添加反向")
-                            .small()
                             .primary()
                             .icon(IconName::Plus)
                             .disabled(
@@ -921,7 +905,6 @@ impl Page {
                     }
                     ui.flow().w_fill().gap(10).children(|ui| {
                         ui.segmented(&mut self.connection_mode)
-                            .small()
                             .children(|group| {
                                 group.item(ConnectionMode::Wired, "USB 有线");
                                 group.item(ConnectionMode::Wireless, "Wi-Fi 无线");
@@ -944,12 +927,10 @@ impl Page {
                                 self.selected_device_id = options[0].0.clone();
                             }
                             ui.select(&mut self.selected_device_id, &options)
-                                .small()
                                 .w(240);
                         } else {
                             ui.text_input(&mut self.selected_device_id)
                                 .placeholder("输入 ADB 设备序列号或 host:port")
-                                .small()
                                 .mono()
                                 .w(240);
                         }
@@ -959,21 +940,18 @@ impl Page {
                         ui.row().gap(6).children(|ui| {
                             ui.text("本机直连端口").text_sm().muted();
                             ui.number_input(&mut self.local_forward_port, 1..=65_535_u16)
-                                .small()
                                 .no_steppers()
                                 .w(82);
                         });
                         ui.row().gap(6).children(|ui| {
                             ui.text("共享端口").text_sm().muted();
                             ui.number_input(&mut self.shared_port, 1..=65_535_u16)
-                                .small()
                                 .no_steppers()
                                 .w(82);
                         });
                         ui.row().gap(6).children(|ui| {
                             ui.text("设备端口").text_sm().muted();
                             ui.number_input(&mut self.device_port, 1..=65_535_u16)
-                                .small()
                                 .no_steppers()
                                 .w(82);
                         });
@@ -986,7 +964,6 @@ impl Page {
                                 ui.text("远端主机").text_sm().muted();
                                 ui.text_input(&mut self.remote_host)
                                     .placeholder("r743")
-                                    .small()
                                     .mono()
                                     .w(120);
                             });
@@ -994,7 +971,6 @@ impl Page {
                                 ui.text("远端 ADB 路径").text_sm().muted();
                                 ui.text_input(&mut self.remote_adb_path)
                                     .placeholder("/android/aosp/out/soong/host/linux-x86/bin/adb")
-                                    .small()
                                     .mono()
                                     .w(300);
                             });
@@ -1006,7 +982,6 @@ impl Page {
                     ui.flow().w_fill().gap(6).children(|ui| {
                         if ui
                             .button("检查环境")
-                            .small()
                             .outline()
                             .disabled(busy || !has_serial)
                             .clicked()
@@ -1019,7 +994,6 @@ impl Page {
                         }
                         if ui
                             .button("开始共享")
-                            .small()
                             .primary()
                             .disabled(busy || !has_serial)
                             .clicked()
@@ -1037,7 +1011,6 @@ impl Page {
                                 } else {
                                     "继续重试"
                                 })
-                                .small()
                                 .disabled(busy || !has_serial)
                                 .clicked()
                         {
@@ -1052,14 +1025,13 @@ impl Page {
                             );
                         }
                         if (busy || parsed.workflow_active)
-                            && ui.button("取消").small().danger().clicked()
+                            && ui.button("取消").danger().clicked()
                         {
                             emit_once(emitted, "adb-forwarder.workflow.cancel", json!({}));
                         }
                         if parsed.workflow_has_cleanup
                             && ui
                                 .button("清理资源")
-                                .small()
                                 .outline()
                                 .disabled(busy || !has_serial)
                                 .clicked()
@@ -1146,7 +1118,6 @@ impl Page {
             if ui
                 .button("重新读取")
                 .icon(IconName::Refresh)
-                .small()
                 .outline()
                 .disabled(busy)
                 .clicked()
@@ -1158,7 +1129,6 @@ impl Page {
             if ui
                 .button("保存环境与设备")
                 .icon(IconName::Check)
-                .small()
                 .primary()
                 .disabled(busy || self.adb_path.trim().is_empty())
                 .clicked()
@@ -1187,7 +1157,6 @@ impl Page {
                             .text_input(&mut self.adb_path)
                             .placeholder("adb")
                             .mono()
-                            .small()
                             .changed()
                         {
                             self.config_dirty = true;
@@ -1211,7 +1180,6 @@ impl Page {
                         .text_input(&mut self.wakeup_pad_device_id)
                         .placeholder("留空表示禁用")
                         .mono()
-                        .small()
                         .w(320)
                         .changed()
                     {
@@ -1231,7 +1199,7 @@ impl Page {
                     .text_sm()
                     .muted();
                 });
-                if ui.button("添加有线设备").small().icon(IconName::Plus).clicked() {
+                if ui.button("添加有线设备").icon(IconName::Plus).clicked() {
                     self.forward_editors.push(ForwardConfigEditor::default());
                     self.config_dirty = true;
                 }
@@ -1248,7 +1216,6 @@ impl Page {
                                 .text_input(&mut editor.device_id)
                                 .placeholder("USB ADB 序列号")
                                 .mono()
-                                .small()
                                 .w_fill()
                                 .changed()
                             {
@@ -1258,7 +1225,6 @@ impl Page {
                                 .text_input(&mut editor.port)
                                 .placeholder("15555")
                                 .mono()
-                                .small()
                                 .w(100)
                                 .changed()
                             {
@@ -1275,7 +1241,6 @@ impl Page {
                             if ui
                                 .button("移除")
                                 .icon(IconName::Trash)
-                                .small()
                                 .ghost()
                                 .clicked()
                             {
@@ -1300,7 +1265,7 @@ impl Page {
                         .text_sm()
                         .muted();
                 });
-                if ui.button("添加无线设备").small().icon(IconName::Plus).clicked() {
+                if ui.button("添加无线设备").icon(IconName::Plus).clicked() {
                     let n = self.wifi_editors.len() + 1;
                     self.wifi_editors.push(WifiConfigEditor {
                         name: format!("设备 {n}"),
@@ -1334,7 +1299,6 @@ impl Page {
                                     if ui
                                         .text_input(&mut editor.name)
                                         .placeholder("设备名称")
-                                        .small()
                                         .w_fill()
                                         .changed()
                                     {
@@ -1343,7 +1307,6 @@ impl Page {
                                     if ui
                                         .button("移除")
                                         .icon(IconName::Trash)
-                                        .small()
                                         .ghost()
                                         .clicked()
                                     {
@@ -1355,7 +1318,6 @@ impl Page {
                                         .text_input(&mut editor.usb_serial)
                                         .placeholder("恢复用 USB 序列号")
                                         .mono()
-                                        .small()
                                         .w(170)
                                         .changed()
                                     {
@@ -1365,7 +1327,6 @@ impl Page {
                                         .text_input(&mut editor.host)
                                         .placeholder("主机或 IP")
                                         .mono()
-                                        .small()
                                         .w(150)
                                         .changed()
                                     {
@@ -1375,7 +1336,6 @@ impl Page {
                                         .text_input(&mut editor.port)
                                         .placeholder("5555")
                                         .mono()
-                                        .small()
                                         .w(78)
                                         .changed()
                                     {
@@ -1385,7 +1345,6 @@ impl Page {
                                         .text_input(&mut editor.interval_seconds)
                                         .placeholder("间隔秒 (5-86400)")
                                         .mono()
-                                        .small()
                                         .w(110)
                                         .changed()
                                     {
@@ -1414,14 +1373,13 @@ impl Page {
                 ui.row().gap(6).children(|ui| {
                     if ui
                         .button("导入当前规则")
-                        .small()
                         .outline()
                         .disabled(parsed.portproxy_rules.is_empty())
                         .clicked()
                     {
                         self.import_current_rules(&parsed.portproxy_rules);
                     }
-                    if ui.button("添加映射").small().icon(IconName::Plus).clicked() {
+                    if ui.button("添加映射").icon(IconName::Plus).clicked() {
                         let idx = self.mapping_editors.len() + 1;
                         self.mapping_editors.push(MappingEditor {
                             id: format!("mapping-{idx}"),
@@ -1450,7 +1408,6 @@ impl Page {
                             if ui
                                 .text_input(&mut editor.name)
                                 .placeholder("映射名称")
-                                .small()
                                 .w_fill()
                                 .changed()
                             {
@@ -1460,7 +1417,6 @@ impl Page {
                                 .text_input(&mut editor.shared_port)
                                 .placeholder("共享端口")
                                 .mono()
-                                .small()
                                 .w(100)
                                 .changed()
                             {
@@ -1490,7 +1446,6 @@ impl Page {
                             if ui
                                 .button("移除")
                                 .icon(IconName::Trash)
-                                .small()
                                 .ghost()
                                 .clicked()
                             {
@@ -1511,14 +1466,12 @@ impl Page {
             }
 
             ui.text_input(&mut self.broker_reason)
-                .placeholder("备注说明（可选）")
-                .small();
+                .placeholder("备注说明（可选）");
 
             let mappings_json = self.build_mappings_json();
             ui.flow().w_fill().gap(6).children(|ui| {
                 if ui
                     .button("保存映射")
-                    .small()
                     .outline()
                     .disabled(busy)
                     .clicked()
@@ -1533,7 +1486,6 @@ impl Page {
                 }
                 if ui
                     .button("预览变更")
-                    .small()
                     .outline()
                     .disabled(busy)
                     .clicked()
@@ -1546,7 +1498,6 @@ impl Page {
                 }
                 if ui
                     .button("应用规则（需管理员权限）")
-                    .small()
                     .primary()
                     .disabled(busy)
                     .clicked()
@@ -1562,7 +1513,6 @@ impl Page {
                 }
                 if ui
                     .button("还原规则（需管理员权限）")
-                    .small()
                     .danger()
                     .disabled(busy)
                     .clicked()
@@ -1606,7 +1556,6 @@ impl Page {
             if ui
                 .button("运行诊断")
                 .icon(IconName::Search)
-                .small()
                 .primary()
                 .disabled(busy)
                 .clicked()
@@ -1615,7 +1564,6 @@ impl Page {
             }
             if ui
                 .button("刷新共享规则")
-                .small()
                 .outline()
                 .disabled(busy)
                 .clicked()
@@ -1624,7 +1572,6 @@ impl Page {
             }
             if ui
                 .button("刷新待确认项")
-                .small()
                 .outline()
                 .disabled(busy)
                 .clicked()
@@ -1633,7 +1580,6 @@ impl Page {
             }
             if ui
                 .button("刷新事件")
-                .small()
                 .outline()
                 .disabled(busy)
                 .clicked()
@@ -1643,7 +1589,6 @@ impl Page {
             if ui
                 .button("刷新日志")
                 .icon(IconName::Refresh)
-                .small()
                 .outline()
                 .disabled(busy)
                 .clicked()
@@ -1870,7 +1815,6 @@ impl Page {
                 ui.text_input(&mut self.log_filter)
                     .placeholder("按关键字过滤…")
                     .clearable()
-                    .small()
                     .w(200);
             });
             let needle = self.log_filter.trim().to_ascii_lowercase();

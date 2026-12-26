@@ -386,14 +386,13 @@ impl Page {
                     ui.flow().gap(8).children(|ui| {
                         if ui
                             .button("重新检查")
-                            .small()
                             .outline()
                             .disabled(busy || task_running)
                             .clicked()
                         {
                             emitted = Some(("doubao-agent.refresh".to_string(), json!({})));
                         }
-                        if ui.button("查看本地设置").small().outline().clicked() {
+                        if ui.button("查看本地设置").outline().clicked() {
                             self.active_tab = 2;
                         }
                     });
@@ -402,7 +401,7 @@ impl Page {
                     ui.alert("尚未填写模型密钥，执行任务前请先在“连接与密钥”中填写 ARK_API_KEY。")
                         .warning();
                     ui.flow().gap(8).children(|ui| {
-                        if ui.button("配置模型密钥").small().outline().clicked() {
+                        if ui.button("配置模型密钥").outline().clicked() {
                             self.active_tab = 2;
                         }
                     });
@@ -442,10 +441,10 @@ impl Page {
                             .children(|ui| {
                                 ui.text("本地运行与常用设置").font_semibold();
                                 ui.flow().gap(8).children(|ui| {
-                                    if ui.button("连接与密钥").small().outline().clicked() {
+                                    if ui.button("连接与密钥").outline().clicked() {
                                         self.active_tab = 2;
                                     }
-                                    if ui.button("服务与端口").small().outline().clicked() {
+                                    if ui.button("服务与端口").outline().clicked() {
                                         self.active_tab = 1;
                                     }
                                 });
@@ -815,7 +814,7 @@ impl Page {
                     ui.separator();
                     ui.row().w_fill().justify_between().items_center().children(|ui| {
                         ui.text("任务报告").font_semibold();
-                        if ui.button("复制报告").small().outline().clicked() {
+                        if ui.button("复制报告").outline().clicked() {
                             ui.copy_text(&self.report_text);
                         }
                     });
@@ -947,7 +946,6 @@ impl Page {
                     ui.text("本地服务与端口").font_semibold();
                     if ui
                         .button("检查端口状态")
-                        .small()
                         .outline()
                         .disabled(busy)
                         .clicked()
@@ -1020,7 +1018,6 @@ impl Page {
                     ui.text(unit).text_sm().mono().muted();
                     if ui
                         .button("检查后台服务")
-                        .small()
                         .outline()
                         .disabled(busy)
                         .clicked()
@@ -1360,7 +1357,6 @@ impl Page {
                     if ui
                         .button("运行自检")
                         .outline()
-                        .small()
                         .disabled(busy)
                         .clicked()
                     {
@@ -1369,7 +1365,6 @@ impl Page {
                     if ui
                         .button("刷新日志摘要")
                         .outline()
-                        .small()
                         .disabled(busy)
                         .clicked()
                     {
@@ -1378,7 +1373,6 @@ impl Page {
                     if ui
                         .button("测试通知")
                         .ghost()
-                        .small()
                         .disabled(busy)
                         .clicked()
                     {

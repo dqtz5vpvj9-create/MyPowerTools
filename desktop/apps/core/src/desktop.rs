@@ -60,6 +60,7 @@ pub(crate) fn preferences(store:&Store)->mpt_storage::Result<Value>{
     out["favorites"]=json!(p.favorite_tool_ids);
     out["recent"]=json!(p.recent_tool_ids);
     out["theme"]=json!(store.theme());
+    out["uiScale"]=json!(store.ui_scale());
     #[cfg(windows)]
     let memory=mpt_windows::process_private_bytes(std::process::id());
     #[cfg(target_os="macos")]
@@ -85,6 +86,11 @@ impl Core{
                 let theme=args["theme"].as_str().context("missing theme")?.to_owned();
                 ensure!(matches!(theme.as_str(),"dark"|"light"|"system"),"invalid theme");
                 self.disk(move|s|s.set_theme(&theme)).await?;
+            }
+            "desktop.ui-scale"=>{
+                let scale=args["uiScale"].as_str().context("missing uiScale")?.to_owned();
+                ensure!(matches!(scale.as_str(),"compact"|"standard"|"comfortable"|"large"),"invalid uiScale");
+                self.disk(move|s|s.set_ui_scale(&scale)).await?;
             }
             "desktop.shortcuts.apply"=>{
                 let revision=args["revision"].as_u64().context("missing shortcut revision")?;

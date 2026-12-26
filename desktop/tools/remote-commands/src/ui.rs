@@ -295,7 +295,6 @@ impl Page {
                         .unwrap_or("");
                     ui.select(&mut self.selected_command_id, &command_options)
                         .w(280)
-                        .small()
                         .disabled(self.busy)
                         .when(!cmd_tip.is_empty(), |el| el.tooltip(cmd_tip));
                 }
@@ -308,13 +307,11 @@ impl Page {
                 } else if !host_options.is_empty() {
                     ui.select(&mut self.host, &host_options)
                         .w(150)
-                        .small()
                         .disabled(self.busy)
                         .tooltip(&host_hint);
                 } else if ui
                     .button("配置主机")
                     .outline()
-                    .small()
                     .tooltip("前往「主机与设置」添加 SSH 主机")
                     .clicked()
                 {
@@ -324,7 +321,6 @@ impl Page {
                 if ui
                     .button("运行")
                     .primary()
-                    .small()
                     .loading(self.busy)
                     .disabled(!can_run)
                     .tooltip("执行当前命令 (Ctrl/Cmd+Enter)")
@@ -336,7 +332,6 @@ impl Page {
                 if ui
                     .button("取消")
                     .danger()
-                    .small()
                     .disabled(!self.busy)
                     .tooltip("取消正在执行的命令 (Ctrl/Cmd+Esc)")
                     .clicked()
@@ -350,7 +345,6 @@ impl Page {
                     .button("刷新")
                     .icon(IconName::Refresh)
                     .ghost()
-                    .small()
                     .disabled(self.busy)
                     .tooltip("重新加载命令列表、设置和历史记录")
                     .clicked()
@@ -367,7 +361,6 @@ impl Page {
                 if ui
                     .button("再次运行")
                     .outline()
-                    .small()
                     .disabled(!can_rerun)
                     .tooltip(&rerun_tooltip)
                     .clicked()
@@ -377,7 +370,6 @@ impl Page {
                 if ui
                     .button("复制输出")
                     .outline()
-                    .small()
                     .disabled(self.output.is_empty())
                     .clicked()
                 {
@@ -386,16 +378,15 @@ impl Page {
                 if ui
                     .button("清空输出")
                     .ghost()
-                    .small()
                     .disabled(self.busy || self.output.is_empty())
                     .clicked()
                 {
                     actions.push(UiAction::ClearOutput);
                 }
-                if ui.button("编辑命令").ghost().small().clicked() {
+                if ui.button("编辑命令").ghost().clicked() {
                     actions.push(UiAction::OpenYamlTab);
                 }
-                if ui.button("主机与设置").ghost().small().clicked() {
+                if ui.button("主机与设置").ghost().clicked() {
                     actions.push(UiAction::OpenSettingsTab);
                 }
 
@@ -491,7 +482,6 @@ impl Page {
                                     if ui
                                         .button("外部编辑器")
                                         .ghost()
-                                        .small()
                                         .disabled(busy)
                                         .tooltip("用外部编辑器打开命令配置文件")
                                         .clicked()
@@ -539,7 +529,6 @@ impl Page {
                                     if busy && !active_job_id.is_empty() && ui
                                         .button("刷新输出")
                                         .ghost()
-                                        .small()
                                         .clicked()
                                     {
                                         actions.push(UiAction::Emit(
@@ -550,7 +539,6 @@ impl Page {
                                     if ui
                                         .button("复制")
                                         .ghost()
-                                        .small()
                                         .disabled(self.output.is_empty())
                                         .clicked()
                                     {
@@ -581,7 +569,6 @@ impl Page {
                                     .placeholder("搜索历史（名称 / 命令 / 主机 / 输出）")
                                     .icon(IconName::Search)
                                     .clearable()
-                                    .small()
                                     .w_fill();
 
                                 if history_load_failed {
@@ -685,7 +672,6 @@ impl Page {
                                     .button("清空历史")
                                     .icon(IconName::Trash)
                                     .outline()
-                                    .small()
                                     .w_fill()
                                     .disabled(history_count == 0 && !history_load_failed)
                                     .clicked()
@@ -709,13 +695,12 @@ impl Page {
                                 ui.badge("已同步").success();
                             }
                             ui.spacer();
-                            if ui.button("检查格式").outline().small().clicked() {
+                            if ui.button("检查格式").outline().clicked() {
                                 actions.push(UiAction::ValidateYaml);
                             }
                             if ui
                                 .button("放弃修改")
                                 .ghost()
-                                .small()
                                 .disabled(!self.yaml_dirty)
                                 .clicked()
                             {
@@ -725,7 +710,6 @@ impl Page {
                                 .button("保存配置")
                                 .icon(IconName::Check)
                                 .primary()
-                                .small()
                                 .disabled(self.busy)
                                 .clicked()
                             {
@@ -794,7 +778,6 @@ impl Page {
                                     .button("添加主机")
                                     .icon(IconName::Plus)
                                     .outline()
-                                    .small()
                                     .clicked()
                                 {
                                     actions.push(UiAction::AddHost);

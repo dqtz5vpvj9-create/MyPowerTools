@@ -153,7 +153,6 @@ pub fn render_error_empty(
                 .button("重新加载")
                 .icon(IconName::Refresh)
                 .primary()
-                .small()
                 .loading(busy)
                 .clicked()
             {

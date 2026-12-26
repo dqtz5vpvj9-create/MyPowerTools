@@ -326,7 +326,6 @@ impl Page {
                             .button("刷新")
                             .icon(IconName::Refresh)
                             .outline()
-                            .small()
                             .disabled(!can_interact)
                             .clicked()
                         {
@@ -337,7 +336,6 @@ impl Page {
                         if ui
                             .button("放弃更改")
                             .outline()
-                            .small()
                             .disabled(!can_interact || !is_dirty)
                             .clicked()
                         {
@@ -346,7 +344,6 @@ impl Page {
                         if ui
                             .button("应用")
                             .primary()
-                            .small()
                             .disabled(!can_apply)
                             .tooltip("保存当前修改到系统（会自动备份，出错可恢复）")
                             .clicked()
@@ -414,7 +411,6 @@ impl Page {
                                         .button("读取列表")
                                         .icon(IconName::Refresh)
                                         .primary()
-                                        .small()
                                         .disabled(!can_interact)
                                         .clicked()
                                     {
@@ -575,7 +571,6 @@ impl Page {
                                 if ui
                                     .button("上移")
                                     .outline()
-                                    .small()
                                     .w_fill()
                                     .disabled(!can_up)
                                     .clicked()
@@ -585,7 +580,6 @@ impl Page {
                                 if ui
                                     .button("下移")
                                     .outline()
-                                    .small()
                                     .w_fill()
                                     .disabled(!can_down)
                                     .clicked()
@@ -595,7 +589,6 @@ impl Page {
                                 if ui
                                     .button("设为默认")
                                     .outline()
-                                    .small()
                                     .w_fill()
                                     .disabled(!has_sel)
                                     .clicked()
@@ -605,7 +598,6 @@ impl Page {
                                 if ui
                                     .button("全选")
                                     .outline()
-                                    .small()
                                     .w_fill()
                                     .disabled(self.managed_rows.is_empty())
                                     .clicked()
@@ -615,7 +607,6 @@ impl Page {
                                 if ui
                                     .button("反选")
                                     .outline()
-                                    .small()
                                     .w_fill()
                                     .disabled(self.managed_rows.is_empty())
                                     .clicked()
@@ -630,7 +621,6 @@ impl Page {
                                     })
                                     .icon(IconName::Plus)
                                     .outline()
-                                    .small()
                                     .w_fill()
                                     .clicked()
                                 {
@@ -667,7 +657,6 @@ impl Page {
                                 .placeholder("筛选名称、语言或标识")
                                 .icon(IconName::Search)
                                 .clearable()
-                                .small()
                                 .w_fill();
 
                             let available = self.filtered_available();
@@ -708,14 +697,12 @@ impl Page {
                             ui.row().gap(8).items_center().children(|ui| {
                                 ui.text("语言切换").text_sm().muted();
                                 ui.select(&mut self.language_hotkey, &HOTKEY_OPTIONS)
-                                    .small()
                                     .w(168)
                                     .aria_label("语言切换");
                             });
                             ui.row().gap(8).items_center().children(|ui| {
                                 ui.text("布局切换").text_sm().muted();
                                 ui.select(&mut self.layout_hotkey, &HOTKEY_OPTIONS)
-                                    .small()
                                     .w(168)
                                     .aria_label("布局切换");
                             });
@@ -783,7 +770,6 @@ impl Page {
                                     .button("检查状态")
                                     .icon(IconName::Refresh)
                                     .outline()
-                                    .small()
                                     .disabled(!remap.verify_action.enabled)
                                     .tooltip(
                                         remap.verify_action.tooltip_or("检查当前状态是否正常"),
@@ -796,7 +782,6 @@ impl Page {
                                 if ui
                                     .button("开启功能")
                                     .outline()
-                                    .small()
                                     .disabled(!remap.install_action.enabled)
                                     .tooltip(remap.install_action.tooltip_or(
                                         "需要管理员权限来开启开机自动运行",
@@ -808,7 +793,6 @@ impl Page {
                                 if ui
                                     .button("一键升级")
                                     .primary()
-                                    .small()
                                     .disabled(!remap.migrate_action.enabled)
                                     .tooltip(remap.migrate_action.tooltip_or(
                                         "将旧版组件升级为最新版（需管理员权限）",
@@ -820,7 +804,6 @@ impl Page {
                                 if ui
                                     .button("关闭并移除")
                                     .outline()
-                                    .small()
                                     .disabled(!remap.uninstall_action.enabled)
                                     .tooltip(remap.uninstall_action.tooltip_or(
                                         "移除开机自动运行设置（需管理员权限）",
@@ -940,7 +923,6 @@ impl Page {
                                         if ui
                                             .button(btn_label)
                                             .primary()
-                                            .small()
                                             .disabled(cmd_opt.is_none())
                                             .clicked()
                                             && let Some(cmd) = cmd_opt
@@ -949,7 +931,7 @@ impl Page {
                                             self.last_apply_notice = None;
                                             emit = Some(cmd);
                                         }
-                                        if ui.button("取消").outline().small().clicked() {
+                                        if ui.button("取消").outline().clicked() {
                                             self.pending_confirm = None;
                                         }
                                     });
@@ -973,7 +955,6 @@ impl Page {
                                 if ui
                                     .button("载入备份")
                                     .outline()
-                                    .small()
                                     .tooltip("先预览备份内容，点击「应用」后才会生效")
                                     .clicked()
                                 {
@@ -982,7 +963,6 @@ impl Page {
                                 if ui
                                     .button("立即恢复")
                                     .outline()
-                                    .small()
                                     .tooltip("直接恢复到此备份，并自动备份当前设置")
                                     .clicked()
                                 {

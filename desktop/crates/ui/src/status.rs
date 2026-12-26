@@ -279,7 +279,7 @@ pub fn count_pill(ui: &mut Ui<'_>, count: impl Display, active: bool) -> Respons
 
     let (_, resp) = ui.container(style).children_with_response(|ui| {
         ui.text(count)
-            .text_size(11)
+            .text_sm()
             .font_medium()
             .tabular_nums(true)
             .text_color(fg);

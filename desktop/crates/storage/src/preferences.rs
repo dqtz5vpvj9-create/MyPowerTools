@@ -26,6 +26,15 @@ pub const LIGHT_THEME: &str = "light";
 /// Theme value matching `ShellAppearanceService.DarkTheme`.
 pub const DARK_THEME: &str = "dark";
 
+/// Compact UI scale preset (90% zoom).
+pub const UI_SCALE_COMPACT: &str = "compact";
+/// Standard UI scale preset (100% zoom, default).
+pub const UI_SCALE_STANDARD: &str = "standard";
+/// Comfortable UI scale preset (115% zoom).
+pub const UI_SCALE_COMFORTABLE: &str = "comfortable";
+/// Large UI scale preset (130% zoom).
+pub const UI_SCALE_LARGE: &str = "large";
+
 /// Optional product-ID canonicalizer callback matching `ToolProductIdentity.ProductId`.
 pub type ProductIdNormalizer = Box<dyn Fn(&str) -> String + Send + Sync>;
 
@@ -216,12 +225,38 @@ fn default_theme() -> String {
     SYSTEM_THEME.to_string()
 }
 
+/// Normalize a persisted UI scale preset name.
+pub fn normalize_ui_scale(scale: &str) -> &'static str {
+    match scale.trim().to_ascii_lowercase().as_str() {
+        UI_SCALE_COMPACT => UI_SCALE_COMPACT,
+        UI_SCALE_COMFORTABLE => UI_SCALE_COMFORTABLE,
+        UI_SCALE_LARGE => UI_SCALE_LARGE,
+        _ => UI_SCALE_STANDARD,
+    }
+}
+
+/// Convert a UI scale preset name into its native CPUI zoom factor.
+pub fn ui_scale_factor(scale: &str) -> f32 {
+    match normalize_ui_scale(scale) {
+        UI_SCALE_COMPACT => 0.90,
+        UI_SCALE_COMFORTABLE => 1.15,
+        UI_SCALE_LARGE => 1.30,
+        _ => 1.0,
+    }
+}
+
+fn default_ui_scale() -> String {
+    UI_SCALE_STANDARD.to_string()
+}
+
 /// Persisted shell appearance preferences (`state/shell-preferences.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ShellPreferences {
     #[serde(default = "default_theme")]
     pub theme: String,
+    #[serde(default = "default_ui_scale")]
+    pub ui_scale: String,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }
@@ -230,6 +265,7 @@ impl Default for ShellPreferences {
     fn default() -> Self {
         Self {
             theme: SYSTEM_THEME.to_string(),
+            ui_scale: UI_SCALE_STANDARD.to_string(),
             extra: BTreeMap::new(),
         }
     }
@@ -288,10 +324,30 @@ impl AppearanceStore {
         self.load_locked(&mut guard).theme.clone()
     }
 
+    pub fn current_ui_scale(&self) -> String {
+        let mut guard = self.inner.lock().unwrap();
+        self.load_locked(&mut guard).ui_scale.clone()
+    }
+
     pub fn set_theme(&self, theme: &str) -> Result<ShellPreferences> {
         let mut guard = self.inner.lock().unwrap();
         let mut next = self.load_locked(&mut guard).clone();
         next.theme = normalize_theme(theme).to_string();
+        if guard.preserve_unreadable {
+            if let Some(copy) = preserve_unreadable_copy(&self.path)? {
+                guard.preserved_files.push(copy);
+            }
+            guard.preserve_unreadable = false;
+        }
+        atomic_write_json(&self.path, &next)?;
+        guard.current = Some(next.clone());
+        Ok(next)
+    }
+
+    pub fn set_ui_scale(&self, scale: &str) -> Result<ShellPreferences> {
+        let mut guard = self.inner.lock().unwrap();
+        let mut next = self.load_locked(&mut guard).clone();
+        next.ui_scale = normalize_ui_scale(scale).to_string();
         if guard.preserve_unreadable {
             if let Some(copy) = preserve_unreadable_copy(&self.path)? {
                 guard.preserved_files.push(copy);
@@ -318,10 +374,15 @@ impl AppearanceStore {
                         .remove("theme")
                         .and_then(|v| v.as_str().map(str::to_owned))
                         .unwrap_or_default();
+                    let raw_ui_scale = obj
+                        .remove("uiScale")
+                        .and_then(|v| v.as_str().map(str::to_owned))
+                        .unwrap_or_default();
                     let extra: BTreeMap<String, Value> = obj.into_iter().collect();
                     guard.last_read_error = None;
                     ShellPreferences {
                         theme: normalize_theme(&raw_theme).to_string(),
+                        ui_scale: normalize_ui_scale(&raw_ui_scale).to_string(),
                         extra,
                     }
                 }
@@ -628,11 +689,16 @@ mod tests {
 
         let store = AppearanceStore::new(&dir.0);
         assert_eq!(store.current_theme(), "dark");
+        assert_eq!(store.current_ui_scale(), "standard");
         store.set_theme("weird").unwrap();
         assert_eq!(store.current_theme(), "system");
+        store.set_ui_scale("comfortable").unwrap();
+        assert_eq!(store.current_ui_scale(), "comfortable");
+        assert!((ui_scale_factor("comfortable") - 1.15).abs() < f32::EPSILON);
 
         let disk: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(disk["theme"], "system");
+        assert_eq!(disk["uiScale"], "comfortable");
         assert_eq!(disk["sidebarWidth"], 240);
     }
 

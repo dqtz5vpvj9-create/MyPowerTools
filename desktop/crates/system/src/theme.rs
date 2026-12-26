@@ -19,16 +19,15 @@ pub(crate) fn is_dark_mode(base: &Theme, theme_pref: &str) -> bool {
     }
 }
 
-/// Builds a compact, high-contrast neutral slate theme with cobalt accent while preserving the
-/// host theme's motion preferences (important for macOS low-power mode) and text scale.
+/// Builds a native CPUI high-contrast neutral slate theme with cobalt accent while preserving the
+/// host theme's sizing, motion preferences (important for macOS low-power mode), and text scale.
 pub(crate) fn page_theme(base: Theme, theme_pref: &str) -> Theme {
     let dark = is_dark_mode(&base, theme_pref);
     let template = if dark { Theme::dark() } else { Theme::light() };
     let accent = Color::hex(if dark { COBALT_DARK } else { COBALT_LIGHT });
     let mut themed = template
         .with_base_color(BaseColor::Slate)
-        .with_accent(accent)
-        .compact();
+        .with_accent(accent);
 
     if !dark {
         themed.muted_foreground = Color::hex(SLATE_MUTED_TEXT_LIGHT);
@@ -39,7 +38,7 @@ pub(crate) fn page_theme(base: Theme, theme_pref: &str) -> Theme {
         themed.selection = accent.alpha(0.36);
     }
 
-    // Preserve host preferences so low-power motion settings and accessibility text scaling apply.
+    // Preserve host preferences so native sizing, low-power motion, and accessibility text scaling apply.
     themed.motion = base.motion;
     themed.motion_effects = base.motion_effects;
     themed.with_text_scale(base.text_scale)

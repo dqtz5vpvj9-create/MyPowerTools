@@ -56,7 +56,6 @@ pub(super) fn show(page: &mut Page, ui: &mut Ui<'_>, full_width: bool) {
             .placeholder(placeholder)
             .icon(IconName::Search)
             .clearable()
-            .small()
             .w_fill();
     });
 
@@ -145,7 +144,7 @@ pub(super) fn show(page: &mut Page, ui: &mut Ui<'_>, full_width: bool) {
                                             .truncate()
                                             .w_fill();
                                         if !time_label.is_empty() {
-                                            ui.text(time_label).text_size(11).muted();
+                                            ui.text(time_label).text_sm().muted();
                                         }
                                     });
                                     ui.row().w_fill().items_center().gap(6).children(|ui| {
@@ -191,7 +190,7 @@ pub(super) fn show(page: &mut Page, ui: &mut Ui<'_>, full_width: bool) {
                         "换个关键词试试，或直接添加新设备。"
                     })
                     .children(|ui| {
-                        if ui.button("添加设备").outline().small().clicked() {
+                        if ui.button("添加设备").outline().clicked() {
                             open_pair = true;
                         }
                     });
@@ -230,7 +229,7 @@ pub(super) fn show(page: &mut Page, ui: &mut Ui<'_>, full_width: bool) {
                                         });
                                     ui.column().w_fill().gap(2).children(|ui| {
                                         ui.text(&name).font_semibold().text_sm().truncate();
-                                        ui.text(status).text_size(11).muted().truncate();
+                                        ui.text(status).text_sm().muted().truncate();
                                     });
                                     ui.icon(IconName::ChevronRight)
                                         .size(14)
@@ -263,7 +262,6 @@ pub(super) fn show(page: &mut Page, ui: &mut Ui<'_>, full_width: bool) {
     ui.column().w_fill().p(8).gap(6).children(|ui| {
         if ui
             .segmented(&mut page.directory_tab)
-            .small()
             .w_fill()
             .children(|group| {
                 group.item(DirectoryTab::Chats, "会话");
@@ -277,7 +275,6 @@ pub(super) fn show(page: &mut Page, ui: &mut Ui<'_>, full_width: bool) {
                 .button("直下")
                 .icon(IconName::Link)
                 .ghost()
-                .small()
                 .tooltip("浏览器直下链接")
                 .clicked()
             {
@@ -288,7 +285,6 @@ pub(super) fn show(page: &mut Page, ui: &mut Ui<'_>, full_width: bool) {
                 .button("网盘")
                 .icon(IconName::Cloud)
                 .ghost()
-                .small()
                 .tooltip("我的网盘账号")
                 .clicked()
             {
@@ -299,7 +295,6 @@ pub(super) fn show(page: &mut Page, ui: &mut Ui<'_>, full_width: bool) {
                 .button("设置")
                 .icon(IconName::Settings)
                 .ghost()
-                .small()
                 .tooltip("连接与接收设置")
                 .clicked()
             {

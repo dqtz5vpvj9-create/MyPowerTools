@@ -114,7 +114,7 @@ pub(crate) fn count_pill(ui: &mut Ui<'_>, palette: &WorkspacePalette, text: &str
         .center()
         .children(|ui| {
             ui.text(text)
-                .text_size(11)
+                .text_sm()
                 .font_medium()
                 .tabular_nums(true)
                 .text_color(text_color)
@@ -237,9 +237,8 @@ pub(crate) fn section_header(
         .gap(6)
         .items_center()
         .children(|ui| {
-            ui.icon(icon).size(14).text_color(t.muted_foreground);
+            ui.icon(icon).size(15).text_color(t.muted_foreground);
             ui.text(title)
-                .text_size(13)
                 .font_semibold()
                 .text_color(t.foreground)
                 .truncate();
