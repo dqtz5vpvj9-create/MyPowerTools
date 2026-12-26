@@ -66,7 +66,11 @@ try {
 } finally { Pop-Location }
 
 # A long build must not silently pick up edits made after the initial check.
-$confirmed = & (Join-Path $root 'scripts/Assert-DevSourceSynced.ps1')
+$confirmed = if ($SyncedSource.Upstream -like 'local-only/*') {
+    & (Join-Path $PSScriptRoot 'assert-local-checkout.ps1') -Commit $SyncedSource.Commit
+} else {
+    & (Join-Path $root 'scripts/Assert-DevSourceSynced.ps1')
+}
 if ($confirmed.Commit -ne $SyncedSource.Commit) { throw 'Source changed while building Rust Dev' }
 foreach ($path in @((Split-Path -Parent $dev),$dev,$data)) {
     [void][IO.Directory]::CreateDirectory($path)
