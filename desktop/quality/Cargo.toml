@@ -1,0 +1,18 @@
+[package]
+name = "mpt-quality"
+version = "0.1.0"
+edition = "2024"
+description = "Production quality gate, release audit, process-tree memory/CPU measurement, A/B harness, and navigation/soak analyzers for MyPowerTools Rust desktop."
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "mpt_quality"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mpt-quality"
+path = "src/main.rs"
+
+[dependencies]
+# Zero external dependencies by design: keeps the quality gate auditable,
+# deterministic, and runnable offline with `cargo test --offline`.

@@ -1,0 +1,75 @@
+{
+  "schemaVersion": 1,
+  "product": "MyPowerTools",
+  "platform": "win-x64",
+  "runtime": "rust-native",
+  "dotnetRequired": false,
+  "repository": "https://github.com/dqtz5vpvj9-create/MyPowerTools",
+  "installRootDefault": "%LOCALAPPDATA%\\Programs\\MyPowerTools",
+  "dataRootDefault": "%LOCALAPPDATA%\\MyPowerTools",
+  "rootExecutables": [
+    "MyPowerTools.exe",
+    "mpt-core.exe",
+    "mpt.exe",
+    "mpt-broker.exe",
+    "mpt-remap.exe",
+    "mpt-transfer-mcp.exe",
+    "mpt-web.exe",
+    "mpt-updater.exe"
+  ],
+  "optionalRootExecutables": [
+    "mpt-capture.exe"
+  ],
+  "devOverlay": {
+    "mode": "rust-only",
+    "requiresInstaller": false,
+    "markerFile": "dev-update.manifest.json",
+    "activeVersionPointer": "active-version.json",
+    "versionSubdirPrefix": "app-",
+    "supportedSubdirLayouts": [
+      "app-<version>",
+      "current"
+    ]
+  },
+  "forbiddenDotNetDirectories": [
+    "Runtime",
+    "Runtime/dotnet",
+    "shared/Microsoft.NETCore.App",
+    "shared/Microsoft.AspNetCore.App",
+    "shared/Microsoft.WindowsDesktop.App",
+    "host/fxr"
+  ],
+  "forbiddenDotNetFilePatterns": [
+    "hostfxr.dll",
+    "hostpolicy.dll",
+    "coreclr.dll",
+    "clrjit.dll",
+    "mscoree.dll",
+    "*.runtimeconfig.json",
+    "*.deps.json",
+    "MyPowerTools.*.dll"
+  ],
+  "legacyDotNetMarkers": [
+    "Shell/MyPowerTools.Shell.Avalonia.exe",
+    "Runner/MyPowerTools.Runner.exe",
+    "Cli/MyPowerTools.Cli.exe",
+    "ServiceManager/MyPowerTools.ServiceManager.exe",
+    "Broker/MyPowerTools.ElevatedBroker.exe",
+    "Runtime/dotnet"
+  ],
+  "feedAssets": {
+    "fullZip": "MyPowerTools-win-x64.zip",
+    "fullManifest": "MyPowerTools-win-x64.manifest.json",
+    "stableFeed": "channel-stable.json",
+    "stableSignature": "channel-stable.json.sig",
+    "nightlyFeed": "channel-nightly.json",
+    "nightlySignature": "channel-nightly.json.sig"
+  },
+  "preservedDataEntries": [
+    "settings.json",
+    "state",
+    "logs",
+    "ota-state",
+    "packages"
+  ]
+}

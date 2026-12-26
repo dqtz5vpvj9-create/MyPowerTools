@@ -1,0 +1,1225 @@
+use serde_json::{Value, json};
+
+use crate::{CODEX_SOURCE_ID, CODEX_UNIT_ID, MEM_SOURCE_ID, MEM_UNIT_ID};
+
+/// Declarative action emitted by interactive controls in the XBRD page model.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PageAction {
+    Emit { command: String, args: Value },
+    ReadLocalQuota,
+    CancelQuotaRead,
+    ArmDelete(String),
+    CancelDelete,
+    ConfirmDelete(String),
+    ToggleSourceDetail(String),
+}
+
+/// Declarative UI tree rendered 1:1 by `ui::Page::show` (through verified `cpui::Ui`
+/// primitives) and measured deterministically by the CPU offscreen layout engine in tests.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PageNode {
+    Heading(String),
+    Text {
+        content: String,
+        muted: bool,
+    },
+    Button {
+        id: String,
+        label: String,
+        action: PageAction,
+    },
+    Separator,
+    Row {
+        gap: u32,
+        children: Vec<PageNode>,
+    },
+    Column {
+        fill_width: bool,
+        gap: u32,
+        padding: u32,
+        bordered: bool,
+        children: Vec<PageNode>,
+    },
+}
+
+/// UI interaction state for the XBRD sources, local quota display, and settings page.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PageState {
+    pub selected_source: Option<String>,
+    pub confirm_delete: Option<String>,
+    pub quota_loading: bool,
+    pub quota_cancelled: bool,
+    pub last_error: Option<String>,
+    pub last_notice: Option<String>,
+    pub consecutive_failures: u32,
+    pub backoff_seconds: u64,
+}
+
+impl PageState {
+    pub fn set_error(&mut self, raw: &str) {
+        self.last_error = Some(redact_ui_text(raw));
+        self.quota_loading = false;
+    }
+
+    pub fn clear_error(&mut self) {
+        self.last_error = None;
+    }
+
+    pub fn set_backoff(&mut self, consecutive_failures: u32, backoff_seconds: u64) {
+        self.consecutive_failures = consecutive_failures;
+        self.backoff_seconds = backoff_seconds;
+    }
+
+    pub fn mark_quota_loaded(&mut self) {
+        self.quota_loading = false;
+        self.quota_cancelled = false;
+    }
+
+    /// Applies a button click, updating local UI state and returning any host command to execute.
+    pub fn handle_button(&mut self, action: PageAction) -> Option<(String, Value)> {
+        match action {
+            PageAction::Emit { command, args } => Some((command, args)),
+            PageAction::ReadLocalQuota => {
+                self.quota_loading = true;
+                self.quota_cancelled = false;
+                self.last_error = None;
+                self.last_notice = Some("正在读取本机配额（只读，不上报发布器）…".to_string());
+                Some(("xbrd.quota.read".to_string(), json!({ "scope": "all" })))
+            }
+            PageAction::CancelQuotaRead => {
+                self.quota_loading = false;
+                self.quota_cancelled = true;
+                self.last_notice = Some("已取消本机配额读取。".to_string());
+                Some(("xbrd.quota.cancel".to_string(), json!({})))
+            }
+            PageAction::ArmDelete(source_id) => {
+                self.confirm_delete = Some(source_id);
+                None
+            }
+            PageAction::CancelDelete => {
+                self.confirm_delete = None;
+                None
+            }
+            PageAction::ConfirmDelete(source_id) => {
+                self.confirm_delete = None;
+                Some((
+                    "xbrd.source.delete".to_string(),
+                    json!({ "sourceId": source_id }),
+                ))
+            }
+            PageAction::ToggleSourceDetail(source_id) => {
+                if self.selected_source.as_deref() == Some(source_id.as_str()) {
+                    self.selected_source = None;
+                } else {
+                    self.selected_source = Some(source_id);
+                }
+                None
+            }
+        }
+    }
+
+    /// Builds the full declarative page tree for `snapshot`.
+    /// All error strings and publisher URLs are redacted before entering any text node.
+    pub fn build(&self, snapshot: &Value) -> PageNode {
+        let mut root_children = Vec::new();
+
+        root_children.push(PageNode::Heading("XBRD 来源与配额".to_string()));
+        root_children.push(PageNode::Text {
+            content: "查看上报状态、按需只读本机配额，并管理本机服务和发布来源。".to_string(),
+            muted: true,
+        });
+
+        let mut toolbar = vec![
+            emit_btn("toolbar.snapshot", "刷新快照", "xbrd.snapshot", json!({})),
+            emit_btn("toolbar.health", "检查健康", "xbrd.health", json!({})),
+            emit_btn(
+                "toolbar.reload",
+                "重读来源清单",
+                "xbrd.sources.reload",
+                json!({}),
+            ),
+            emit_btn(
+                "toolbar.open_panel",
+                "打开面板",
+                "xbrd.open.panel",
+                json!({}),
+            ),
+            PageNode::Button {
+                id: "toolbar.read_quota".to_string(),
+                label: if self.quota_loading {
+                    "读取中…".to_string()
+                } else {
+                    "读取本机配额".to_string()
+                },
+                action: PageAction::ReadLocalQuota,
+            },
+        ];
+        if self.quota_loading {
+            toolbar.push(PageNode::Button {
+                id: "toolbar.cancel_quota".to_string(),
+                label: "取消读取".to_string(),
+                action: PageAction::CancelQuotaRead,
+            });
+        }
+        root_children.push(PageNode::Row {
+            gap: 8,
+            children: toolbar,
+        });
+
+        // Redacted error / backoff / cancellation banner
+        if self.last_error.is_some()
+            || self.last_notice.is_some()
+            || self.quota_cancelled
+            || self.consecutive_failures > 0
+        {
+            let mut banner = Vec::new();
+            if let Some(err) = &self.last_error {
+                banner.push(PageNode::Text {
+                    content: format!("错误（已脱敏）：{}", redact_ui_text(err)),
+                    muted: false,
+                });
+            }
+            if self.consecutive_failures > 0 {
+                banner.push(PageNode::Text {
+                    content: format!(
+                        "退避等待：连续失败 {} 次 · 下次重试间隔 {}s",
+                        self.consecutive_failures, self.backoff_seconds
+                    ),
+                    muted: false,
+                });
+            }
+            if self.quota_cancelled {
+                banner.push(PageNode::Text {
+                    content: "本机配额读取已取消（保留已有显示，未修改任何服务状态）。".to_string(),
+                    muted: true,
+                });
+            } else if let Some(notice) = &self.last_notice {
+                banner.push(PageNode::Text {
+                    content: redact_ui_text(notice),
+                    muted: true,
+                });
+            }
+            root_children.push(PageNode::Column {
+                fill_width: true,
+                gap: 6,
+                padding: 10,
+                bordered: true,
+                children: banner,
+            });
+        }
+
+        root_children.push(PageNode::Separator);
+
+        // User-initiated read-only local quota card
+        root_children.push(build_local_quota_section(snapshot, self.quota_loading));
+
+        root_children.push(PageNode::Separator);
+
+        // Publisher health
+        let health = snapshot.get("health").unwrap_or(&Value::Null);
+        let health_ok = health.get("ok").and_then(Value::as_bool).unwrap_or(false);
+        root_children.push(PageNode::Text {
+            content: if health_ok {
+                format!(
+                    "发布器：在线 · 来源 {} · 过期 {} · 异常 {}",
+                    health
+                        .get("source_count")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                    health
+                        .get("source_expired_count")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                    health
+                        .get("source_unhealthy_count")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                )
+            } else {
+                let err = health
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("尚未探测");
+                format!("发布器：不可达（{}）", redact_ui_text(err))
+            },
+            muted: false,
+        });
+
+        root_children.push(PageNode::Separator);
+
+        // Sources table
+        let sources_root = snapshot
+            .get("sources")
+            .filter(|v| v.is_object())
+            .unwrap_or(snapshot);
+        let sources = sources_root
+            .get("sources")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+
+        let has_control_plane = sources.iter().any(|s| s.get("capabilities").is_some());
+        if !sources.is_empty() && !has_control_plane {
+            root_children.push(PageNode::Text {
+                content: "旧发布器：未声明 capabilities 控制面，行内只保留本地动作。".to_string(),
+                muted: true,
+            });
+        }
+
+        root_children.push(PageNode::Heading("来源管理".to_string()));
+        if sources.is_empty() {
+            root_children.push(PageNode::Text {
+                content: "暂无来源数据。".to_string(),
+                muted: true,
+            });
+        } else {
+            for source in sources {
+                if let Some(card) = self.build_source_card(source) {
+                    root_children.push(card);
+                }
+            }
+        }
+
+        root_children.push(PageNode::Separator);
+
+        // Local Service Units
+        root_children.push(PageNode::Heading("本机 Service Units".to_string()));
+        let units = snapshot.get("units").unwrap_or(&Value::Null);
+        for (unit_id, source_id, title) in [
+            (MEM_UNIT_ID, MEM_SOURCE_ID, "XBRD 内存来源服务"),
+            (CODEX_UNIT_ID, CODEX_SOURCE_ID, "XBRD Codex 配额服务"),
+        ] {
+            let hb = units.get(unit_id).unwrap_or(&Value::Null);
+            let status = hb.get("status").and_then(Value::as_str).unwrap_or("未知");
+            let control = hb.get("control").and_then(Value::as_str).unwrap_or("—");
+            let interval = hb
+                .get("intervalSeconds")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let rev = hb.get("revision").and_then(Value::as_str).unwrap_or("—");
+            let stale = hb.get("stale").and_then(Value::as_bool).unwrap_or(false);
+            let pending = hb
+                .get("triggerPending")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let failures = hb
+                .get("consecutiveFailures")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let backoff_s = hb
+                .get("backoffSeconds")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let err = hb.get("error").and_then(Value::as_str).unwrap_or("");
+
+            let mut flags = Vec::new();
+            if stale {
+                flags.push("已过期");
+            }
+            if pending {
+                flags.push("触发待处理");
+            }
+            let suffix = if flags.is_empty() {
+                String::new()
+            } else {
+                format!(" · {}", flags.join(" · "))
+            };
+            let retry_info = if failures > 0 {
+                format!(" · 失败 {failures} 次 · 退避 {backoff_s}s")
+            } else {
+                String::new()
+            };
+
+            let mut card_children = vec![
+                PageNode::Text {
+                    content: format!(
+                        "{title} ({unit_id}) · status={status} · control={control} · interval={interval}s · rev={rev}{suffix}{retry_info}"
+                    ),
+                    muted: false,
+                },
+                PageNode::Row {
+                    gap: 8,
+                    children: vec![
+                        emit_btn(
+                            &format!("unit.{unit_id}.publish"),
+                            "立即发布",
+                            "xbrd.unit.publish-now",
+                            json!({ "sourceId": source_id }),
+                        ),
+                        emit_btn(
+                            &format!("unit.{unit_id}.state"),
+                            "状态",
+                            "xbrd.unit.state",
+                            json!({ "unit": unit_id }),
+                        ),
+                    ],
+                },
+            ];
+            if !err.is_empty() {
+                card_children.push(PageNode::Text {
+                    content: format!("错误：{}", redact_ui_text(err)),
+                    muted: false,
+                });
+            }
+            root_children.push(PageNode::Column {
+                fill_width: true,
+                gap: 6,
+                padding: 10,
+                bordered: true,
+                children: card_children,
+            });
+        }
+
+        // Panel preview (status / weather / plan — quota intentionally omitted)
+        if let Some(panel) = snapshot.get("panel").filter(|v| v.is_object()) {
+            root_children.push(PageNode::Separator);
+            root_children.push(PageNode::Heading("面板数据预览（原始 JSON 诊断）".to_string()));
+            if panel.get("ok").and_then(Value::as_bool) == Some(true) {
+                for (title, key) in [
+                    ("状态 (status)", "statusFields"),
+                    ("天气 (weather)", "weatherFields"),
+                    ("计划 (plan)", "planFields"),
+                ] {
+                    if let Some(fields) = panel.get(key).and_then(Value::as_array)
+                        && !fields.is_empty()
+                    {
+                        let summary = fields
+                            .iter()
+                            .filter_map(|f| {
+                                let k = f.get("label").and_then(Value::as_str)?;
+                                let v = f.get("value").and_then(Value::as_str)?;
+                                Some(format!("{k}={v}"))
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" · ");
+                        root_children.push(PageNode::Text {
+                            content: format!("{title}：{summary}"),
+                            muted: false,
+                        });
+                    }
+                }
+                if let Some(todos) = panel
+                    .get("todosText")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    root_children.push(PageNode::Text {
+                        content: todos.to_string(),
+                        muted: false,
+                    });
+                }
+            } else {
+                let err = panel
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+                root_children.push(PageNode::Text {
+                    content: format!("面板预览不可用：{}", redact_ui_text(err)),
+                    muted: false,
+                });
+            }
+        }
+
+        // Non-secret settings diagnostics
+        if let Some(settings) = snapshot.get("settings").filter(|v| v.is_object()) {
+            root_children.push(PageNode::Separator);
+            root_children.push(PageNode::Heading("设置诊断（不含密钥）".to_string()));
+            let pub_url = settings
+                .get("publisherUrl")
+                .and_then(Value::as_str)
+                .unwrap_or("—");
+            root_children.push(PageNode::Text {
+                content: format!(
+                    "publisherUrl={} · timeout={}ms · mem={}({})s · codex={}({})s",
+                    redact_ui_text(pub_url),
+                    settings
+                        .get("connectionTimeoutMs")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                    settings
+                        .get("enableMemSource")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true),
+                    settings
+                        .get("memIntervalSeconds")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(300),
+                    settings
+                        .get("enableCodexSource")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true),
+                    settings
+                        .get("codexIntervalSeconds")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(300),
+                ),
+                muted: false,
+            });
+            if let Some(err) = settings
+                .get("publisherUrlError")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                root_children.push(PageNode::Text {
+                    content: format!("配置警告：{}", redact_ui_text(err)),
+                    muted: false,
+                });
+            }
+            if let Some(err) = settings
+                .get("panelUrlError")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                root_children.push(PageNode::Text {
+                    content: format!("配置警告：{}", redact_ui_text(err)),
+                    muted: false,
+                });
+            }
+            root_children.push(PageNode::Text {
+                content: "声明密钥：routerToken（仅存密钥库，不在页面读取或显示）".to_string(),
+                muted: true,
+            });
+        }
+
+        PageNode::Column {
+            fill_width: true,
+            gap: 6,
+            padding: 0,
+            bordered: false,
+            children: root_children,
+        }
+    }
+
+    fn build_source_card(&self, source: &Value) -> Option<PageNode> {
+        let source_id = source.get("source_id").and_then(Value::as_str)?;
+        if source_id.is_empty() {
+            return None;
+        }
+        let kind = source
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        let status = source
+            .get("effective_status")
+            .or_else(|| source.get("status"))
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        let enabled = source
+            .get("enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let expired = source
+            .get("expired")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let age_s = source.get("age_s").and_then(Value::as_i64).unwrap_or(0);
+        let ttl_s = source.get("ttl_s").and_then(Value::as_i64).unwrap_or(0);
+        let error = source.get("error").and_then(Value::as_str).unwrap_or("");
+        let caps = CapabilityFlags::from_value(source.get("capabilities"));
+        let is_owned = matches!(source_id, MEM_SOURCE_ID | CODEX_SOURCE_ID);
+
+        let ttl_label = if ttl_s <= 0 {
+            "未声明 TTL".to_string()
+        } else if ttl_s - age_s > 0 {
+            format!("剩余 {}s", ttl_s - age_s)
+        } else {
+            format!("已过期 {}s", age_s - ttl_s)
+        };
+        let state_suffix = match (enabled, expired) {
+            (false, true) => " · 已停用 · 已过期",
+            (false, false) => " · 已停用",
+            (true, true) => " · 已过期",
+            (true, false) => "",
+        };
+
+        let mut children = vec![PageNode::Text {
+            content: format!(
+                "{source_id} ({kind}) · {status}{state_suffix} · {ttl_label} · {}",
+                owner_label(source_id)
+            ),
+            muted: false,
+        }];
+        if !error.is_empty() {
+            children.push(PageNode::Text {
+                content: format!("错误：{}", redact_ui_text(error)),
+                muted: false,
+            });
+        }
+
+        let mut actions = Vec::new();
+        if caps.refresh {
+            actions.push(emit_btn(
+                &format!("source.{source_id}.refresh"),
+                "立即刷新",
+                "xbrd.source.refresh",
+                json!({ "sourceId": source_id }),
+            ));
+        }
+        if caps.disable {
+            let label = if enabled { "停用" } else { "启用" };
+            let cmd = if enabled {
+                "xbrd.source.disable"
+            } else {
+                "xbrd.source.enable"
+            };
+            actions.push(emit_btn(
+                &format!("source.{source_id}.toggle"),
+                label,
+                cmd,
+                json!({ "sourceId": source_id }),
+            ));
+        }
+        if caps.log {
+            actions.push(emit_btn(
+                &format!("source.{source_id}.log"),
+                "日志",
+                "xbrd.source.log",
+                json!({ "sourceId": source_id, "lines": 200 }),
+            ));
+        }
+        if caps.delete {
+            if self.confirm_delete.as_deref() == Some(source_id) {
+                actions.push(PageNode::Button {
+                    id: format!("source.{source_id}.delete.confirm"),
+                    label: "确认注销".to_string(),
+                    action: PageAction::ConfirmDelete(source_id.to_string()),
+                });
+                actions.push(PageNode::Button {
+                    id: format!("source.{source_id}.delete.cancel"),
+                    label: "取消".to_string(),
+                    action: PageAction::CancelDelete,
+                });
+            } else {
+                actions.push(PageNode::Button {
+                    id: format!("source.{source_id}.delete.arm"),
+                    label: "注销".to_string(),
+                    action: PageAction::ArmDelete(source_id.to_string()),
+                });
+            }
+        }
+        if is_owned {
+            actions.push(emit_btn(
+                &format!("source.{source_id}.publish"),
+                "立即发布",
+                "xbrd.unit.publish-now",
+                json!({ "sourceId": source_id }),
+            ));
+        }
+        let detail_open = self.selected_source.as_deref() == Some(source_id);
+        actions.push(PageNode::Button {
+            id: format!("source.{source_id}.detail"),
+            label: if detail_open {
+                "收起快照".to_string()
+            } else {
+                "查看快照".to_string()
+            },
+            action: PageAction::ToggleSourceDetail(source_id.to_string()),
+        });
+        children.push(PageNode::Row {
+            gap: 8,
+            children: actions,
+        });
+
+        if detail_open {
+            let rev = source
+                .get("revision")
+                .and_then(Value::as_str)
+                .unwrap_or("—");
+            let changed = source
+                .get("changed_fields")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default();
+            children.push(PageNode::Text {
+                content: format!("revision: {rev}"),
+                muted: true,
+            });
+            children.push(PageNode::Text {
+                content: format!(
+                    "changed_fields: {}",
+                    if changed.is_empty() { "—" } else { &changed }
+                ),
+                muted: true,
+            });
+            if let Some(producer) = source.get("producer").and_then(Value::as_object) {
+                let addr = producer
+                    .get("remote_addr")
+                    .and_then(Value::as_str)
+                    .unwrap_or("—");
+                let ua = producer
+                    .get("user_agent")
+                    .and_then(Value::as_str)
+                    .unwrap_or("—");
+                children.push(PageNode::Text {
+                    content: format!("producer: {addr} · {ua}"),
+                    muted: true,
+                });
+            }
+        }
+
+        Some(PageNode::Column {
+            fill_width: true,
+            gap: 6,
+            padding: 10,
+            bordered: true,
+            children,
+        })
+    }
+}
+
+fn build_local_quota_section(snapshot: &Value, loading: bool) -> PageNode {
+    let mut children = vec![
+        PageNode::Heading("本机配额（只读 · 按需触发）".to_string()),
+        PageNode::Text {
+            content: "点击「读取本机配额」后执行一次本地只读采样，不写发布器、不改服务状态。"
+                .to_string(),
+            muted: true,
+        },
+    ];
+
+    if loading {
+        children.push(PageNode::Text {
+            content: "正在读取本机配额… 可随时点击「取消读取」。".to_string(),
+            muted: false,
+        });
+    }
+
+    let Some(local) = snapshot.get("localQuota").filter(|v| v.is_object()) else {
+        if !loading {
+            children.push(PageNode::Text {
+                content: "尚未读取（无后台轮询）。".to_string(),
+                muted: true,
+            });
+        }
+        return PageNode::Column {
+            fill_width: true,
+            gap: 6,
+            padding: 10,
+            bordered: true,
+            children,
+        };
+    };
+
+    if let Some(mem) = local.get("mem").filter(|v| v.is_object()) {
+        if mem.get("ok").and_then(Value::as_bool) == Some(true) {
+            let left = mem.get("left").and_then(Value::as_str).unwrap_or("—");
+            let aux = mem.get("aux").and_then(Value::as_str).unwrap_or("—");
+            let limit = mem.get("limit").and_then(Value::as_str).unwrap_or("—");
+            let qstatus = mem
+                .get("quotaStatus")
+                .and_then(Value::as_str)
+                .unwrap_or("OK");
+            children.push(PageNode::Text {
+                content: format!(
+                    "MEM · 物理已用 {left}G · 提交 {aux}/{limit}G · 状态 {qstatus}"
+                ),
+                muted: false,
+            });
+        } else {
+            let err = mem
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("读取失败");
+            children.push(PageNode::Text {
+                content: format!("MEM · 不可用（{}）", redact_ui_text(err)),
+                muted: false,
+            });
+        }
+    }
+
+    if let Some(codex) = local.get("codex").filter(|v| v.is_object()) {
+        let status = codex
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        let freshness = codex
+            .get("freshness")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        let src = codex
+            .get("source")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        let h5_left = codex.get("h5_left").and_then(Value::as_str).unwrap_or("—");
+        let h5_reset = codex.get("h5_reset").and_then(Value::as_str).unwrap_or("—");
+        let d7_left = codex.get("d7_left").and_then(Value::as_str).unwrap_or("—");
+        let d7_reset = codex.get("d7_reset").and_then(Value::as_str).unwrap_or("—");
+        let err = codex.get("error").and_then(Value::as_str).unwrap_or("");
+        children.push(PageNode::Text {
+            content: format!(
+                "CDX · 5h {h5_left} (重置 {h5_reset}) · 7d {d7_left} (重置 {d7_reset}) · status={status} · freshness={freshness} · source={src}"
+            ),
+            muted: false,
+        });
+        if !err.is_empty() {
+            children.push(PageNode::Text {
+                content: format!("CDX 提示：{}", redact_ui_text(err)),
+                muted: true,
+            });
+        }
+    }
+
+    PageNode::Column {
+        fill_width: true,
+        gap: 6,
+        padding: 10,
+        bordered: true,
+        children,
+    }
+}
+
+fn emit_btn(id: &str, label: &str, command: &str, args: Value) -> PageNode {
+    PageNode::Button {
+        id: id.to_string(),
+        label: label.to_string(),
+        action: PageAction::Emit {
+            command: command.to_string(),
+            args,
+        },
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct CapabilityFlags {
+    refresh: bool,
+    disable: bool,
+    log: bool,
+    delete: bool,
+}
+
+impl CapabilityFlags {
+    fn from_value(node: Option<&Value>) -> Self {
+        let mut flags = Self::default();
+        match node {
+            Some(Value::Array(arr)) => {
+                for item in arr {
+                    if let Some(name) = item.as_str() {
+                        flags.set_by_name(name);
+                    }
+                }
+            }
+            Some(Value::Object(map)) => {
+                for (name, val) in map {
+                    if val.as_bool() == Some(true) {
+                        flags.set_by_name(name);
+                    }
+                }
+            }
+            _ => {}
+        }
+        flags
+    }
+
+    fn set_by_name(&mut self, name: &str) {
+        if name.eq_ignore_ascii_case("refresh") {
+            self.refresh = true;
+        } else if name.eq_ignore_ascii_case("disable") {
+            self.disable = true;
+        } else if name.eq_ignore_ascii_case("log") {
+            self.log = true;
+        } else if name.eq_ignore_ascii_case("delete") {
+            self.delete = true;
+        }
+    }
+}
+
+fn owner_label(source_id: &str) -> &'static str {
+    match source_id {
+        MEM_SOURCE_ID => MEM_UNIT_ID,
+        CODEX_SOURCE_ID => CODEX_UNIT_ID,
+        "quota.proxy" | "quota.mes" => "UI Quota Worker",
+        "quota.glm" | "quota.deepseek" | "quota.lab" | "weather.minhang" => "路由器 cron",
+        "plan.smoke" => "开发残留来源",
+        _ => "路由器发布器",
+    }
+}
+
+/// UI-safe credential redaction usable even when the `backend` feature is disabled.
+pub fn redact_ui_text(text: &str) -> String {
+    let mut out = text.to_string();
+    for key in [
+        "login_token=",
+        "secret_token=",
+        "secretToken=",
+        "routerToken=",
+        "api_key=",
+        "password=",
+        "token=",
+    ] {
+        out = scrub_kv(&out, key);
+    }
+    out = scrub_bearer(&out);
+    scrub_userinfo(&out)
+}
+
+fn scrub_kv(input: &str, key_eq: &str) -> String {
+    let lower = input.to_ascii_lowercase();
+    let needle = key_eq.to_ascii_lowercase();
+    if !lower.contains(&needle) {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0;
+    while let Some(rel) = lower[cursor..].find(&needle) {
+        let start = cursor + rel;
+        let val_start = start + needle.len();
+        out.push_str(&input[cursor..val_start]);
+        let rest = &input[val_start..];
+        let val_end = rest
+            .find(|c: char| {
+                matches!(
+                    c,
+                    '&' | ' ' | '\t' | '\r' | '\n' | '"' | '\'' | ';' | ',' | ')' | ']' | '}'
+                )
+            })
+            .unwrap_or(rest.len());
+        if val_end == 0 {
+            cursor = val_start;
+            continue;
+        }
+        let end = if needle == "login_token=" && rest.as_bytes().get(val_end) == Some(&b',') {
+            let after_comma = &rest[val_end + 1..];
+            let second_end = after_comma
+                .find(|c: char| {
+                    matches!(
+                        c,
+                        '&' | ' ' | '\t' | '\r' | '\n' | '"' | '\'' | ';' | ')' | ']' | '}'
+                    )
+                })
+                .unwrap_or(after_comma.len());
+            val_end + 1 + second_end
+        } else {
+            val_end
+        };
+        out.push_str("<redacted>");
+        cursor = val_start + end;
+    }
+    out.push_str(&input[cursor..]);
+    out
+}
+
+fn scrub_bearer(input: &str) -> String {
+    let lower = input.to_ascii_lowercase();
+    let needle = "bearer ";
+    if !lower.contains(needle) {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0;
+    while let Some(rel) = lower[cursor..].find(needle) {
+        let start = cursor + rel;
+        let val_start = start + needle.len();
+        out.push_str(&input[cursor..val_start]);
+        let rest = &input[val_start..];
+        let val_end = rest
+            .find(|c: char| matches!(c, ' ' | '\t' | '\r' | '\n' | '"' | '\'' | ';' | ')' | '}'))
+            .unwrap_or(rest.len());
+        if val_end > 0 {
+            out.push_str("<redacted>");
+            cursor = val_start + val_end;
+        } else {
+            cursor = val_start;
+        }
+    }
+    out.push_str(&input[cursor..]);
+    out
+}
+
+fn scrub_userinfo(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0;
+    while let Some(rel) = input[cursor..].find("://") {
+        let scheme_end = cursor + rel + 3;
+        out.push_str(&input[cursor..scheme_end]);
+        let rest = &input[scheme_end..];
+        let authority_end = rest
+            .find(|c: char| matches!(c, '/' | '?' | '#' | ' ' | '\t' | '\r' | '\n' | '"' | '\''))
+            .unwrap_or(rest.len());
+        let authority = &rest[..authority_end];
+        if let Some(at_pos) = authority.rfind('@') {
+            out.push_str("<redacted>@");
+            out.push_str(&authority[at_pos + 1..]);
+        } else {
+            out.push_str(authority);
+        }
+        cursor = scheme_end + authority_end;
+    }
+    out.push_str(&input[cursor..]);
+    out
+}
+
+// ── Deterministic CPU Offscreen layout engine ─────────────────────────────────
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl Rect {
+    pub fn right(&self) -> f32 {
+        self.x + self.w
+    }
+
+    pub fn bottom(&self) -> f32 {
+        self.y + self.h
+    }
+
+    pub fn intersects(&self, other: &Rect) -> bool {
+        self.x < other.right()
+            && other.x < self.right()
+            && self.y < other.bottom()
+            && other.y < self.bottom()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LayoutBox {
+    pub kind: &'static str,
+    pub label: String,
+    pub rect: Rect,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ButtonLayout {
+    pub id: String,
+    pub label: String,
+    pub rect: Rect,
+    pub action: PageAction,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LayoutReport {
+    pub viewport_width: f32,
+    pub total_height: f32,
+    pub max_right_edge: f32,
+    pub boxes: Vec<LayoutBox>,
+    pub buttons: Vec<ButtonLayout>,
+    pub texts: Vec<String>,
+    pub overlaps: Vec<(String, String)>,
+    pub overflows: Vec<String>,
+}
+
+/// Computes deterministic CPU offscreen bounding boxes for `root` at `viewport_width`.
+/// Checks sibling overlaps within rows/columns and detects any box extending past the viewport.
+pub fn layout_tree(root: &PageNode, viewport_width: f32) -> LayoutReport {
+    let mut ctx = LayoutCtx {
+        viewport_width: viewport_width.max(120.0),
+        max_right_edge: 0.0,
+        boxes: Vec::new(),
+        buttons: Vec::new(),
+        texts: Vec::new(),
+        overlaps: Vec::new(),
+        overflows: Vec::new(),
+    };
+    let rect = ctx.place(root, 0.0, 0.0, ctx.viewport_width);
+    LayoutReport {
+        viewport_width: ctx.viewport_width,
+        total_height: rect.h,
+        max_right_edge: ctx.max_right_edge,
+        boxes: ctx.boxes,
+        buttons: ctx.buttons,
+        texts: ctx.texts,
+        overlaps: ctx.overlaps,
+        overflows: ctx.overflows,
+    }
+}
+
+struct LayoutCtx {
+    viewport_width: f32,
+    max_right_edge: f32,
+    boxes: Vec<LayoutBox>,
+    buttons: Vec<ButtonLayout>,
+    texts: Vec<String>,
+    overlaps: Vec<(String, String)>,
+    overflows: Vec<String>,
+}
+
+impl LayoutCtx {
+    fn record_bounds(&mut self, kind: &'static str, label: String, rect: Rect, parent_right: f32) {
+        if rect.right() > self.max_right_edge {
+            self.max_right_edge = rect.right();
+        }
+        if rect.right() > parent_right + 0.5 {
+            self.overflows.push(format!(
+                "{kind}({label}) right={} > limit={parent_right}",
+                rect.right()
+            ));
+        }
+        self.boxes.push(LayoutBox { kind, label, rect });
+    }
+
+    fn place(&mut self, node: &PageNode, x: f32, y: f32, avail_w: f32) -> Rect {
+        let parent_right = x + avail_w;
+        match node {
+            PageNode::Heading(text) => {
+                self.texts.push(text.clone());
+                let h = wrapped_text_height(text, avail_w, 18.0, 26.0);
+                let rect = Rect {
+                    x,
+                    y,
+                    w: avail_w,
+                    h,
+                };
+                self.record_bounds("heading", text.clone(), rect, parent_right);
+                rect
+            }
+            PageNode::Text { content, .. } => {
+                self.texts.push(content.clone());
+                let h = wrapped_text_height(content, avail_w, 13.0, 19.0);
+                let rect = Rect {
+                    x,
+                    y,
+                    w: avail_w,
+                    h,
+                };
+                self.record_bounds("text", content.clone(), rect, parent_right);
+                rect
+            }
+            PageNode::Button { id, label, action } => {
+                self.texts.push(label.clone());
+                let natural_w = measure_line_width(label, 13.0) + 20.0;
+                let w = natural_w.min(avail_w).max(48.0_f32.min(avail_w));
+                let h = 30.0;
+                let rect = Rect { x, y, w, h };
+                self.record_bounds("button", id.clone(), rect, parent_right);
+                self.buttons.push(ButtonLayout {
+                    id: id.clone(),
+                    label: label.clone(),
+                    rect,
+                    action: action.clone(),
+                });
+                rect
+            }
+            PageNode::Separator => {
+                let rect = Rect {
+                    x,
+                    y,
+                    w: avail_w,
+                    h: 9.0,
+                };
+                self.record_bounds("separator", "-".to_string(), rect, parent_right);
+                rect
+            }
+            PageNode::Row { gap, children } => {
+                let gap = *gap as f32;
+                let mut cx = x;
+                let mut cy = y;
+                let mut line_h = 0.0_f32;
+                let mut placed_siblings: Vec<(String, Rect)> = Vec::new();
+                for (idx, child) in children.iter().enumerate() {
+                    let est_w = estimate_intrinsic_width(child).min(avail_w);
+                    if cx > x && cx + est_w > parent_right + 0.5 {
+                        cy += line_h + gap;
+                        cx = x;
+                        line_h = 0.0;
+                    }
+                    let child_avail = (parent_right - cx).max(est_w.min(avail_w));
+                    let rect = self.place(child, cx, cy, child_avail);
+                    let name = format!("row-child-{idx}");
+                    for (prev_name, prev_rect) in &placed_siblings {
+                        if prev_rect.intersects(&rect) {
+                            self.overlaps.push((prev_name.clone(), name.clone()));
+                        }
+                    }
+                    placed_siblings.push((name, rect));
+                    cx += rect.w + gap;
+                    line_h = line_h.max(rect.h);
+                }
+                let total_h = if children.is_empty() {
+                    0.0
+                } else {
+                    (cy + line_h) - y
+                };
+                let rect = Rect {
+                    x,
+                    y,
+                    w: avail_w,
+                    h: total_h,
+                };
+                self.record_bounds("row", children.len().to_string(), rect, parent_right);
+                rect
+            }
+            PageNode::Column {
+                fill_width: _,
+                gap,
+                padding,
+                bordered,
+                children,
+            } => {
+                let border = if *bordered { 1.0 } else { 0.0 };
+                let pad = *padding as f32 + border;
+                let gap = *gap as f32;
+                let inner_x = x + pad;
+                let inner_w = (avail_w - 2.0 * pad).max(40.0);
+                let mut cy = y + pad;
+                let mut placed_siblings: Vec<(String, Rect)> = Vec::new();
+                for (idx, child) in children.iter().enumerate() {
+                    if idx > 0 {
+                        cy += gap;
+                    }
+                    let rect = self.place(child, inner_x, cy, inner_w);
+                    let name = format!("col-child-{idx}");
+                    for (prev_name, prev_rect) in &placed_siblings {
+                        if prev_rect.intersects(&rect) {
+                            self.overlaps.push((prev_name.clone(), name.clone()));
+                        }
+                    }
+                    placed_siblings.push((name, rect));
+                    cy += rect.h;
+                }
+                let total_h = (cy + pad) - y;
+                let rect = Rect {
+                    x,
+                    y,
+                    w: avail_w,
+                    h: total_h,
+                };
+                self.record_bounds("column", children.len().to_string(), rect, parent_right);
+                rect
+            }
+        }
+    }
+}
+
+fn estimate_intrinsic_width(node: &PageNode) -> f32 {
+    match node {
+        PageNode::Button { label, .. } => measure_line_width(label, 13.0) + 20.0,
+        PageNode::Text { content, .. } => measure_line_width(content, 13.0),
+        PageNode::Heading(text) => measure_line_width(text, 18.0),
+        _ => 120.0,
+    }
+}
+
+fn measure_line_width(text: &str, font_px: f32) -> f32 {
+    let mut width = 0.0_f32;
+    for ch in text.chars() {
+        if ch.is_ascii() {
+            width += font_px * 0.56;
+        } else {
+            width += font_px * 1.0;
+        }
+    }
+    width
+}
+
+fn wrapped_text_height(text: &str, max_width: f32, font_px: f32, line_height: f32) -> f32 {
+    if text.is_empty() {
+        return line_height;
+    }
+    let avail = max_width.max(font_px);
+    let mut lines = 0usize;
+    for raw_line in text.split('\n') {
+        let line_w = measure_line_width(raw_line, font_px);
+        let wrapped = (line_w / avail).ceil() as usize;
+        lines += wrapped.max(1);
+    }
+    lines as f32 * line_height
+}

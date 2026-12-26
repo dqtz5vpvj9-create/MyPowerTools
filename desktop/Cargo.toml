@@ -1,0 +1,41 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "apps/*", "tools/*", "quality"]
+
+[workspace.package]
+version = "2.0.0-dev.1"
+edition = "2024"
+rust-version = "1.89"
+publish = false
+
+[workspace.dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+tokio-util = "0.7"
+tokio-stream = { version = "0.1", features = ["net", "sync"] }
+cpui = { version = "=0.4.3", features = ["png", "jpeg"] }
+prost-types = "0.14"
+tonic = "0.14"
+uuid = { version = "1", features = ["v4", "serde"] }
+tempfile = "3"
+dirs = "6"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+chrono = { version = "0.4", features = ["serde"] }
+futures-util = "0.3"
+mpt-protocol = { path = "crates/protocol" }
+mpt-catalog = { path = "crates/catalog" }
+
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = "symbols"
+codegen-units = 8
+# Keep unwinding so a panicking embedded worker can be supervised.
+panic = "unwind"

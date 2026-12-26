@@ -1,0 +1,19 @@
+[package]
+name = "mpt-local-lag-cleaner"
+version = "0.3.0"
+edition = "2024"
+description = "MyPowerTools Local Lag Cleaner diagnostics, planning, rollback and audit crate"
+
+[features]
+default = ["backend"]
+backend = ["dep:anyhow", "dep:mpt-broker", "dep:tokio", "dep:tokio-util"]
+ui = ["dep:cpui"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = { version = "1", optional = true }
+mpt-broker = { path = "../../apps/broker", optional = true }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "rt", "sync", "time"], optional = true }
+tokio-util = { version = "0.7", optional = true }
+cpui = { version = "=0.4.3", default-features = false, optional = true }

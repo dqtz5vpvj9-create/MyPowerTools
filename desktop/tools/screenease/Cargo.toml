@@ -1,0 +1,23 @@
+[package]
+name = "mpt-screenease"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Native Rust ScreenEase display eye-care backend, service loop, and CPUI interface for MyPowerTools."
+
+[features]
+default = ["backend"]
+backend = ["dep:anyhow", "dep:chrono", "dep:tokio", "dep:tokio-util"]
+ui = ["dep:cpui"]
+
+[dependencies]
+anyhow = { version = "1", optional = true }
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"], optional = true }
+cpui = { version = "=0.4.3", optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["fs", "io-util", "rt", "sync", "time"], optional = true }
+tokio-util = { version = "0.7", features = ["rt"], optional = true }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }

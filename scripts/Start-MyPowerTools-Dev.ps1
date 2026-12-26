@@ -20,6 +20,10 @@ param(
     [ValidateSet('Debug', 'Release')]
     [string]$Configuration = 'Debug',
     [string[]]$ToolId = @(),
+    [switch]$Rust,
+    [switch]$ReplaceCurrent,
+    [switch]$RollbackRust,
+    [string]$RustTargetDir,
     [switch]$NoRestore,
     [switch]$NoOpenShell,
     [switch]$SkipArtifactsCheck
@@ -32,7 +36,7 @@ Set-StrictMode -Version Latest
 try {
     # Deployment rule (AGENTS.md "部署铁律"): only build and deploy from a checkout that exactly
     # matches the shared repository. This runs before the desktop-session hand-off as well.
-    $null = & (Join-Path $PSScriptRoot 'Assert-DevSourceSynced.ps1')
+    $syncedSource = & (Join-Path $PSScriptRoot 'Assert-DevSourceSynced.ps1')
     $needsDesktopDispatch = (Get-Process -Id $PID).SessionId -eq 0
     if (-not $needsDesktopDispatch) {
         try {
@@ -71,6 +75,15 @@ public static class MptDesktopNameProbe {
     $repositoryRoot = [IO.Path]::GetFullPath((Split-Path -Parent $PSScriptRoot))
     $installRoot = [IO.Path]::GetFullPath(
         (Join-Path $env:LOCALAPPDATA 'Programs\MyPowerTools'))
+    if (($ReplaceCurrent -or $RollbackRust -or $RustTargetDir) -and -not $Rust) {
+        throw 'The native deployment options require -Rust.'
+    }
+    if ($ReplaceCurrent -and $RollbackRust) { throw 'Select only one deployment action.' }
+    if ($Rust) {
+        $nativeDev = Join-Path $repositoryRoot 'desktop/packaging/windows/start-windows-dev-rust.ps1'
+        & $nativeDev -SyncedSource $syncedSource -Configuration $Configuration -NoRestore:$NoRestore -NoOpenShell:$NoOpenShell -ReplaceCurrent:$ReplaceCurrent -RollbackRust:$RollbackRust -RustTargetDir $RustTargetDir
+        return
+    }
     $updateScript = Join-Path $repositoryRoot 'scripts\update-windows-dev.ps1'
     $requiredInstalledPaths = @(
         (Join-Path $installRoot 'MyPowerTools.exe'),

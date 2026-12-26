@@ -1,0 +1,24 @@
+[package]
+name = "mpt-transfer-mcp"
+version = "0.1.0"
+edition = "2024"
+description = "Standalone HTTP MCP server and transfer CLI engine for MyPowerTools file transfer."
+
+[[bin]]
+name = "mpt-transfer-mcp"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+mpt-protocol = { path = "../../crates/protocol" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tonic = { version = "0.14", features = ["transport"] }
+
+[dev-dependencies]
+mpt-transfer = { path = "../../tools/transfer" }
+tokio-util = "0.7"

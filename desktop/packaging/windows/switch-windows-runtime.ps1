@@ -1,0 +1,376 @@
+#Requires -Version 7.0
+# Called only by the verified desktop installer in the interactive session.
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][psobject]$SyncedSource,
+    [string]$Staged,
+    [switch]$Rollback
+)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+$parent = [IO.Path]::GetFullPath((Join-Path $env:LOCALAPPDATA 'Programs'))
+$live = Join-Path $parent 'MyPowerTools'
+$data = [IO.Path]::GetFullPath((Join-Path $env:LOCALAPPDATA 'MyPowerTools'))
+$store = Join-Path $parent 'MyPowerTools.native-staging'
+$recovery = Join-Path $env:LOCALAPPDATA 'MyPowerToolsRecovery'
+$journal = Join-Path $recovery 'active.json'
+$session = (Get-Process -Id $PID).SessionId
+if (-not $IsWindows -or $session -eq 0 -or
+    $MyInvocation.ScriptName -ne (Join-Path $PSScriptRoot 'start-windows-dev-rust.ps1') -or
+    $SyncedSource.Commit -notmatch '^[a-f0-9]{40}$') {
+    throw 'Start via scripts/Start-MyPowerTools-Dev.ps1 -Rust only.'
+}
+function Assert-LocalEntry([string]$Path) {
+    $item = Get-Item -LiteralPath $Path -Force
+    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Linked path: $Path" }
+    if ($item.FullName -ne [IO.Path]::GetFullPath($Path)) { throw 'Unexpected resolved installation path' }
+}
+foreach ($path in @($parent, $live, $data, $store)) { Assert-LocalEntry $path }
+[void][IO.Directory]::CreateDirectory($recovery)
+Assert-LocalEntry $recovery
+function Assert-InstallPath([string]$Path) {
+    $absolute = [IO.Path]::GetFullPath($Path)
+    if ($absolute -ne $Path) { throw 'Noncanonical installation path' }
+    $folder = [IO.Path]::GetDirectoryName($absolute)
+    $leaf = [IO.Path]::GetFileName($absolute)
+    if ($absolute -ne $live -and
+        -not ($folder -eq $parent -and $leaf -match '^MyPowerTools\.(previous|retired)-[a-f0-9]{32}$') -and
+        -not ($folder -eq $store -and $leaf -match '^app-[a-f0-9]{12}-release$')) {
+        throw "Installation move outside designated paths: $absolute"
+    }
+    Assert-LocalEntry $folder
+    if (Test-Path -LiteralPath $absolute) { Assert-LocalEntry $absolute }
+}
+function Move-InstallTree([string]$Source, [string]$Destination) {
+    Assert-InstallPath $Source
+    Assert-InstallPath $Destination
+    if ([IO.Directory]::Exists($Destination) -or [IO.File]::Exists($Destination)) { throw 'Destination must be absent' }
+    [IO.Directory]::Move($Source,$Destination)
+}
+function Get-OwnedProcess([string]$Base) {
+    Get-Process | Where-Object {
+        $_.SessionId -eq $session -and $_.Path -and $_.Path.StartsWith($Base+'\',[StringComparison]::OrdinalIgnoreCase)
+    }
+}
+function Start-Installed([string]$Relative,[string[]]$Arguments=@(),[switch]$Wait) {
+    $psi = [Diagnostics.ProcessStartInfo]::new()
+    $psi.FileName = Join-Path $live $Relative
+    Assert-LocalEntry $psi.FileName
+    $psi.WorkingDirectory = $live
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = [bool]$Wait
+    $psi.Environment['MPT_DATA_ROOT'] = $data
+    foreach ($key in 'MPT_RUST_DEV','MPT_SHELL_PIPE','MPT_HOSTCONTROL_ENDPOINT','MPT_ENDPOINT_ADDRESS','MPT_SERVICEMANAGER_ENDPOINT','MPT_DEV_HEADLESS_CORE') {
+        [void]$psi.Environment.Remove($key)
+    }
+    foreach ($arg in $Arguments) { $psi.ArgumentList.Add($arg) }
+    $process = [Diagnostics.Process]::Start($psi)
+    if (!$Wait) { return $process }
+    if (!$process.WaitForExit(20000)) { throw "Shutdown request timed out: $Relative" }
+    if ($process.ExitCode -ne 0) { Write-Warning "$Relative exited $($process.ExitCode)" }
+    $process.Dispose()
+}
+function Stop-Installed([bool]$Native) {
+    $old = @(Get-OwnedProcess $live)
+    $names = @($old | Select-Object -ExpandProperty ProcessName)
+    if ($Native) {
+        foreach ($p in $old) {
+            if ($p.Path -eq (Join-Path $live 'MyPowerTools.exe')) {
+                [void]$p.CloseMainWindow()
+                [void]$p.WaitForExit(5000)
+            }
+        }
+        if ('mpt-core' -in $names) { Start-Installed 'mpt.exe' @('service','shutdown','--data-root',$data) -Wait }
+    } else {
+        $shell = 'Shell\MyPowerTools.Shell.Avalonia.exe'
+        $cli = 'Cli\MyPowerTools.Cli.exe'
+        if ('MyPowerTools.Shell.Avalonia' -in $names) { Start-Installed $shell @('--shutdown-shell') -Wait }
+        if ('MyPowerTools.ServiceManager' -in $names) {
+            if (Test-Path -LiteralPath (Join-Path $data 'ServiceManager\units\mpt-runner.service.json')) {
+                Start-Installed $cli @('service','stop','mpt-runner.service') -Wait
+            }
+            Start-Installed $cli @('service','shutdown') -Wait
+        }
+        if (Get-OwnedProcess $live | Where-Object ProcessName -eq 'MyPowerTools.Runner') {
+            Start-Installed $shell @('--smoke','--timeout-ms','5000','--quit-runner','--modules',(Join-Path $live 'modules'),'--data-root',$data) -Wait
+        }
+    }
+    $end = [DateTime]::UtcNow.AddSeconds(12)
+    do {
+        $left = @(Get-OwnedProcess $live)
+        if (!$left.Count) { return }
+        Start-Sleep -Milliseconds 350
+    } while ([DateTime]::UtcNow -lt $end)
+    foreach ($p in $left) {
+        # A detached Android worker may outlive Runner. Never touch adb,
+        # elevated helpers, unrelated services, or a user tool/transfer.
+        if ($p.Path -eq (Join-Path $live 'modules\android-tools-suite\windows\x64\MPTAndroidTools.Runtime.exe')) {
+            $p.Kill()
+            [void]$p.WaitForExit(5000)
+        }
+    }
+    $left = @(Get-OwnedProcess $live)
+    if ($left.Count) { throw "Waiting for active components: $($left.ProcessName -join ', ')" }
+}
+function Get-LaunchInfo {
+    $run = Get-Item -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+    $manager = $run.GetValue('MyPowerTools.ServiceManager')
+    $runner = $run.GetValue('MyPowerTools.Runner')
+    if ($manager -and -not $manager.StartsWith(('"' + $live + '\ServiceManager\MyPowerTools.ServiceManager.exe"'),[StringComparison]::OrdinalIgnoreCase)) {
+        throw 'ServiceManager autostart is owned by a different installation'
+    }
+    if ($runner -and $runner -ne ('"' + $live + '\mpt-core.exe"') -and
+        -not $runner.StartsWith(('"' + $live + '\Runner\MyPowerTools.Runner.exe"'),[StringComparison]::OrdinalIgnoreCase)) {
+        throw 'Runner autostart is owned by a different installation'
+    }
+    [ordered]@{manager=$manager;runner=$runner}
+}
+function Set-LaunchInfo($Info) {
+    $null = Get-LaunchInfo
+    $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\Microsoft\Windows\CurrentVersion\Run',$true)
+    try {
+        foreach ($row in 'manager','runner') {
+            $name = if ($row -eq 'manager') {'MyPowerTools.ServiceManager'} else {'MyPowerTools.Runner'}
+            if ($Info[$row]) { $key.SetValue($name,[string]$Info[$row]) } else { $key.DeleteValue($name,$false) }
+        }
+    } finally { $key.Dispose() }
+}
+function Backup-Profile([string]$To) {
+    # Store only small configuration/state files alongside the user's profile.
+    # No WebView profiles, executable packages, caches, or IPC tokens.
+    $dirs = @('settings','state','RemoteNotifications','ddns')
+    foreach ($sub in 'state\tools','state\modules') {
+        $dir = Join-Path $data $sub
+        if (Test-Path -LiteralPath $dir) {
+            Assert-LocalEntry $dir
+            foreach ($child in Get-ChildItem -LiteralPath $dir -Directory) {
+                if (!($child.Attributes -band [IO.FileAttributes]::ReparsePoint)) { $dirs += Join-Path $sub $child.Name }
+            }
+        }
+    }
+    foreach ($rel in $dirs) {
+        $dir = Join-Path $data $rel
+        if (!(Test-Path -LiteralPath $dir)) { continue }
+        Assert-LocalEntry $dir
+        foreach ($f in Get-ChildItem -LiteralPath $dir -File) {
+            if ($f.Extension -notin '.json','.pb','.toml' -or $f.Length -gt 16MB -or ($f.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
+            $target = Join-Path $To $rel
+            [void][IO.Directory]::CreateDirectory($target)
+            [IO.File]::Copy($f.FullName,(Join-Path $target $f.Name))
+        }
+    }
+}
+function Start-Checked([bool]$Native, [string[]]$Units=@()) {
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    if (!$Native -and !(Get-OwnedProcess $live | Where-Object ProcessName -eq 'MyPowerTools.ServiceManager')) {
+        $null = Start-Installed 'ServiceManager\MyPowerTools.ServiceManager.exe' @('--headless','--data-root',$data)
+    }
+    $p = Start-Installed 'MyPowerTools.exe' @('--data-root',$data)
+    $firstWindow = $null
+    do {
+        $w = if ($Native) { 'MyPowerTools' } else { 'MyPowerTools.Shell.Avalonia' }
+        $b = if ($Native) { 'mpt-core' } else { 'MyPowerTools.Runner' }
+        $shell = Get-Process -Name $w -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $session -and $_.Path -like "$live\*" -and $_.MainWindowHandle } | Select-Object -First 1
+        if ($shell -and $null -eq $firstWindow) { $firstWindow = $timer.ElapsedMilliseconds }
+        $core = Get-Process -Name $b -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $session -and $_.Path -like "$live\*" } | Select-Object -First 1
+        if ($shell -and $core) {
+            if (!$Native) { Write-Host "Restored desktop $($shell.Id) runner $($core.Id)"; return }
+            $raw = & (Join-Path $live 'mpt.exe') service list --data-root $data --json 2>$null
+            if ($LASTEXITCODE -eq 0 -and $raw) {
+                $services = @($raw | ConvertFrom-Json)
+                $running = @($services | Where-Object running | Select-Object -ExpandProperty unitId)
+                $missing = @($Units | Where-Object {$_ -notin $running})
+                if (!$missing.Count -and $shell.Responding) {
+                    Write-Host "Desktop ready session $session window $($shell.Id) core $($core.Id) firstWindowMs $firstWindow readyMs $($timer.ElapsedMilliseconds) active $($running -join ',')"
+                    return
+                }
+            }
+        }
+        if ($Native -and $p.HasExited -and $p.ExitCode -ne 0) { throw "Desktop startup failed with code $($p.ExitCode)" }
+        Start-Sleep -Milliseconds 250
+    } while ($timer.Elapsed.TotalSeconds -lt 40)
+    throw "Readiness failed. Check startup diagnostics under $data\logs."
+}
+function Get-LegacyOta {
+    try {
+        $scheduler = New-Object -ComObject Schedule.Service
+        $scheduler.Connect()
+        $task = $scheduler.GetFolder('\').GetTask('MyPowerTools OTA Check')
+        if ($task.Definition.Actions.Item(1).Arguments -like ('*"' + $live + '\ota-update.ps1" -Command Check*')) { return $task }
+    } catch { return $null }
+}
+function Save-Receipt([string]$File,$Value) {
+    $tmp = $File+'.'+[guid]::NewGuid().ToString('N')
+    [IO.File]::WriteAllText($tmp,($Value | ConvertTo-Json -Depth 8))
+    [IO.File]::Move($tmp,$File,$true)
+}
+function Get-StartLinks {
+    $folder = Join-Path ([Environment]::GetFolderPath('Programs')) 'MyPowerTools'
+    if (!(Test-Path -LiteralPath $folder)) {return}
+    Assert-LocalEntry $folder
+    $ws = New-Object -ComObject WScript.Shell
+    foreach ($link in Get-ChildItem -LiteralPath $folder -File -Filter 'MyPowerTools*.lnk') {
+        Assert-LocalEntry $link.FullName
+        $item = $ws.CreateShortcut($link.FullName)
+        if ($item.Arguments -like '*\MyPowerTools\scripts\Start-MyPowerTools-Dev.ps1*' -and $item.TargetPath -like '*\pwsh.exe') { $item }
+    }
+}
+function Restore-Links([string]$From) {
+    $folder = Join-Path ([Environment]::GetFolderPath('Programs')) 'MyPowerTools'
+    if (!(Test-Path -LiteralPath $folder)) {return}
+    Assert-LocalEntry $folder
+    Assert-LocalEntry $From
+    foreach ($link in Get-ChildItem -LiteralPath $From -File -Filter 'MyPowerTools*.lnk') {
+        Assert-LocalEntry $link.FullName
+        $target = Join-Path $folder $link.Name
+        if (Test-Path -LiteralPath $target) {Assert-LocalEntry $target}
+        [IO.File]::Copy($link.FullName,$target,$true)
+    }
+}
+function Set-InitialUnits([string[]]$Active) {
+    $path = Join-Path $data 'settings\desktop.settings.json'
+    if (Test-Path -LiteralPath $path) { return }
+    [void][IO.Directory]::CreateDirectory((Split-Path -Parent $path))
+    Assert-LocalEntry (Split-Path -Parent $path)
+    $startup = [ordered]@{}
+    foreach ($unit in 'adb-forwarder.service','remote-notifications.service','screenease.service','doubao-agent.controller.service','xbrd.mem.service','xbrd.codex-quota.service','ddns.service','input-monitor.service','remote-tool-gateway.service','file-transfer.service') {
+        $startup[$unit] = ($unit -in $Active)
+    }
+    $doc = [ordered]@{ModuleId='desktop';Revision=1;ValuesJson=(@{autostart=$startup}|ConvertTo-Json -Compress);UpdatedAt=[DateTime]::UtcNow.ToString('o')}
+    $tmp = $path+'.'+[guid]::NewGuid().ToString('N')
+    [IO.File]::WriteAllText($tmp,($doc|ConvertTo-Json -Compress))
+    [IO.File]::Move($tmp,$path)
+}
+function Test-IsNative([string]$Directory) {
+    return [IO.File]::Exists((Join-Path $Directory 'mpt-core.exe')) -and [IO.File]::Exists((Join-Path $Directory 'mpt.exe'))
+}
+$lease = [IO.File]::Open((Join-Path $recovery 'install.lock'),'OpenOrCreate','ReadWrite','None')
+try {
+    $previous = $null
+    if (Test-Path -LiteralPath $journal) {
+        Assert-LocalEntry $journal
+        $previous = Get-Content -Raw -LiteralPath $journal | ConvertFrom-Json -AsHashtable
+    }
+    $native = Test-IsNative $live
+    $ota = Get-LegacyOta
+    if ($Rollback) {
+        if (!$previous -or !$native -or $previous.key -notmatch '^[0-9a-f]{32}$') { throw 'No active Rust transaction to roll back.' }
+        $old = Join-Path $parent ('MyPowerTools.previous-' + $previous.key)
+        $saved = Join-Path $recovery $previous.key
+        Assert-InstallPath $old
+        Assert-LocalEntry (Join-Path $old 'MyPowerTools.exe')
+        Assert-LocalEntry $saved
+        $retired = Join-Path $parent ('MyPowerTools.retired-' + [guid]::NewGuid().ToString('N'))
+        Stop-Installed $true
+        Move-InstallTree $live $retired
+        try { Move-InstallTree $old $live } catch {
+            Move-InstallTree $retired $live
+            Start-Checked $true
+            throw
+        }
+        Set-LaunchInfo $previous.run
+        Restore-Links $saved
+        if ($previous.ota -and $ota) { $ota.Enabled = $true }
+        if ($previous.prior) { Save-Receipt $journal $previous.prior }
+        else { [IO.File]::Move($journal,(Join-Path $saved 'rolled-back.json')) }
+        Start-Checked (Test-IsNative $live)
+        return
+    }
+    $expected = Join-Path $store ('app-' + $SyncedSource.Commit.Substring(0,12) + '-release')
+    if ($Staged -ne $expected) { throw 'Not a synchronized Release staging tree' }
+    Assert-InstallPath $Staged
+    $manifest = Join-Path $Staged 'dev-update.manifest.json'
+    $receipt = Get-Content -Raw -LiteralPath $manifest | ConvertFrom-Json -AsHashtable
+    if ($receipt.sourceCommit -ne $SyncedSource.Commit -or $receipt.dataRoot -ne $data -or $receipt.runtime -ne 'rust-native') {
+        throw 'Receipt is not a native live Release'
+    }
+    $app = Join-Path $live 'MyPowerTools.exe'
+    Assert-LocalEntry $app
+    if (!$native) {
+        Assert-LocalEntry (Join-Path $live 'Cli\MyPowerTools.Cli.exe')
+        Assert-LocalEntry (Join-Path $live 'Shell\MyPowerTools.Shell.Avalonia.exe')
+    }
+    $key = [guid]::NewGuid().ToString('N')
+    $old = Join-Path $parent ('MyPowerTools.previous-' + $key)
+    $saved = Join-Path $recovery $key
+    [void][IO.Directory]::CreateDirectory($saved)
+    Assert-LocalEntry $saved
+    $run = Get-LaunchInfo
+    $record = [ordered]@{key=$key;sourceCommit=$SyncedSource.Commit;sourceUpstream=$SyncedSource.Upstream;run=$run;ota=($null -ne $ota -and $ota.Enabled);prior=$previous}
+    $links = @(Get-StartLinks)
+    foreach ($link in $links) { [IO.File]::Copy($link.FullName,(Join-Path $saved ([IO.Path]::GetFileName($link.FullName)))) }
+    $active = @()
+    if (!$native) {
+        foreach ($p in Get-OwnedProcess $live) {
+            if ($p.ProcessName -in 'AdbForwarder.Service','RemoteNotifications.Service','ScreenEase.Service') {
+                $unit = switch ($p.ProcessName) {
+                    'AdbForwarder.Service' {'adb-forwarder.service'}
+                    'RemoteNotifications.Service' {'remote-notifications.service'}
+                    'ScreenEase.Service' {'screenease.service'}
+                }
+                $active += $unit
+            }
+        }
+    }
+    # Preserve the legacy CLI and MCP paths for existing local invocations.
+    foreach ($alias in @(@('mpt.exe','Cli\MyPowerTools.Cli.exe'),@('mpt.exe','TransferMcpCLI\MyPowerTools.Cli.exe'),@('mpt-transfer-mcp.exe','TransferMcp\Server\MyPowerTools.TransferMcp.exe'))) {
+        $dest = Join-Path $Staged $alias[1]
+        $dir = [IO.Path]::GetDirectoryName($dest)
+        [void][IO.Directory]::CreateDirectory($dir)
+        Assert-LocalEntry $dir
+        if (Test-Path -LiteralPath $dest) {Assert-LocalEntry $dest}
+        [IO.File]::Copy((Join-Path $Staged $alias[0]),$dest,$true)
+        $receipt.files[$alias[1]] = $receipt.files[$alias[0]]
+    }
+    $receipt.appSubdir = '.'
+    Save-Receipt $manifest $receipt
+    Save-Receipt (Join-Path $saved 'transaction.json') $record
+    Backup-Profile (Join-Path $saved 'profile')
+    $moved = $false
+    $installed = $false
+    $pausedOta = $false
+    $hadSettings = Test-Path -LiteralPath (Join-Path $data 'settings\desktop.settings.json')
+    try {
+        if ($record.ota) {
+            try { $ota.Enabled = $false; $pausedOta = $true }
+            catch { Write-Warning 'The legacy OTA check could not be paused. Its script stays with the inactive installation.' }
+        }
+        Write-Host "Verified Release $($receipt.sourceCommit). Recovery $saved. Restoring units $($active -join ',')"
+        Stop-Installed $native
+        Move-InstallTree $live $old
+        $moved = $true
+        Move-InstallTree $Staged $live
+        $installed = $true
+        if (!$native) { Set-InitialUnits $active }
+        Start-Checked $true $active
+        if ($run.manager -or $run.runner) { Set-LaunchInfo @{manager=$null;runner=('"'+$live+'\mpt-core.exe"')} }
+        foreach ($link in $links) {
+            $link.TargetPath = $app
+            $link.WorkingDirectory = $live
+            $link.Arguments = '--data-root "' + $data + '"'
+            $link.IconLocation = $app + ',0'
+            $link.WindowStyle = 1
+            $link.Save()
+        }
+        $record.ota = $pausedOta
+        Save-Receipt $journal $record
+        Write-Host "Release activated. Prior installation $old"
+    } catch {
+        $failure = $_
+        Write-Warning "Activation failed: $($failure.Exception.Message). Restoring installation."
+        if ($installed) {
+            Stop-Installed $true
+            Move-InstallTree $live (Join-Path $parent ('MyPowerTools.retired-' + $key))
+        }
+        if ($moved) { Move-InstallTree $old $live }
+        if (!$native -and !$hadSettings -and $installed) {
+            $file = Join-Path $data 'settings\desktop.settings.json'
+            if (Test-Path -LiteralPath $file) { [IO.File]::Move($file,(Join-Path $saved 'failed-desktop.settings.json')) }
+        }
+        Set-LaunchInfo $run
+        Restore-Links $saved
+        if ($pausedOta) { $ota.Enabled = $true }
+        Start-Checked $native
+        throw $failure
+    }
+} finally { $lease.Dispose() }

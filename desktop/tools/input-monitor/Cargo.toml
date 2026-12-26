@@ -1,0 +1,42 @@
+[package]
+name = "mpt-input-monitor"
+version = "0.1.3"
+edition = "2024"
+description = "MyPowerTools Input Monitor backend and native CPUI dashboard"
+
+[features]
+default = ["backend"]
+backend = [
+    "dep:anyhow",
+    "dep:chrono",
+    "dep:rusqlite",
+    "dep:serde",
+    "dep:serde_json",
+    "dep:tokio",
+    "dep:tokio-util",
+]
+ui = [
+    "dep:cpui",
+    "dep:serde_json",
+]
+
+[dependencies]
+anyhow = { version = "1", optional = true }
+chrono = { version = "0.4", features = ["serde"], optional = true }
+cpui = { version = "=0.4.3", optional = true }
+rusqlite = { version = "0.37", features = ["bundled"], optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"], optional = true }
+tokio-util = { version = "0.7", optional = true }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+
+[[test]]
+name = "backend_parity"
+required-features = ["backend"]
+
+[[test]]
+name = "ui_logic"
+required-features = ["ui"]

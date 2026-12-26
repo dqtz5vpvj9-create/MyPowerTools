@@ -1,0 +1,16 @@
+[package]
+name = "mpt-ime-manager"
+version = "0.1.0"
+edition = "2024"
+description = "MyPowerTools Windows input method manager backend and CPUI surface"
+
+[features]
+default = ["backend"]
+backend = ["dep:anyhow", "dep:serde"]
+ui = ["dep:cpui"]
+
+[dependencies]
+anyhow = { version = "1", optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = "1"
+cpui = { version = "=0.4.3", optional = true }

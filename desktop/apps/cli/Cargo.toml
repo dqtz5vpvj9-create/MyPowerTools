@@ -1,0 +1,28 @@
+[package]
+name = "mpt-cli"
+version = "0.1.0"
+edition = "2024"
+description = "Cross-platform command-line interface for MyPowerTools."
+
+[lib]
+name = "mpt_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mpt"
+path = "src/main.rs"
+
+[dependencies]
+mpt-storage = { path = "../../crates/storage" }
+fs2 = "0.4"
+anyhow = "1"
+mpt-protocol = { path = "../../crates/protocol" }
+prost-types = "0.14"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tonic = { version = "0.14", features = ["transport"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+mpt-core = {path = "../core"}

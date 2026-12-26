@@ -1,0 +1,9 @@
+[package]
+name = "mpt-activity"
+version = "0.1.0"
+edition = "2024"
+description = "Notification center, log viewer, activity history, and runtime diagnostics pages for MyPowerTools."
+
+[dependencies]
+cpui = "=0.4.3"
+serde_json = "1"

@@ -23,7 +23,10 @@ service ServiceManager {
   rpc Start(UnitOpRequest) returns (UnitSnapshot);
   // Deactivates a unit (graceful within stop_timeout, then forceful).
   rpc Stop(UnitOpRequest) returns (UnitSnapshot);
-  // Stops then starts a unit, producing a new PID.
+  // Stops then starts a unit.
+  // For external process units, this produces a new PID and increments generation.
+  // For embedded task units (pid = 0), this stops/cancels the current task and starts
+  // a new in-process task with pid still 0 and an incremented generation.
   rpc Restart(UnitOpRequest) returns (UnitSnapshot);
   // Reloads unit manifests from the deploy root and reconciles state.
   rpc Reload(ReloadRequest) returns (ReloadResponse);
@@ -31,8 +34,12 @@ service ServiceManager {
   rpc TailLogs(TailLogsRequest) returns (stream LogEntry);
   // Streams unit state-change events from a monotonic cursor (server streaming).
   rpc SubscribeUnitEvents(SubscribeUnitEventsRequest) returns (stream UnitEvent);
-  // Requests a graceful ServiceManager shutdown. Units are NOT stopped (they outlive the manager);
-  // the manager detaches and exits so a new instance can re-adopt still-running units.
+  // Requests a graceful ServiceManager shutdown.
+  // External process units are NOT stopped (they outlive the manager): the manager
+  // detaches and exits so a new instance can re-adopt still-running units.
+  // Embedded task units (pid = 0) execute in-process and cannot outlive the manager,
+  // so they are cooperatively stopped/cancelled within stop_timeout before exit and
+  // are not re-adopted.
   rpc Shutdown(ShutdownRequest) returns (ShutdownResponse);
 }
 
@@ -88,11 +95,26 @@ message SubscribeUnitEventsRequest {
 }
 
 // A point-in-time view of a unit's runtime state.
+//
+// External process units report their OS process id in `pid` when running.
+// Embedded task units execute inside the ServiceManager/host process and always
+// report `pid = 0`; callers must use `generation` (not `pid`) to distinguish
+// successive task instances across restarts.
+//
+// Restart semantics:
+// - External process units stop then start a new OS process (new `pid`, `generation` increments).
+// - Embedded task units stop/cancel and restart in-process (`pid` stays `0`, `generation` increments).
+//
+// Shutdown semantics:
+// - External process units outlive ServiceManager shutdown and are detached for re-adoption.
+// - Embedded task units cannot outlive the manager and are cooperatively stopped before exit.
 message UnitSnapshot {
   string unit_id = 1;
   string tool_id = 2;
   string display_name = 3;
   UnitState state = 4;
+  // OS process id for external process units when running; always 0 for embedded
+  // task units (or when an external unit is not running).
   int32 pid = 5;
   google.protobuf.Timestamp started_at = 6;
   google.protobuf.Duration uptime = 7;
@@ -105,6 +127,13 @@ message UnitSnapshot {
   int32 exit_code = 14;
   // Last emitted event sequence, for cursor reconciliation.
   uint64 event_seq = 15;
+  // Execution model for this unit (e.g. "process" for detached OS child processes,
+  // "embedded" for in-process tasks with pid = 0). Empty means unspecified/legacy process.
+  string execution_mode = 16;
+  // Monotonic lifecycle generation counter for this unit instance. Incremented on
+  // each start/restart so embedded task units (where pid is always 0) and external
+  // process units can be distinguished across instance transitions.
+  uint64 generation = 17;
 }
 
 message UnitReadiness {

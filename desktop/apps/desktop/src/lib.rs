@@ -1,0 +1,429 @@
+//! MyPowerTools desktop app. All owned views share one CPUI context. No runtime
+//! loading of tool assemblies, user-supplied binaries or web front ends.
+mod activation;
+mod client;
+mod external;
+mod shortcut_actions;
+mod update;
+mod pages;
+#[cfg(windows)] mod rest;
+use activation::{Options,Route};
+use anyhow::{Result,Context};
+use clap::Parser;
+use cpui::{App,AppControl,Ui,Window};
+use pages::{Intent,Pages};
+use serde_json::{Value,json};
+use std::{collections::{HashMap,VecDeque},path::PathBuf,sync::{Arc,OnceLock,mpsc},time::Duration};
+use tokio::sync::mpsc as async_queue;
+
+#[derive(Clone)]
+struct Bus { send:mpsc::Sender<Message>, waker:Arc<OnceLock<cpui::Waker>> }
+impl Bus{
+    fn send(&self,msg:Message){
+        if self.send.send(msg).is_ok()&&let Some(waker)=self.waker.get(){waker.wake()}
+    }
+}
+#[derive(Clone)]
+struct Action{
+    route:String,
+    command:String,
+    args:Value,
+    serial:u64,
+}
+enum Message{
+    Activate(Route),
+    Close,
+    Offline(String),
+    Snapshot(Value),
+    Log(Value),
+    Event(u64,String,String,Value),
+    Shortcut(Value),
+    Reply(Action,Result<Value>),
+}
+
+fn merge(dst:&mut Value,src:Value){
+    if let Some(target)=dst.as_object_mut()&&let Value::Object(map)=src{target.extend(map);}
+}
+fn set_favorites(s:&mut Value){
+    let favorites=s["favorites"].take();
+    if let Some(tools)=s["tools"].as_array_mut(){
+        for t in tools{
+            t["favorite"]=json!(favorites.as_array().is_some_and(|a|a.contains(&t["id"])));
+        }
+    }
+    s["favorites"]=favorites;
+}
+
+struct Desktop {
+    shell:mpt_workspace::Workspace,
+    pages:Pages,
+    current:Route,
+    previous:Route,
+    data:Value,
+    local:HashMap<String,Value>,
+    recent:VecDeque<String>,
+    pending:HashMap<String,u64>,
+    serial:u64,
+    rx:mpsc::Receiver<Message>,
+    tx:async_queue::Sender<Action>,
+    bus:Bus,
+    start:Option<(PathBuf,async_queue::Receiver<Action>,tokio::runtime::Handle)>,
+    connected:bool,
+    closing:bool,
+    focus:bool,
+    event_seq:u64,
+    #[cfg(windows)] rest:rest::Rest,
+}
+
+impl Desktop {
+    fn new(route:Route,tx:async_queue::Sender<Action>)->Self{
+        let (send,rx)=mpsc::channel();
+        #[cfg(windows)] let prompt=rest::matches_route(&route);
+        #[cfg(windows)] let route=if prompt{Route::new("home","")}else{route};
+        #[cfg(windows)] let mut rest=rest::Rest::default();
+        #[cfg(windows)] {rest.only=prompt;rest.requested=prompt;}
+        let bus=Bus{send,waker:Arc::new(OnceLock::new())};
+        Self{#[cfg(windows)] rest,shell:Default::default(),pages:Default::default(),current:route,previous:Route::new("home",""),
+            data:json!({"connected":false,"_busy":false,"theme":"system","logs":[],"moduleSettings":{}}),
+            local:HashMap::new(),recent:VecDeque::new(),pending:HashMap::new(),serial:0,
+            rx,tx,bus,start:None,connected:false,closing:false,focus:false,event_seq:0}
+    }
+    fn key(&self)->&str{&self.current.id}
+    fn tool(&self,key:&str)->Option<&Value>{
+        self.data["tools"].as_array()?.iter().find(|t|t["id"]==key)
+    }
+    fn is_tool(&self,key:&str)->bool{
+        self.tool(key).is_some_and(|t|t["enabled"]==true)
+    }
+    fn error(&mut self,text:impl Into<String>){
+        self.data["_error"]=json!(text.into());
+    }
+    fn send(&mut self,command:&str,args:Value){
+        let key=self.current.id.clone();
+        if !self.connected&&command!="refresh"{return}
+        self.serial+=1;
+        let serial=self.serial;
+        let action=Action{route:key.clone(),command:command.to_owned(),args,serial};
+        if self.tx.try_send(action).is_err(){self.error("操作队列已满，稍后可重试");return}
+        if !matches!(command,"opened"|"favorite"|"refresh"|"cancel"){
+            self.pending.insert(key.clone(),serial);
+            if let Some(tool)=self.local.get_mut(&key){
+                tool["_busy"]=json!(true);
+                tool["_error"]=json!("");
+            }
+        }
+        self.error("");
+    }
+
+    fn navigate(&mut self,mut route:Route){
+        if !route.valid(){self.error("无效的工具入口");return}
+        if route.id=="palette"&&self.key()!="palette"{self.previous=self.current.clone();}
+        if let Some(tool)=self.tool(&route.id){
+            if tool["enabled"]==false{
+                self.current=Route::new("modules","");
+                self.error("工具已关闭，可在模块管理中启用");
+                return
+            }
+            if route.page.is_empty(){route.page=tool["primary"].as_str().unwrap_or_default().to_owned();}
+        }
+        self.error("");
+        self.current=route;
+        self.open_current();
+        if let Some(waker)=self.bus.waker.get(){waker.wake();}
+    }
+
+    fn open_current(&mut self){
+        let key=self.current.id.clone();
+        if !self.connected{return}
+        #[cfg(windows)]
+        if key=="ddns"{
+            self.local.entry(key.clone()).or_insert_with(||json!({}));
+            if !self.pending.contains_key(&key){self.send("ddns.status",json!({}));}
+            return
+        }
+        if !self.is_tool(&key){return}
+        self.recent.retain(|id|id!=&key);
+        self.recent.push_front(key.clone());
+        // Retain a few recent forms, but release image buffers and drafts of
+        // older tools. All long-running work belongs to the other process.
+        while self.recent.len()>4 {
+            if let Some(id)=self.recent.pop_back(){
+                self.pages.unload(&id);
+                self.local.remove(&id);
+                self.pending.remove(&id);
+            }
+        }
+        let state=self.local.entry(key.clone()).or_insert_with(||json!({"_busy":false,"_error":""}));
+        state["_route"]=json!(self.current.page);
+        self.send("opened",json!({"id":key}));
+        if self.pending.contains_key(&key){return}
+        if key=="remote-notifications"&&!self.current.uri.is_empty(){
+            let uri=std::mem::take(&mut self.current.uri);
+            self.send("remote-notifications.activate",json!({"activationUri":uri}));
+        }else if key=="xbrd"&&self.current.page=="panel"{
+            self.current.page="sources".into();
+            self.send("xbrd.open.panel",json!({}));
+        }else if key.starts_with("custom."){
+            if let Some(t)=self.tool(&key){self.send("web.open",json!({"url":t["routes"][0]["source"]}));}
+        }else if let Some(command)=pages::first_read(&key){
+            self.send(command,json!({}));
+        }
+    }
+
+    fn intent(&mut self,(mut name,mut args):Intent){
+        if name=="navigate"{
+            self.navigate(Route::from_event(&args));
+            return
+        }
+        if name=="palette" {
+            if self.key()=="palette"{self.navigate(self.previous.clone());}
+            else{self.navigate(Route::new("palette",""))}
+            return
+        }
+        if name=="close"{
+            self.navigate(self.previous.clone());
+            return
+        }
+        if self.key()=="adb-forwarder"&&matches!(name.as_str(),"state"|"refresh"|"getSettings"|"updateSettings"){
+            name=format!("adb-forwarder.{name}");
+        }
+        if name=="favorite"{
+            let id=args["id"].as_str().unwrap_or_default();
+            let was=self.tool(id).is_some_and(|t|t["favorite"]==true);
+            args["favorite"]=json!(!was);
+        }
+        if name=="logs.export"{
+            let text=self.data["logs"].as_array().into_iter().flatten().map(|r|{
+                format!("{} [{}] {}  {}\n",r["time"].as_str().unwrap_or_default(),r["level"].as_str().unwrap_or_default(),
+                   r["module"].as_str().unwrap_or_default(),r["message"].as_str().unwrap_or_default())
+            }).collect::<String>();
+            args["text"]=json!(text);
+        }
+        if let Some(c)=self.data["commands"].as_array().and_then(|a|a.iter().find(|c|c["id"]==name))
+            && c["execution"]["type"]=="navigation" && name!="xbrd.open.panel" {
+            self.navigate(Route::from_event(&c["execution"]));
+            return
+        }
+        self.send(&name,args);
+    }
+
+    fn finish(&mut self,a:Action,result:Result<Value>){
+        #[cfg(windows)] if a.route==rest::REPLY{self.rest_reply(a,result);return;}
+        let key=&a.route;
+        let current=self.key()==key;
+        let background=matches!(a.command.as_str(),"opened"|"favorite"|"cancel");
+        if !background&&self.pending.get(key)!=Some(&a.serial){return}
+        if !background{self.pending.remove(key);}
+        let tool=self.is_tool(key)||key=="ddns";
+        let error=result.as_ref().err().map(|e|format!("{e:#}")).unwrap_or_default();
+        if current&&!error.is_empty(){self.error(&error);}
+        let value=result.unwrap_or(Value::Null);
+        match a.command.as_str(){
+            "favorite"|"opened"|"theme"|"shortcuts.apply"=>{
+                if value.is_object(){merge(&mut self.data,value);set_favorites(&mut self.data);}
+            }
+            "settings.load"|"settings.save"=>{
+                if let Some(id)=value["id"].as_str(){
+                    let id=id.to_string();self.data["moduleSettings"][id]=value;
+                }
+            }
+            "ota.check"|"ota.apply"=>{if value.is_object(){self.data["ota"]=value;}}
+            "web.open"|"xbrd.open.panel"|"cancel"=>{}
+            _ if tool=>{
+                if let Some(v)=self.local.get_mut(key){
+                    let event=v.get_mut("_event").map(Value::take);
+                    if value.is_object(){*v=value;}
+                    else if !value.is_null(){*v=json!({"data":value});}
+                    if let Some(event)=event{v["_event"]=event;}
+                    v["_command"]=json!(a.command);
+                    v["_error"]=json!(error);
+                    v["_revision"]=json!(a.serial);
+                }
+            }
+            _=>{if current{self.data["_result"]=value;}}
+        }
+        if !background{
+            if let Some(v)=self.local.get_mut(key){
+                v["_busy"]=json!(false);
+                if current{v["_route"]=json!(self.current.page);}
+            }
+            if current{self.data["_command"]=json!(a.command);}
+        }
+    }
+
+    fn receive(&mut self,msg:Message){
+        match msg{
+            Message::Activate(route)=>{
+                #[cfg(windows)] {
+                    if rest::matches_route(&route){self.request_rest();return;}
+                    self.rest.only=false;
+                }
+                self.navigate(route);self.focus=true;
+            }
+            Message::Close=>self.closing=true,
+            Message::Offline(error)=>{
+                self.connected=false;
+                #[cfg(windows)] if !error.is_empty(){if self.rest.only{self.closing=true;}self.rest=Default::default();}
+                self.data["connected"]=json!(false);
+                self.pending.clear();
+                for state in self.local.values_mut(){state["_busy"]=json!(false);}
+                self.error(error);
+            }
+            Message::Snapshot(snapshot)=>{
+                let first=!self.connected;
+                let registry=snapshot.get("tools").is_some();
+                merge(&mut self.data,snapshot);
+                self.connected=true;
+                if registry{
+                    set_favorites(&mut self.data);
+                    let retired:Vec<_>=self.local.keys().filter(|key|key.as_str()!="ddns"&&!self.is_tool(key)).cloned().collect();
+                    for id in retired{self.local.remove(&id);self.pending.remove(&id);self.pages.unload(&id);}
+                    if !pages::BUILTINS.contains(&self.key())&&!self.is_tool(self.key()){
+                        self.current=Route::new("tools","");
+                        self.error("工具不可用或已停用");
+                        return
+                    }
+                }
+                if first{
+                    self.error("");self.open_current();
+                    #[cfg(windows)] if self.rest.requested{self.request_rest();}
+                }
+            }
+            Message::Reply(a,result)=>self.finish(a,result),
+            Message::Log(line)=>{
+                let mut dropped=false;
+                if let Some(logs)=self.data["logs"].as_array_mut(){
+                    if logs.last().is_some_and(|r|r["id"]==line["id"]&&r["time"]==line["time"]){return}
+                    if logs.len()>=500{logs.remove(0);dropped=true;}
+                    logs.push(line);
+                }
+                if dropped{self.data["logsDropped"]=json!(self.data["logsDropped"].as_u64().unwrap_or(0)+1);}
+            }
+            Message::Event(seq,source,kind,payload)=>{
+                // The core may restart with a new event counter while this window is still live.
+                self.event_seq = self.event_seq.saturating_add(1).max(seq);
+                let seq = self.event_seq;
+                #[cfg(windows)]
+                if kind.starts_with("desktop.rest."){self.rest.apply(&kind,&payload);return}
+                let owner=mpt_catalog::find(&source).map(|t|t.id.as_str()).unwrap_or(&source);
+                if let Some(v)=self.local.get_mut(owner){
+                    v["_event"]=json!({"seq":seq,"type":kind,"payload":payload});
+                }
+            }
+            Message::Shortcut(v)=>{
+                if let Some(id) = v["id"].as_str()
+                    && let Some(intent) = shortcut_actions::resolve(id,&self.data)
+                {
+                    self.intent(intent);
+                    self.focus=true;
+                }
+            }
+        }
+    }
+}
+
+impl Desktop{
+    fn draw(&mut self,ui:&mut Ui<'_>){
+        let key=self.current.id.clone();
+        self.data["_route"]=json!(key);
+        self.data["_busy"]=json!(self.pending.contains_key(&key));
+        let mut event=None;
+        let mut action=None;
+        let route=&self.current;
+        let pages=&mut self.pages;
+        let shell=&mut self.shell;
+        let data=&self.data;
+        #[cfg(windows)]
+        if key == "input-monitor" {
+            let state = self.local.entry(key.clone()).or_insert_with(||json!({}));
+            if state["_externalRestWindow"] != true { state["_externalRestWindow"] = json!(true); }
+        }
+        let tool=self.local.get(&key).unwrap_or(&Value::Null);
+        ui.column().fill().children(|ui|{
+            if let Some(error)=data["_error"].as_str().filter(|s|!s.is_empty()){
+                ui.row().w_fill().items_center().p(8).gap(10).children(|ui|{
+                    ui.text(error).text_sm().truncate();
+                    ui.spacer();
+                    if ui.button(if self.connected{"关闭提示"}else{"重新连接"}).outline().clicked(){
+                        action=Some((if self.connected{"dismiss"}else{"refresh"}.to_owned(),json!({})));
+                    }
+                });
+            }
+            event=shell.show(ui,&key,data,|ui|{
+                if data["connected"]!=true {
+                    ui.column().fill().center().gap(10).children(|ui|{
+                        ui.spinner().size(18);
+                        ui.text("正在连接本机核心").muted();
+                        if ui.button("重新连接").outline().clicked(){action=Some(("refresh".into(),json!({})))}
+                    });
+                    return
+                }
+                action=pages.render(ui,route,data,tool);
+            });
+        });
+        if let Some((name,args))=event.or(action){
+            if name=="dismiss"{self.error("");}else{self.intent((name,args));}
+        }
+    }
+}
+
+impl App for Desktop{
+    fn ui(&mut self,ui:&mut Ui<'_>){
+        #[cfg(windows)] if self.rest_ui(ui){return;}
+        match self.data["theme"].as_str(){
+            Some("light")=>ui.with_theme(mpt_workspace::light_theme(),|ui|self.draw(ui)),
+            Some("dark")=>ui.with_theme(mpt_workspace::dark_theme(),|ui|self.draw(ui)),
+            _=>self.draw(ui),
+        }
+    }
+    #[cfg(windows)]
+    fn close_requested(&mut self, window:Window)->bool{
+        self.rest_close(window);
+        true
+    }
+    fn update(&mut self,app:&mut AppControl<'_>){
+        let _=self.bus.waker.set(app.waker());
+        if let Some((root,rx,handle))=self.start.take(){
+            handle.spawn(client::drive(root,rx,self.bus.clone()));
+        }
+        for i in 0..128 {
+            let Ok(message)=self.rx.try_recv()else{break};
+            self.receive(message);
+            if i==127{app.waker().wake();}
+        }
+        #[cfg(windows)] self.rest.sync(app);
+        if app.windows().is_empty()||self.closing{
+            app.quit();
+        }else if std::mem::take(&mut self.focus){
+            app.show_window(Window::MAIN);
+            app.focus_window(Window::MAIN);
+        }
+    }
+}
+
+pub fn run()->Result<()>{
+    let options=Options::parse();
+    let route=options.route()?;
+    let root=match options.data_root{Some(root)=>root,None=>mpt_catalog::data_root()?};
+    let (tx,requests)=async_queue::channel(48);
+    let mut desktop=Desktop::new(route.clone(),tx);
+    let Some(_instance)=activation::Instance::acquire(&root,&route,desktop.bus.clone())? else{return Ok(())};
+    let runtime=tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all()
+        .thread_name("desktop-io").build().context("无法初始化桌面通信")?;
+    desktop.start=Some((root,requests,runtime.handle().clone()));
+    let title=if std::env::var_os("MPT_RUST_DEV").is_some(){"MyPowerTools Dev"}else{"MyPowerTools"};
+    let settings=cpui::Options::new(title).size(1180,760).min_size(760,520)
+        .themes(mpt_workspace::light_theme(),mpt_workspace::dark_theme());
+    #[cfg(windows)] let settings=settings.visible(!desktop.rest.only);
+    let result=cpui::run(settings,desktop).map_err(|e|anyhow::anyhow!("{e}"));
+    runtime.shutdown_timeout(Duration::from_millis(250));
+    result
+}
+
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod workbench_tests;
+
+#[cfg(test)]
+mod live_snapshot_tests;

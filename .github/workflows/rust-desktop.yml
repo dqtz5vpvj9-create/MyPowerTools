@@ -1,0 +1,78 @@
+name: Rust desktop
+
+on:
+  push:
+    branches: ["rust/**"]
+    paths: ["desktop/**", "proto/**", "tools/**", ".github/workflows/rust-desktop.yml", "scripts/Start-MyPowerTools-Dev.ps1"]
+  pull_request:
+    paths: ["desktop/**", "proto/**", "tools/**", ".github/workflows/rust-desktop.yml", "scripts/Start-MyPowerTools-Dev.ps1"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-desktop-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  desktop:
+    name: Native ${{ matrix.platform }}
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            platform: win-x64
+          - os: macos-15
+            platform: macos-arm64
+            arch: arm64
+          - os: macos-15-intel
+            platform: macos-x64
+            arch: x64
+    runs-on: ${{ matrix.os }}
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+      CARGO_TERM_COLOR: always
+    defaults:
+      run:
+        working-directory: desktop
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          submodules: false
+      - name: Check out pinned tool manifests
+        uses: ./.github/actions/checkout-submodules
+        with:
+          token: ${{ secrets.MPT_SUBMODULE_PAT }}
+          exclude: |
+            external/haidian
+            external/NotifyApp
+      - name: Check native compiler
+        run: rustc -vV
+      - name: Build Rust desktop programs
+        run: cargo build --locked --workspace --bins --features mpt-screenshot/capture-bin
+      - name: Verify Windows staging in an isolated directory
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          ./packaging/windows/test-staging-paths.ps1
+          ./packaging/windows/stage-windows-release.ps1 -BinaryDir ./target/debug -OutputDir (Join-Path $env:RUNNER_TEMP 'staged-mpt') -Version '2.0.0' -Channel local -SkipManifest
+      - name: Verify macOS application and installer bundles
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          MPT_ARCH: ${{ matrix.arch }}
+        run: |
+          set -eu
+          bash packaging/macos/tests/staging-safety.sh
+          bash packaging/macos/build-bundle.sh --arch "$MPT_ARCH" --profile debug --version 2.0.0 --bin-dir "$PWD/target/debug" --output-root "$RUNNER_TEMP/apps"
+          bash packaging/macos/build-installer-bundle.sh --arch "$MPT_ARCH" --profile debug --version 2.0.0 --bin-dir "$PWD/target/debug" --output-root "$RUNNER_TEMP/installers"
+      - name: Run all native tests including CPUI offscreen tests
+        if: ${{ !cancelled() }}
+        run: cargo test --workspace --locked --all-targets --all-features --no-fail-fast

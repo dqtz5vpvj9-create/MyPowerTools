@@ -1,0 +1,28 @@
+[package]
+name = "mpt-updater"
+version = "0.1.0"
+edition = "2024"
+description = "Cross-platform MyPowerTools packaging, OTA update engine, and Windows installer UI"
+license = "MIT"
+
+[lib]
+name = "mpt_updater"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mpt-updater"
+path = "src/main.rs"
+
+[dependencies]
+base64 = "0.22"
+cpui = "=0.4.3"
+ed25519-dalek = "2"
+hex = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+tempfile = "3"

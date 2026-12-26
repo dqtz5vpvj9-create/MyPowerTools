@@ -1,0 +1,9 @@
+[package]
+name = "mpt-palette"
+version = "0.1.0"
+edition = "2024"
+description = "Keyboard-first command palette overlay and shortcut configuration center for MyPowerTools, built with pure CPUI."
+
+[dependencies]
+cpui = "=0.4.3"
+serde_json = "1"

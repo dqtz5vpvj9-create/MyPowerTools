@@ -1,0 +1,7 @@
+/target/
+/.build/
+**/*.pdb
+!**/src/bin/
+!**/src/bin/*.rs
+!**/src/state/
+!**/src/state/*.rs

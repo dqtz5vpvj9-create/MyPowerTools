@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Hardened-runtime entitlements for the native Rust MyPowerTools macOS bundles.
+
+  The legacy .NET bundles required com.apple.security.cs.allow-jit,
+  com.apple.security.cs.allow-unsigned-executable-memory, and
+  com.apple.security.cs.disable-library-validation for CoreCLR and self-extracted
+  native libraries. Pure Rust binaries (including CPUI, mpt-capture, and
+  WKWebView hosts, since WebKit runs JS JIT out-of-process in Apple's XPC
+  service) need none of those relaxations. Screen Recording and Accessibility
+  for mpt-capture are user-granted TCC permissions, not entitlements.
+-->
+<plist version="1.0">
+<dict/>
+</plist>

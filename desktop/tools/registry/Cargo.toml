@@ -1,0 +1,30 @@
+[package]
+name = "mpt-tools"
+version.workspace = true
+edition.workspace = true
+[dependencies]
+mpt-adb-forwarder = { path = "../adb-forwarder" }
+mpt-remote-commands = { path = "../remote-commands" }
+mpt-remote-notifications = { path = "../remote-notifications" }
+mpt-remote-tool-gateway = { path = "../remote-tool-gateway" }
+mpt-screenease = { path = "../screenease" }
+mpt-transfer = { path = "../transfer" }
+mpt-doubao-agent = { path = "../doubao-agent" }
+mpt-paste-image = { path = "../paste-image" }
+mpt-screenshot = { path = "../screenshot" }
+mpt-smartbird-thermostat = { path = "../smartbird-thermostat" }
+
+serde_json.workspace = true
+mpt-catalog.workspace = true
+anyhow.workspace = true
+tokio-util.workspace = true
+tokio.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+mpt-input-monitor = { path = "../input-monitor" }
+mpt-ime-manager = { path = "../ime-manager" }
+mpt-nssm-manager = { path = "../nssm-manager" }
+mpt-xbrd = { path = "../xbrd" }
+mpt-audio-relay = { path = "../audio-relay" }
+mpt-local-lag-cleaner = { path = "../local-lag-cleaner" }
+mpt-ddns = { path = "../ddns" }

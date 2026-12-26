@@ -1,0 +1,9 @@
+[package]
+name = "mpt-system"
+version = "0.1.0"
+edition = "2024"
+description = "System, settings, modules, services, packages, and permissions management pages for MyPowerTools."
+
+[dependencies]
+cpui = "=0.4.3"
+serde_json = "1"

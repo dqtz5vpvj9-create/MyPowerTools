@@ -287,6 +287,8 @@ message RuntimeDiagnostics {
   repeated RuntimeHotkeyDiagnostics hotkeys = 18;
   HistoryBufferStats command_history_buffer = 19;
   HistoryBufferStats notification_history_buffer = 20;
+  // One sample for the resident host. Embedded units share this process.
+  RuntimeResourceSample core_resources = 21;
 }
 
 // Per-process rolling history statistics. Byte charges estimate retained managed
@@ -348,6 +350,16 @@ message RuntimeHotkeyDiagnostics {
   string message = 7;
   bool is_default = 8;
   string default_gesture = 9;
+}
+
+// A missing metric means the platform did not provide it. The Windows
+// commit charge and Apple physical footprint retain distinct meanings.
+message RuntimeResourceSample {
+  uint32 pid = 1;
+  optional uint64 private_bytes = 2;
+  optional uint64 resident_bytes = 3;
+  optional uint64 cpu_time_us = 4;
+  optional uint64 physical_footprint_bytes = 5;
 }
 
 message RuntimeProcessDiagnostics {

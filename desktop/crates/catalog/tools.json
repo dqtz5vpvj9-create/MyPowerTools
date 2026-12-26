@@ -1,0 +1,163 @@
+[
+  {
+    "id": "adb-forwarder",
+    "title": "ADB 端口转发",
+    "mac": true,
+    "manifest": "tools/adb-forwarder/current-integration/modules/adb-forwarder/ui/tool.json",
+    "units": [
+      "adb-forwarder.service"
+    ],
+    "category": "设备与网络",
+    "description": "把 USB 设备转发到本机或局域网，管理 ADB 连接。"
+  },
+  {
+    "id": "audio-relay",
+    "title": "AudioRelay 音频",
+    "mac": false,
+    "manifest": "tools/audio-relay/sdk-tool/tool.json",
+    "units": [],
+    "category": "设备与网络",
+    "description": "启动 AudioRelay，在电脑与手机间共享声音和麦克风。"
+  },
+  {
+    "id": "doubao-agent",
+    "title": "豆包电脑助手",
+    "mac": true,
+    "manifest": "tools/doubao-computer-use/current-integration/modules/doubao-agent/ui/tool.json",
+    "units": [
+      "doubao-agent.controller.service"
+    ],
+    "category": "自动化",
+    "description": "连接豆包助手，确认并管理本机操作任务。"
+  },
+  {
+    "id": "file-transfer",
+    "title": "文件互传",
+    "mac": true,
+    "manifest": "tools/file-transfer/package/ui/tool.json",
+    "units": [
+      "file-transfer.service"
+    ],
+    "category": "文件",
+    "description": "通过 Tailscale 直传文件，或使用网盘中转。"
+  },
+  {
+    "id": "ime-manager",
+    "title": "输入法管理",
+    "mac": false,
+    "manifest": "tools/ime-manager/sdk-tool/tool.json",
+    "units": [],
+    "category": "系统",
+    "description": "切换默认输入法，调整顺序和按键映射。"
+  },
+  {
+    "id": "input-monitor",
+    "title": "输入监控",
+    "mac": false,
+    "manifest": "tools/input-monitor/current-integration/modules/input-monitor/ui/tool.json",
+    "units": [
+      "input-monitor.service"
+    ],
+    "category": "健康",
+    "description": "查看本机输入活动统计，安排休息提醒。"
+  },
+  {
+    "id": "local-lag-cleaner",
+    "title": "本机卡顿专清",
+    "mac": false,
+    "manifest": "tools/local-lag-cleaner/sdk-tool/tool.json",
+    "units": [],
+    "category": "系统",
+    "description": "分析卡顿原因，预览和回滚清理方案。"
+  },
+  {
+    "id": "nssm-manager",
+    "title": "NSSM 服务管理",
+    "mac": false,
+    "manifest": "tools/nssm-manager/sdk-tool/tool.json",
+    "units": [],
+    "category": "系统",
+    "description": "安装、配置和管理 Windows 服务包装器。"
+  },
+  {
+    "id": "paste-image",
+    "title": "粘贴图片",
+    "mac": true,
+    "manifest": "tools/paste-image/current-integration/modules/paste-image/ui/tool.json",
+    "units": [],
+    "category": "文件",
+    "description": "上传剪贴板图片，将远端路径粘贴到当前窗口。"
+  },
+  {
+    "id": "remote-commands",
+    "title": "远程命令",
+    "mac": true,
+    "manifest": "tools/remote-commands/current-integration/modules/android-tools-suite/modules/remote-commands/ui/tool.json",
+    "units": [],
+    "category": "自动化",
+    "description": "通过 SSH 运行命令模板，查看输出和历史记录。"
+  },
+  {
+    "id": "remote-notifications",
+    "title": "远程通知",
+    "mac": true,
+    "manifest": "tools/remote-notifications/current-integration/modules/android-tools-suite/modules/notifications/ui/tool.json",
+    "units": [
+      "remote-notifications.service"
+    ],
+    "category": "通信",
+    "description": "接收已签名的远程消息，按会话查找和阅读通知。"
+  },
+  {
+    "id": "remote-tool-gateway",
+    "title": "远程工具访问",
+    "mac": true,
+    "manifest": "tools/remote-tool-gateway/package/ui/tool.json",
+    "units": [
+      "remote-tool-gateway.service"
+    ],
+    "category": "设备与网络",
+    "description": "授权手机调用指定工具，逐项确认敏感操作。"
+  },
+  {
+    "id": "screenease",
+    "title": "ScreenEase 显示器",
+    "mac": true,
+    "manifest": "tools/screenease/current-integration/modules/screenease/ui/tool.json",
+    "units": [
+      "screenease.service"
+    ],
+    "category": "健康",
+    "description": "调节屏幕亮度和色温，设置护眼方案与休息提醒。"
+  },
+  {
+    "id": "screenshot",
+    "title": "截图",
+    "mac": true,
+    "manifest": "tools/screenshot/current-integration/modules/screenshot/ui/tool.json",
+    "units": [],
+    "category": "文件",
+    "description": "截取屏幕、添加标注或批量压缩图片。"
+  },
+  {
+    "id": "smartbird-thermostat",
+    "title": "SmartBird 温控",
+    "mac": true,
+    "manifest": "tools/smartbird-thermostat/current-integration/modules/smartbird-thermostat/ui/tool.json",
+    "units": [],
+    "category": "设备与网络",
+    "description": "查看温度曲线、露点保护、散热状态和能耗。"
+  },
+  {
+    "id": "xbrd",
+    "title": "XBRD 屏幕",
+    "mac": false,
+    "manifest": "tools/xbrd/current-integration/modules/xbrd/ui/tool.json",
+    "units": [
+      "xbrd.mem.service",
+      "xbrd.codex-quota.service"
+    ],
+    "category": "设备与网络",
+    "description": "打开圆屏面板，检查信息源及两个采集服务。"
+  }
+]

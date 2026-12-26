@@ -1,0 +1,22 @@
+[package]
+name = "mpt-xbrd"
+version = "0.1.0"
+edition = "2024"
+description = "XBRD Mem and Codex quota service units, publisher client, and CPUI page for MyPowerTools"
+
+[features]
+default = ["backend"]
+backend = ["dep:reqwest","dep:tokio","dep:tokio-util","dep:serde","dep:anyhow"]
+ui = ["dep:cpui"]
+
+[dependencies]
+anyhow = {version="1",optional=true}
+cpui = { version = "0.4.3", optional = true }
+reqwest = { optional=true, version = "0.12", default-features = false, features = ["rustls-tls"] }
+serde = { optional=true, version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { optional=true, version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
+tokio-util = { optional=true, version = "0.7", features = ["rt"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }

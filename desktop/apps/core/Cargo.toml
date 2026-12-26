@@ -1,0 +1,43 @@
+[package]
+name = "mpt-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+mpt-transfer = { path = "../../tools/transfer" }
+mpt-remote-notifications = { path = "../../tools/remote-notifications" }
+mpt-remote-tool-gateway = {path="../../tools/remote-tool-gateway"}
+mpt-transfer-cloud = {path="../../tools/transfer-cloud"}
+mpt-storage = { path="../../crates/storage" }
+sha2="0.10"
+prost="0.14"
+parking_lot="0.12"
+mpt-supervisor = { path = "../../crates/supervisor" }
+mpt-protocol.workspace = true
+mpt-catalog.workspace = true
+mpt-tools = { path = "../../tools/registry" }
+tokio.workspace = true
+tokio-stream.workspace = true
+tokio-util.workspace = true
+serde_json.workspace = true
+serde.workspace = true
+tonic.workspace = true
+prost-types.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+futures-util.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+async-stream = "0.3"
+clap = {version="4",features=["derive"]}
+fs2 = "0.4"
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+mpt-windows={path="../../crates/windows"}
+mpt-input-monitor = { path = "../../tools/input-monitor" }
+[target.'cfg(target_os="macos")'.dependencies]
+mpt-macos={path="../../crates/macos", features=["tokio-runtime"]}

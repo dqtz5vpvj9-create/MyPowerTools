@@ -1,0 +1,18 @@
+[package]
+name = "mpt-remote-tool-gateway"
+version = "0.1.0"
+edition = "2024"
+description = "MyPowerTools Remote Tool Gateway (Tailscale-only HTTP/1.1 control server, grants, confirmations, audit, and CPUI page)"
+license = "MIT OR Apache-2.0"
+
+[features]
+default = ["backend"]
+backend = ["dep:anyhow", "dep:tokio", "dep:tokio-util"]
+ui = ["dep:cpui"]
+
+[dependencies]
+serde_json = "1"
+anyhow = { version = "1", optional = true }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "fs"], optional = true }
+tokio-util = { version = "0.7", optional = true }
+cpui = { version = "=0.4.3", optional = true }

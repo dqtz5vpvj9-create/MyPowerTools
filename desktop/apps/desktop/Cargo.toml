@@ -1,0 +1,59 @@
+[package]
+name = "mpt-desktop"
+version.workspace = true
+edition.workspace = true
+default-run = "MyPowerTools"
+
+[[bin]]
+name = "MyPowerTools"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+dirs.workspace = true
+serde.workspace = true
+cpui.workspace = true
+mpt-protocol.workspace = true
+mpt-catalog.workspace = true
+mpt-ui = { path="../../crates/ui" }
+mpt-workspace = { path="../../crates/workspace" }
+mpt-activity = { path="../../crates/activity" }
+mpt-system = { path="../../crates/system" }
+mpt-palette = { path="../../crates/palette" }
+tokio.workspace = true
+tokio-util.workspace = true
+tonic.workspace = true
+serde_json.workspace = true
+prost-types.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+fs2 = "0.4"
+url = "2"
+clap = {version="4",features=["derive"]}
+mpt-adb-forwarder = { path="../../tools/adb-forwarder", default-features=false, features=["ui"] }
+mpt-remote-commands = { path="../../tools/remote-commands", default-features=false, features=["ui"] }
+mpt-remote-notifications = { path="../../tools/remote-notifications", default-features=false, features=["ui"] }
+mpt-remote-tool-gateway = { path="../../tools/remote-tool-gateway", default-features=false, features=["ui"] }
+mpt-screenease = { path="../../tools/screenease", default-features=false, features=["ui"] }
+mpt-transfer-ui = { path="../../tools/transfer-ui", default-features=false, features=["ui"] }
+
+mpt-doubao-agent = { path="../../tools/doubao-agent", default-features=false, features=["ui"] }
+mpt-paste-image = { path="../../tools/paste-image", default-features=false, features=["ui"] }
+mpt-screenshot = { path="../../tools/screenshot", default-features=false, features=["ui"] }
+mpt-smartbird-thermostat = { path="../../tools/smartbird-thermostat", default-features=false, features=["ui"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = {version="0.61", features=["Win32_Foundation","Win32_UI_Shell","Win32_UI_WindowsAndMessaging"]}
+mpt-windows = { path="../../crates/windows" }
+mpt-input-monitor = { path="../../tools/input-monitor", default-features=false, features=["ui"] }
+mpt-ime-manager = { path="../../tools/ime-manager", default-features=false, features=["ui"] }
+mpt-nssm-manager = { path="../../tools/nssm-manager", default-features=false, features=["ui"] }
+mpt-xbrd = { path="../../tools/xbrd", default-features=false, features=["ui"] }
+
+mpt-audio-relay = { path="../../tools/audio-relay", default-features=false, features=["ui"] }
+mpt-local-lag-cleaner = { path="../../tools/local-lag-cleaner", default-features=false, features=["ui"] }
+
+[dev-dependencies]
+mpt-core = { path="../core" }
+tempfile.workspace = true
+png = "0.18"

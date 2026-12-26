@@ -1,0 +1,19 @@
+[package]
+name = "mpt-transfer-ui"
+version = "0.1.0"
+edition = "2024"
+description = "CPUI 0.4.3 desktop interface for MyPowerTools file transfer, assistant, cloud accounts, OpenList, and WebDrop flows."
+
+[features]
+default = ["ui"]
+ui = ["dep:cpui"]
+
+[dependencies]
+cpui = { version = "=0.4.3", optional = true }
+serde_json = "1"
+
+[dev-dependencies]
+mpt-transfer = { path = "../transfer" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+tokio-util = "0.7"
+url = "2"

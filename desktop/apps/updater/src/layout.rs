@@ -1,0 +1,374 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{Result, UpdaterError};
+use crate::path_guard::{is_symlink_entry, normalize_relative_path, resolve_inside_root};
+use crate::version::OtaVersion;
+
+pub const REPOSITORY: &str = "dqtz5vpvj9-create/MyPowerTools";
+pub const PRODUCT_NAME: &str = "MyPowerTools";
+pub const WINDOWS_X64: &str = "win-x64";
+pub const OSX_ARM64: &str = "osx-arm64";
+pub const OSX_X64: &str = "osx-x64";
+pub const LINUX_X64: &str = "linux-x64";
+
+/// Exact root executable layout for the Rust-native Windows release.
+/// Zero .NET runtime binaries or managed assemblies are permitted.
+pub const WINDOWS_RUST_EXECUTABLES: &[&str] = &[
+    "MyPowerTools.exe",
+    "mpt-core.exe",
+    "mpt.exe",
+    "mpt-broker.exe",
+    "mpt-remap.exe",
+    "mpt-transfer-mcp.exe",
+    "mpt-web.exe",
+    "mpt-updater.exe",
+];
+
+/// Optional Windows executables staged only when present in the build output.
+pub const WINDOWS_OPTIONAL_RUST_EXECUTABLES: &[&str] = &["mpt-capture.exe"];
+
+/// Pointer file written at `install_root` for Rust-only version-pinned dev layouts.
+pub const ACTIVE_VERSION_POINTER_FILE: &str = "active-version.json";
+
+/// Prefix for version-pinned application subdirectories (for example `app-0.1.0`).
+pub const VERSION_PINNED_SUBDIR_PREFIX: &str = "app-";
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ActiveVersionPointer {
+    #[serde(default)]
+    app_subdir: String,
+    #[serde(default)]
+    version: Option<String>,
+}
+
+/// Resolves the active version-pinned app subdirectory under `install_root`, if any.
+///
+/// Checks `active-version.json` first (validating the relative path stays strictly inside
+/// `install_root` and traverses no symlinks), then falls back to the highest valid
+/// `app-<major>.<minor>.<patch>` child directory containing at least one file.
+pub fn resolve_version_pinned_subdir(install_root: &Path) -> Option<(Option<String>, PathBuf)> {
+    if !install_root.is_dir() || is_symlink_entry(install_root) {
+        return None;
+    }
+
+    let pointer_path = install_root.join(ACTIVE_VERSION_POINTER_FILE);
+    if pointer_path.is_file()
+        && !is_symlink_entry(&pointer_path)
+        && let Ok(bytes) = fs::read(&pointer_path)
+        && let Ok(pointer) = serde_json::from_slice::<ActiveVersionPointer>(&bytes)
+        && let Ok(rel) = normalize_relative_path(pointer.app_subdir.trim())
+        && let Ok(candidate) = resolve_inside_root(install_root, &rel)
+        && candidate.is_dir()
+        && !is_symlink_entry(&candidate)
+    {
+        let version = pointer
+            .version
+            .map(|v| v.trim().to_owned())
+            .filter(|v| OtaVersion::is_valid(v))
+            .or_else(|| version_from_subdir_name(&rel));
+        return Some((version, candidate));
+    }
+
+    let mut best: Option<(OtaVersion, PathBuf)> = None;
+    let entries = fs::read_dir(install_root).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if is_symlink_entry(&path) || !path.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(ver_text) = name.strip_prefix(VERSION_PINNED_SUBDIR_PREFIX) else {
+            continue;
+        };
+        let Ok(ver) = ver_text.parse::<OtaVersion>() else {
+            continue;
+        };
+        match &best {
+            Some((current, _)) if ver <= *current => {}
+            _ => best = Some((ver, path)),
+        }
+    }
+
+    best.map(|(ver, path)| (Some(ver.to_string()), path))
+}
+
+fn version_from_subdir_name(rel: &str) -> Option<String> {
+    let leaf = rel.rsplit('/').next().unwrap_or(rel);
+    let ver = leaf.strip_prefix(VERSION_PINNED_SUBDIR_PREFIX)?;
+    OtaVersion::is_valid(ver).then(|| ver.to_owned())
+}
+
+/// Relative marker paths identifying a legacy .NET Windows installation.
+pub const WINDOWS_LEGACY_DOTNET_MARKERS: &[&str] = &[
+    "Shell/MyPowerTools.Shell.Avalonia.exe",
+    "Runner/MyPowerTools.Runner.exe",
+    "Cli/MyPowerTools.Cli.exe",
+    "ServiceManager/MyPowerTools.ServiceManager.exe",
+    "Broker/MyPowerTools.ElevatedBroker.exe",
+    "Runtime/dotnet",
+];
+
+/// How a MyPowerTools installation receives its core update.
+/// `Web` exists only for `win-x64`, matching `OtaFeedLayout.cs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DistributionMode {
+    #[default]
+    Full,
+    Web,
+}
+
+impl DistributionMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Web => "web",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "full" => Ok(Self::Full),
+            "web" => Ok(Self::Web),
+            other => Err(UpdaterError::InvalidArgument(format!(
+                "unsupported distribution mode '{other}', expected 'full' or 'web'"
+            ))),
+        }
+    }
+}
+
+/// Returns the normalized runtime identifier for the running binary.
+pub fn current_runtime_identifier() -> &'static str {
+    runtime_identifier_for(std::env::consts::OS, std::env::consts::ARCH)
+}
+
+/// Maps Rust `std::env::consts::{OS, ARCH}` names to .NET-compatible RID spelling.
+pub fn runtime_identifier_for(os: &str, arch: &str) -> &'static str {
+    match (os, arch) {
+        ("windows", "x86_64") => WINDOWS_X64,
+        ("windows", "aarch64") => "win-arm64",
+        ("windows", "x86") => "win-x86",
+        ("macos", "aarch64") => OSX_ARM64,
+        ("macos", "x86_64") => OSX_X64,
+        ("linux", "x86_64") => LINUX_X64,
+        ("linux", "aarch64") => "linux-arm64",
+        _ => "unknown",
+    }
+}
+
+pub fn normalize_rid(runtime_identifier: &str) -> Result<String> {
+    let rid = runtime_identifier.trim().to_ascii_lowercase();
+    if rid.is_empty() {
+        return Err(UpdaterError::InvalidArgument(
+            "a runtime identifier is required".to_owned(),
+        ));
+    }
+    Ok(rid)
+}
+
+pub fn validate_channel(channel: &str) -> Result<String> {
+    let ch = channel.trim().to_ascii_lowercase();
+    if ch.is_empty() {
+        return Err(UpdaterError::InvalidArgument(
+            "a channel name is required".to_owned(),
+        ));
+    }
+    if !ch
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(UpdaterError::InvalidArgument(format!(
+            "invalid channel name '{channel}'"
+        )));
+    }
+    Ok(ch)
+}
+
+fn product_infix(runtime_identifier: &str, mode: DistributionMode) -> Result<String> {
+    let rid = normalize_rid(runtime_identifier)?;
+    if mode == DistributionMode::Web {
+        require_web_is_windows(&rid)?;
+        return Ok(format!("core-{rid}"));
+    }
+    Ok(rid)
+}
+
+fn require_web_is_windows(rid: &str) -> Result<()> {
+    if rid != WINDOWS_X64 {
+        return Err(UpdaterError::InvalidArgument(format!(
+            "the Web distribution is published for {WINDOWS_X64} only, not {rid}"
+        )));
+    }
+    Ok(())
+}
+
+/// Full package archive name, e.g. `MyPowerTools-win-x64.zip` or `MyPowerTools-core-win-x64.zip`.
+pub fn full_package_asset(runtime_identifier: &str, mode: DistributionMode) -> Result<String> {
+    Ok(format!(
+        "MyPowerTools-{}.zip",
+        product_infix(runtime_identifier, mode)?
+    ))
+}
+
+/// File manifest asset name matching the full package archive.
+pub fn file_manifest_asset(runtime_identifier: &str, mode: DistributionMode) -> Result<String> {
+    Ok(format!(
+        "MyPowerTools-{}.manifest.json",
+        product_infix(runtime_identifier, mode)?
+    ))
+}
+
+/// Signed channel feed asset name. `win-x64` keeps legacy unsuffixed names;
+/// other platforms append `-<rid>`.
+pub fn channel_feed_asset(
+    channel: &str,
+    runtime_identifier: &str,
+    mode: DistributionMode,
+) -> Result<String> {
+    let ch = validate_channel(channel)?;
+    let rid = normalize_rid(runtime_identifier)?;
+    if rid == WINDOWS_X64 {
+        return Ok(if mode == DistributionMode::Web {
+            format!("channel-{ch}-web.json")
+        } else {
+            format!("channel-{ch}.json")
+        });
+    }
+    if mode == DistributionMode::Web {
+        require_web_is_windows(&rid)?;
+    }
+    Ok(format!("channel-{ch}-{rid}.json"))
+}
+
+/// Detached Ed25519 signature asset name accompanying a channel feed.
+pub fn channel_signature_asset(
+    channel: &str,
+    runtime_identifier: &str,
+    mode: DistributionMode,
+) -> Result<String> {
+    Ok(format!(
+        "{}.sig",
+        channel_feed_asset(channel, runtime_identifier, mode)?
+    ))
+}
+
+/// Whether file-level delta packages are published for `runtime_identifier`.
+/// macOS ships signed full `.app` bundles only.
+pub fn supports_delta_packages(runtime_identifier: &str) -> Result<bool> {
+    let rid = normalize_rid(runtime_identifier)?;
+    Ok(!rid.starts_with("osx-"))
+}
+
+/// GitHub releases latest download URL for the `stable` channel feed.
+pub fn stable_feed_url(runtime_identifier: &str, mode: DistributionMode) -> Result<String> {
+    let asset = channel_feed_asset("stable", runtime_identifier, mode)?;
+    Ok(format!(
+        "https://github.com/{REPOSITORY}/releases/latest/download/{asset}"
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matches_legacy_feed_asset_names() {
+        assert_eq!(
+            full_package_asset(WINDOWS_X64, DistributionMode::Full).unwrap(),
+            "MyPowerTools-win-x64.zip"
+        );
+        assert_eq!(
+            full_package_asset(WINDOWS_X64, DistributionMode::Web).unwrap(),
+            "MyPowerTools-core-win-x64.zip"
+        );
+        assert_eq!(
+            file_manifest_asset(OSX_ARM64, DistributionMode::Full).unwrap(),
+            "MyPowerTools-osx-arm64.manifest.json"
+        );
+        assert_eq!(
+            channel_feed_asset("stable", WINDOWS_X64, DistributionMode::Full).unwrap(),
+            "channel-stable.json"
+        );
+        assert_eq!(
+            channel_feed_asset("stable", WINDOWS_X64, DistributionMode::Web).unwrap(),
+            "channel-stable-web.json"
+        );
+        assert_eq!(
+            channel_feed_asset("nightly", OSX_X64, DistributionMode::Full).unwrap(),
+            "channel-nightly-osx-x64.json"
+        );
+        assert_eq!(
+            channel_signature_asset("stable", "WIN-X64", DistributionMode::Full).unwrap(),
+            "channel-stable.json.sig"
+        );
+        assert_eq!(
+            channel_signature_asset("stable", "OSX-ARM64", DistributionMode::Full).unwrap(),
+            "channel-stable-osx-arm64.json.sig"
+        );
+    }
+
+    #[test]
+    fn rejects_web_on_non_windows_and_disables_mac_deltas() {
+        assert!(full_package_asset(OSX_ARM64, DistributionMode::Web).is_err());
+        assert!(channel_feed_asset("stable", OSX_ARM64, DistributionMode::Web).is_err());
+        assert!(supports_delta_packages(WINDOWS_X64).unwrap());
+        assert!(!supports_delta_packages(OSX_ARM64).unwrap());
+        assert!(!supports_delta_packages(OSX_X64).unwrap());
+    }
+
+    #[test]
+    fn windows_rust_layout_contains_all_eight_executables() {
+        assert_eq!(WINDOWS_RUST_EXECUTABLES.len(), 8);
+        for name in [
+            "MyPowerTools.exe",
+            "mpt-core.exe",
+            "mpt.exe",
+            "mpt-broker.exe",
+            "mpt-remap.exe",
+            "mpt-transfer-mcp.exe",
+            "mpt-web.exe",
+            "mpt-updater.exe",
+        ] {
+            assert!(WINDOWS_RUST_EXECUTABLES.contains(&name));
+        }
+        assert_eq!(WINDOWS_OPTIONAL_RUST_EXECUTABLES, &["mpt-capture.exe"]);
+    }
+
+    #[test]
+    fn resolves_version_pinned_subdir_and_rejects_traversal() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let app_v1 = dir.path().join("app-1.0.0");
+        let app_v2 = dir.path().join("app-1.2.0");
+        fs::create_dir_all(&app_v1).unwrap();
+        fs::create_dir_all(&app_v2).unwrap();
+
+        // Without pointer, picks the highest valid app-<version>.
+        let (ver, path) = resolve_version_pinned_subdir(dir.path()).expect("found");
+        assert_eq!(ver.as_deref(), Some("1.2.0"));
+        assert_eq!(path, app_v2);
+
+        // Pointer selects an explicit version-pinned subdirectory.
+        fs::write(
+            dir.path().join(ACTIVE_VERSION_POINTER_FILE),
+            r#"{"appSubdir":"app-1.0.0","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        let (ver, path) = resolve_version_pinned_subdir(dir.path()).expect("pointer");
+        assert_eq!(ver.as_deref(), Some("1.0.0"));
+        assert_eq!(path, app_v1);
+
+        // Traversal in pointer is ignored rather than escaping install_root.
+        fs::write(
+            dir.path().join(ACTIVE_VERSION_POINTER_FILE),
+            r#"{"appSubdir":"../outside","version":"9.9.9"}"#,
+        )
+        .unwrap();
+        let (ver, path) = resolve_version_pinned_subdir(dir.path()).expect("fallback");
+        assert_eq!(ver.as_deref(), Some("1.2.0"));
+        assert_eq!(path, app_v2);
+    }
+}
