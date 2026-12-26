@@ -44,8 +44,49 @@ function Assert-InstallPath([string]$Path) {
 function Move-InstallTree([string]$Source, [string]$Destination) {
     Assert-InstallPath $Source
     Assert-InstallPath $Destination
-    if ([IO.Directory]::Exists($Destination) -or [IO.File]::Exists($Destination)) { throw 'Destination must be absent' }
-    [IO.Directory]::Move($Source,$Destination)
+    if ($Source -ne $live -and $Destination -ne $live) { throw 'Expected a live install endpoint' }
+    if ($Destination -ne $live -and (Test-Path -LiteralPath $Destination)) { throw 'Destination must be absent' }
+    # A shell, a terminal or a file watcher may hold the installation root.
+    # Keep that root and the MCP token in place. Transfer only product entries.
+    [void][IO.Directory]::CreateDirectory($Destination)
+    Assert-LocalEntry $Destination
+    $movedItems = [Collections.Generic.List[string]]::new()
+    $items = @('MyPowerTools.exe','mpt.exe','mpt-core.exe','mpt-transfer-mcp.exe','mpt-remap.exe',
+        'mpt-web.exe','mpt-updater.exe','mpt-broker.exe','mpt-capture.exe','Cli','TransferMcpCLI',
+        'TransferMcp\Server','build-provenance.json','dev-update.manifest.json',
+        'ServiceManager','Runner','Shell','InputRemap','Broker','service-units','modules','Runtimes')
+    $items += @(Get-ChildItem -LiteralPath $Source -Directory -Filter 'Shell.bak-*' | Select-Object -ExpandProperty Name)
+    function Move-Component([string]$From, [string]$To, [string]$Name) {
+        $src = [IO.Path]::GetFullPath((Join-Path $From $Name))
+        $dst = [IO.Path]::GetFullPath((Join-Path $To $Name))
+        if (!$src.StartsWith($From+'\') -or !$dst.StartsWith($To+'\')) { throw 'Component path escaped installation' }
+        Assert-LocalEntry ([IO.Path]::GetDirectoryName($src))
+        Assert-LocalEntry $src
+        $folder = [IO.Path]::GetDirectoryName($dst)
+        [void][IO.Directory]::CreateDirectory($folder)
+        Assert-LocalEntry $folder
+        if (Test-Path -LiteralPath $dst) { throw "Component already present: $Name" }
+        if ([IO.Directory]::Exists($src)) { [IO.Directory]::Move($src,$dst) }
+        else { [IO.File]::Move($src,$dst) }
+    }
+    try {
+        foreach ($name in $items) {
+            if (!(Test-Path -LiteralPath (Join-Path $Source $name))) {continue}
+            try { Move-Component $Source $Destination $name }
+            catch {
+                if ($Source -eq $live -and $name -in 'modules','Runtimes','Broker','InputRemap','service-units') {
+                    Write-Warning "Inactive support directory held open: $name"
+                    continue
+                }
+                throw
+            }
+            $movedItems.Add($name)
+        }
+    } catch {
+        $movedItems.Reverse()
+        foreach ($name in $movedItems) {Move-Component $Destination $Source $name}
+        throw
+    }
 }
 function Get-OwnedProcess([string]$Base) {
     Get-Process | Where-Object {
@@ -60,6 +101,12 @@ function Start-Installed([string]$Relative,[string[]]$Arguments=@(),[switch]$Wai
     $psi.UseShellExecute = $false
     $psi.CreateNoWindow = [bool]$Wait
     $psi.Environment['MPT_DATA_ROOT'] = $data
+    if ($Relative -eq 'mpt-transfer-mcp.exe') {
+        $psi.Environment['MPT_MCP_TOKEN_FILE'] = Join-Path $live 'TransferMcp\http.token'
+        $unitConfig = Get-Content -LiteralPath (Join-Path $data 'ServiceManager\units\mpt-transfer-mcp.service.json') -Raw | ConvertFrom-Json
+        $psi.Environment['MPT_MCP_PORT'] = [string]$unitConfig.environment.MPT_MCP_PORT
+        $psi.CreateNoWindow = $true
+    }
     foreach ($key in 'MPT_RUST_DEV','MPT_SHELL_PIPE','MPT_HOSTCONTROL_ENDPOINT','MPT_ENDPOINT_ADDRESS','MPT_SERVICEMANAGER_ENDPOINT','MPT_DEV_HEADLESS_CORE') {
         [void]$psi.Environment.Remove($key)
     }
@@ -74,6 +121,12 @@ function Stop-Installed([bool]$Native) {
     $old = @(Get-OwnedProcess $live)
     $names = @($old | Select-Object -ExpandProperty ProcessName)
     if ($Native) {
+        foreach ($p in $old) {
+            if ($p.Path -eq (Join-Path $live 'mpt-transfer-mcp.exe') -and !$p.HasExited) {
+                $p.Kill()
+                [void]$p.WaitForExit(5000)
+            }
+        }
         foreach ($p in $old) {
             if ($p.Path -eq (Join-Path $live 'MyPowerTools.exe')) {
                 [void]$p.CloseMainWindow()
@@ -107,6 +160,7 @@ function Stop-Installed([bool]$Native) {
         # Process identity and its exact per-user path must both match.
         foreach ($relative in @(
             'ServiceManager\MyPowerTools.ServiceManager.exe',
+            'TransferMcp\Server\MyPowerTools.TransferMcp.exe',
             'service-units\adb-forwarder.service\bin\AdbForwarder.Service.exe',
             'service-units\remote-notifications.service\bin\RemoteNotifications.Service.exe',
             'service-units\screenease.service\bin\ScreenEase.Service.exe',
@@ -315,6 +369,7 @@ try {
     $links = @(Get-StartLinks)
     foreach ($link in $links) { [IO.File]::Copy($link.FullName,(Join-Path $saved ([IO.Path]::GetFileName($link.FullName)))) }
     $active = @()
+    $wasMcp = @(Get-OwnedProcess $live | Where-Object ProcessName -in 'MyPowerTools.TransferMcp','mpt-transfer-mcp').Count -gt 0
     if (!$native) {
         foreach ($p in Get-OwnedProcess $live) {
             if ($p.ProcessName -in 'AdbForwarder.Service','RemoteNotifications.Service','ScreenEase.Service') {
@@ -358,6 +413,9 @@ try {
         $installed = $true
         if (!$native) { Set-InitialUnits $active }
         Start-Checked $true $active
+        if ($wasMcp -and (Test-Path -LiteralPath (Join-Path $live 'TransferMcp\http.token'))) {
+            $null = Start-Installed 'mpt-transfer-mcp.exe'
+        }
         if ($run.manager -or $run.runner) { Set-LaunchInfo @{manager=$null;runner=('"'+$live+'\mpt-core.exe"')} }
         foreach ($link in $links) {
             $link.TargetPath = $app
