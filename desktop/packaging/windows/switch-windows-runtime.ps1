@@ -95,18 +95,33 @@ function Stop-Installed([bool]$Native) {
             Start-Installed $shell @('--smoke','--timeout-ms','5000','--quit-runner','--modules',(Join-Path $live 'modules'),'--data-root',$data) -Wait
         }
     }
-    $end = [DateTime]::UtcNow.AddSeconds(12)
+    $end = [DateTime]::UtcNow.AddSeconds(6)
     do {
         $left = @(Get-OwnedProcess $live)
         if (!$left.Count) { return }
         Start-Sleep -Milliseconds 350
     } while ([DateTime]::UtcNow -lt $end)
-    foreach ($p in $left) {
-        # A detached Android worker may outlive Runner. Never touch adb,
-        # elevated helpers, unrelated services, or a user tool/transfer.
-        if ($p.Path -eq (Join-Path $live 'modules\android-tools-suite\windows\x64\MPTAndroidTools.Runtime.exe')) {
-            $p.Kill()
-            [void]$p.WaitForExit(5000)
+    if (!$Native) {
+        # The legacy service manager can acknowledge shutdown and keep
+        # supervising its children. Follow the Dev updater's bounded fallback.
+        # Process identity and its exact per-user path must both match.
+        foreach ($relative in @(
+            'ServiceManager\MyPowerTools.ServiceManager.exe',
+            'service-units\adb-forwarder.service\bin\AdbForwarder.Service.exe',
+            'service-units\remote-notifications.service\bin\RemoteNotifications.Service.exe',
+            'service-units\screenease.service\bin\ScreenEase.Service.exe',
+            'modules\android-tools-suite\windows\x64\MPTAndroidTools.Runtime.exe'
+        )) {
+            $expectedPath = Join-Path $live $relative
+            foreach ($p in $old) {
+                if ($p.HasExited -or $p.Path -ne $expectedPath) { continue }
+                $current = Get-Process -Id $p.Id -ErrorAction SilentlyContinue
+                if ($current -and $current.SessionId -eq $session -and $current.Path -eq $expectedPath -and
+                    $current.StartTime -eq $p.StartTime -and !$p.HasExited) {
+                    try { $p.Kill(); [void]$p.WaitForExit(5000) }
+                    catch { if (!$p.HasExited) { throw } }
+                }
+            }
         }
     }
     $left = @(Get-OwnedProcess $live)
