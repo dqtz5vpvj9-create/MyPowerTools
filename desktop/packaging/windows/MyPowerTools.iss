@@ -359,7 +359,7 @@ begin
     LegacyDetected := HasLegacyLayout(OldInstallDir);
     if LegacyDetected then begin
       LegacyBackupPath := OldInstallDir + '.__legacy_backup__.' +
-        GetDateTimeString('yyyymmddhhnnss', '', '');
+        GetDateTimeString('yyyymmddhhnnss', #0, #0);
       Log('Legacy .NET installation detected; moving aside to ' + LegacyBackupPath);
       if not RenameFile(OldInstallDir, LegacyBackupPath) then
         RaiseException('无法备份旧版 .NET 安装目录：' + OldInstallDir);
