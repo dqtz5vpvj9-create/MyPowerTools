@@ -161,6 +161,10 @@ function Stop-Installed([bool]$Native) {
         foreach ($relative in @(
             'ServiceManager\MyPowerTools.ServiceManager.exe',
             'TransferMcp\Server\MyPowerTools.TransferMcp.exe',
+            'service-units\doubao-agent.controller.service\bin\DoubaoAgent.Controller.Service.exe',
+            'service-units\xbrd.codex-quota.service\bin\Xbrd.CodexQuota.Service.exe',
+            'service-units\xbrd.mem.service\bin\Xbrd.Mem.Service.exe',
+            'service-units\ddns.service\bin\Ddns.Service.exe',
             'service-units\adb-forwarder.service\bin\AdbForwarder.Service.exe',
             'service-units\remote-notifications.service\bin\RemoteNotifications.Service.exe',
             'service-units\screenease.service\bin\ScreenEase.Service.exe',
