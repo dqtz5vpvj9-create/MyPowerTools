@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.1.0
+
+- 新增主窗口位置、尺寸与最大化状态记忆（`state/window-placement.json`），支持多屏断开自动回落可见工作区，首次打开默认居中。
+- 全面恢复各工具被过度限制或移除的正常功能：
+  - **输入监控**：移除打开数据库时的破坏性历史清洗 SQL；恢复默认自动采集、`privacyMode` 与 `launchAtLogin` 自由切换，以及关闭隐私模式下的真实按键、点击坐标与前台窗口标题统计。
+  - **Windows UAC 提权链路**：恢复 `mpt-broker`、`nssm-manager`、`adb-forwarder`、`local-lag-cleaner`、`ime-manager` 的标准 UAC（`runas`）提权与同级平铺目录查找；恢复本机卡顿专清的一键修复与管理员文件占用归因、NSSM 自定义服务账号密码、ADB PortProxy 规则写入与 SSH 路径解析、以及 `Win + Space -> Shift` 改键开关与管理。
+  - **文件互传 / 远程工具网关 / 远程通知 / 远程命令 / 豆包电脑助手 / SmartBird / XBRD / 截图 / 粘贴图片 / ScreenEase / AudioRelay / DDNS**：恢复旧版 Windows 凭据库兼容读取、启动自动接收与断网重连、手机确认指令端到端执行与二维码配对、Windows Toast 自动注册与 macOS 通知授权弹窗、SmartBird Windows 凭据库保存与自定义端口、XBRD 实时配额与自动刷新、截图随主程序自启、粘贴图片桌面通知与覆盖保存，并去除各处强制确认弹窗与输出篡改。
+  - **核心宿主**：恢复历史命令成功摘要、快捷键直接触发、兼容旧版 `ServiceManager` 自启配置与旧路径自启动覆盖。
+- 全面清理桌面壳层、全部 16 个工具页面与更新器中的开发/架构/防御性“黑话”，统一替换为通俗易懂的日常中文文案。
+
 ## 2.0.0
 
 - MyPowerTools 桌面端与常驻后台服务全面迁移至原生 Rust + CPUI 实现，彻底移除 .NET 运行时依赖，显著降低静默内存与 CPU 占用。

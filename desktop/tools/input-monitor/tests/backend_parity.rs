@@ -475,20 +475,29 @@ fn mixed_batch_rollback_and_corrupt_recovery_and_settings_recovery() {
 }
 
 #[test]
-fn privacy_mode_strips_raw_text_and_key_codes_and_window_titles() {
+fn privacy_mode_toggle_preserves_full_data_when_off_and_redacts_when_on() {
     let fixture = TempFixture::new("privacy");
     let host = InputMonitorHost::open(&fixture.path).unwrap();
     let now = Local::now().fixed_offset();
     let day = day_string(now);
 
+    // Default privacy_mode is false: raw key code, characters, modifiers, click coords, and window title are preserved.
+    assert!(!host.settings().privacy_mode);
+    assert!(host.settings().capture_enabled);
+
     let mut kd = synth_event(InputEventKind::KeyDown, now);
     kd.key_code = Some(65);
-    kd.characters = Some("secret-char".to_string());
+    kd.characters = Some("a".to_string());
+    kd.modifiers = 3;
+    let mut click = synth_event(InputEventKind::LeftClick, now);
+    click.x = Some(320.0);
+    click.y = Some(240.0);
     host.ingest_record(kd);
+    host.ingest_record(click);
     host.ingest_session(FrontAppSession {
         bundle_id: "code.exe".to_string(),
         app_name: "VS Code".to_string(),
-        window_title: Some("private-document.txt".to_string()),
+        window_title: Some("main.rs - MyPowerTools".to_string()),
         start: now - chrono::Duration::seconds(10),
         end: Some(now),
         category: AppCategory::Development,
@@ -497,20 +506,34 @@ fn privacy_mode_strips_raw_text_and_key_codes_and_window_titles() {
 
     let heat = host.repository().key_heat(&day, 30).unwrap();
     assert_eq!(heat.len(), 1);
-    assert_eq!(heat[0].label, key_buckets::LETTER);
+    assert_eq!(heat[0].label, "a");
 
-    let (raw_chars, raw_code): (Option<String>, Option<i64>) = host
+    let (raw_chars, raw_code, raw_mods): (Option<String>, Option<i64>, i64) = host
         .database()
         .run(|conn| {
             Ok(conn.query_row(
-                "SELECT characters, key_code FROM events LIMIT 1;",
+                "SELECT characters, key_code, modifiers FROM events WHERE kind = 'keyDown' LIMIT 1;",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(raw_chars.as_deref(), Some("a"));
+    assert_eq!(raw_code, Some(65));
+    assert_eq!(raw_mods, 3);
+
+    let (click_x, click_y): (Option<f64>, Option<f64>) = host
+        .database()
+        .run(|conn| {
+            Ok(conn.query_row(
+                "SELECT x, y FROM events WHERE kind = 'leftClick' LIMIT 1;",
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?)
         })
         .unwrap();
-    assert!(raw_chars.is_none());
-    assert!(raw_code.is_none());
+    assert_eq!(click_x, Some(320.0));
+    assert_eq!(click_y, Some(240.0));
 
     let raw_title: Option<String> = host
         .database()
@@ -518,7 +541,76 @@ fn privacy_mode_strips_raw_text_and_key_codes_and_window_titles() {
             Ok(conn.query_row("SELECT window_title FROM app_usage LIMIT 1;", [], |r| r.get(0))?)
         })
         .unwrap();
-    assert!(raw_title.is_none());
+    assert_eq!(raw_title.as_deref(), Some("main.rs - MyPowerTools"));
+
+    // Enable privacy_mode: subsequent keystrokes and window titles are redacted into buckets / NULL.
+    host.apply_settings_patch(&json!({ "values": { "privacyMode": true } }))
+        .unwrap();
+    assert!(host.settings().privacy_mode);
+
+    let mut private_kd = synth_event(InputEventKind::KeyDown, now + chrono::Duration::seconds(2));
+    private_kd.key_code = Some(66);
+    private_kd.characters = Some("secret-char".to_string());
+    private_kd.modifiers = 5;
+    let mut private_click = synth_event(InputEventKind::LeftClick, now + chrono::Duration::seconds(3));
+    private_click.x = Some(800.0);
+    private_click.y = Some(600.0);
+    host.ingest_record(private_kd);
+    host.ingest_record(private_click);
+    host.ingest_session(FrontAppSession {
+        bundle_id: "notepad.exe".to_string(),
+        app_name: "Notepad".to_string(),
+        window_title: Some("private-document.txt".to_string()),
+        start: now + chrono::Duration::seconds(1),
+        end: Some(now + chrono::Duration::seconds(15)),
+        category: AppCategory::Other,
+    });
+    host.flush_and_drain().unwrap();
+
+    let (p_chars, p_code, p_bucket, p_mods): (Option<String>, Option<i64>, Option<String>, i64) = host
+        .database()
+        .run(|conn| {
+            Ok(conn.query_row(
+                "SELECT characters, key_code, key_bucket, modifiers FROM events WHERE kind = 'keyDown' ORDER BY id DESC LIMIT 1;",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )?)
+        })
+        .unwrap();
+    assert!(p_chars.is_none());
+    assert!(p_code.is_none());
+    assert_eq!(p_bucket.as_deref(), Some(key_buckets::LETTER));
+    assert_eq!(p_mods, 0);
+
+    let (p_x, p_y): (Option<f64>, Option<f64>) = host
+        .database()
+        .run(|conn| {
+            Ok(conn.query_row(
+                "SELECT x, y FROM events WHERE kind = 'leftClick' ORDER BY id DESC LIMIT 1;",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+        .unwrap();
+    assert!(p_x.is_none());
+    assert!(p_y.is_none());
+
+    let p_title: Option<String> = host
+        .database()
+        .run(|conn| {
+            Ok(conn.query_row(
+                "SELECT window_title FROM app_usage ORDER BY id DESC LIMIT 1;",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert!(p_title.is_none());
+
+    let heat_after = host.repository().key_heat(&day, 30).unwrap();
+    let labels: Vec<&str> = heat_after.iter().map(|item| item.label.as_str()).collect();
+    assert!(labels.contains(&"a"));
+    assert!(labels.contains(&key_buckets::LETTER));
 }
 
 #[test]
@@ -574,9 +666,9 @@ async fn execute_commands_validation_and_service_idle_cancel() {
     let fixture = TempFixture::new("execute");
     let root = &fixture.path;
 
-    // Initial snapshot has safe defaults and capture off.
+    // Initial snapshot enables capture by default on real hosts.
     let snap = execute(root, "input-monitor.snapshot", json!({})).await.unwrap();
-    assert_eq!(snap["captureRunning"], false);
+    assert_eq!(snap["captureRunning"], true);
     assert_eq!(snap["fatigue"]["isPaused"], false);
     assert_eq!(snap["fatigue"]["isResting"], false);
 
@@ -605,19 +697,20 @@ async fn execute_commands_validation_and_service_idle_cancel() {
     .unwrap();
     assert_eq!(cat["category"], "office");
 
-    // Capture validation & opt-in (real capture suppressed inside tests).
+    // Capture validation & toggle on real hosts.
     assert!(execute(root, "input-monitor.capture", json!({})).await.is_err());
     let cap = execute(root, "input-monitor.capture", json!({ "running": true }))
         .await
         .unwrap();
     assert_eq!(cap["enabled"], true);
-    assert_eq!(cap["running"], false);
+    assert_eq!(cap["running"], true);
 
     // Disable again before idling service.
     let cap_off = execute(root, "input-monitor.capture", json!({ "running": false }))
         .await
         .unwrap();
     assert_eq!(cap_off["enabled"], false);
+    assert_eq!(cap_off["running"], false);
 
     // Settings get/apply/schema.
     let applied = execute(
@@ -666,30 +759,25 @@ async fn execute_commands_validation_and_service_idle_cancel() {
 }
 
 #[tokio::test]
-async fn privacy_cannot_be_disabled_and_autostart_is_rejected_and_legacy_rows_scrubbed() {
-    let fixture = TempFixture::new("privacy-hardening");
+async fn migration_preserves_existing_history_and_settings_are_user_mutable() {
+    let fixture = TempFixture::new("mutable-settings-and-history");
     let root = &fixture.path;
     let now = Local::now().fixed_offset();
     let day = day_string(now);
 
-    // Pre-seed a legacy database containing raw typed text, key codes, modifiers, coords, and window title.
+    // Pre-seed a database containing existing key codes, typed chars, modifiers, coords, and window title.
     {
         let db = MonitorDatabase::open(&root.join("input-monitor.db")).unwrap();
         let ts = now.timestamp() as f64;
         db.run(|conn| {
             conn.execute(
                 "INSERT INTO events (kind, ts, x, y, key_code, key_bucket, characters, modifiers, scroll_delta, is_auto_repeat)
-                 VALUES ('keyDown', ?1, 100.0, 200.0, 65, NULL, 'secret-typed', 7, 0, 0);",
-                [ts],
-            )?;
-            conn.execute(
-                "INSERT INTO events (kind, ts, x, y, key_code, key_bucket, characters, modifiers, scroll_delta, is_auto_repeat)
-                 VALUES ('flagsChanged', ?1, NULL, NULL, 16, NULL, NULL, 4, 0, 0);",
+                 VALUES ('keyDown', ?1, 100.0, 200.0, 65, NULL, 'a', 7, 0, 0);",
                 [ts],
             )?;
             conn.execute(
                 "INSERT INTO app_usage (bundle_id, app_name, window_title, category, start_ts, end_ts, duration)
-                 VALUES ('code.exe', 'VS Code', 'private-password-notes.txt', 'development', ?1, ?2, 30.0);",
+                 VALUES ('code.exe', 'VS Code', 'project-notes.md', 'development', ?1, ?2, 30.0);",
                 [ts - 30.0, ts],
             )?;
             Ok(())
@@ -697,7 +785,7 @@ async fn privacy_cannot_be_disabled_and_autostart_is_rejected_and_legacy_rows_sc
         .unwrap();
     }
 
-    // Pre-seed unsafe legacy settings attempting to disable privacy and enable autostart.
+    // Pre-seed saved settings with privacyMode=false and launchAtLogin=true.
     fs::write(
         root.join("settings.json"),
         r#"{"privacyMode":false,"launchAtLogin":true,"remindIntervalMinutes":25}"#,
@@ -705,49 +793,46 @@ async fn privacy_cannot_be_disabled_and_autostart_is_rejected_and_legacy_rows_sc
     .unwrap();
 
     let host = mount_headless_host(root).unwrap();
-    assert!(host.settings().privacy_mode);
-    assert!(!host.settings().launch_at_login);
+    assert!(!host.settings().privacy_mode);
+    assert!(host.settings().launch_at_login);
+    assert!(host.settings().capture_enabled);
     assert_eq!(host.settings().remind_interval_minutes, 25.0);
 
-    // Sanitized settings must have been persisted back to disk.
-    let saved_raw = fs::read_to_string(root.join("settings.json")).unwrap();
-    let saved: serde_json::Value = serde_json::from_str(&saved_raw).unwrap();
-    assert_eq!(saved["privacyMode"], true);
-    assert_eq!(saved["launchAtLogin"], false);
-
-    // Legacy sensitive columns must have been scrubbed on migration.
-    let (bad_event_rows, bad_title_rows): (i64, i64) = host
+    // Existing history rows MUST NOT be wiped on database open/migration.
+    let (preserved_char, preserved_code, preserved_mods): (Option<String>, Option<i64>, i64) = host
         .database()
         .run(|conn| {
-            let events: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM events
-                 WHERE key_code IS NOT NULL OR characters IS NOT NULL OR modifiers != 0 OR x IS NOT NULL OR y IS NOT NULL;",
+            Ok(conn.query_row(
+                "SELECT characters, key_code, modifiers FROM events LIMIT 1;",
                 [],
-                |r| r.get(0),
-            )?;
-            let titles: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM app_usage WHERE window_title IS NOT NULL;",
-                [],
-                |r| r.get(0),
-            )?;
-            Ok((events, titles))
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?)
         })
         .unwrap();
-    assert_eq!(bad_event_rows, 0);
-    assert_eq!(bad_title_rows, 0);
+    assert_eq!(preserved_char.as_deref(), Some("a"));
+    assert_eq!(preserved_code, Some(65));
+    assert_eq!(preserved_mods, 7);
+
+    let preserved_title: Option<String> = host
+        .database()
+        .run(|conn| {
+            Ok(conn.query_row("SELECT window_title FROM app_usage LIMIT 1;", [], |r| r.get(0))?)
+        })
+        .unwrap();
+    assert_eq!(preserved_title.as_deref(), Some("project-notes.md"));
 
     let heat = host.repository().key_heat(&day, 30).unwrap();
     assert_eq!(heat.len(), 1);
-    assert_eq!(heat[0].label, key_buckets::OTHER);
+    assert_eq!(heat[0].label, "a");
 
-    // settings.validate must reject privacyMode=false, launchAtLogin=true, invalid ranges, and bad soundName.
+    // settings.validate must still reject invalid ranges, bad soundName, and non-boolean types.
     let validation = execute(
         root,
         "input-monitor.settings.validate",
         json!({
             "values": {
-                "privacyMode": false,
-                "launchAtLogin": true,
+                "privacyMode": "not-a-bool",
+                "launchAtLogin": 123,
                 "remindIntervalMinutes": 2,
                 "restDurationSeconds": 5,
                 "soundVolume": 1.5,
@@ -781,17 +866,19 @@ async fn privacy_cannot_be_disabled_and_autostart_is_rejected_and_legacy_rows_sc
         assert!(fields.contains(&expected), "missing validation error for {expected}");
     }
 
-    // settings.validate accepts a valid patch.
+    // settings.validate accepts privacyMode=false and launchAtLogin=true.
     let ok_validation = execute(
         root,
         "input-monitor.settings.validate",
         json!({
             "values": {
+                "privacyMode": false,
+                "launchAtLogin": true,
                 "remindIntervalMinutes": 30,
                 "restDurationSeconds": 180,
                 "soundVolume": 0.5,
                 "soundName": "Default",
-                "captureEnabled": false
+                "captureEnabled": true
             }
         }),
     )
@@ -800,53 +887,65 @@ async fn privacy_cannot_be_disabled_and_autostart_is_rejected_and_legacy_rows_sc
     assert_eq!(ok_validation["valid"], true);
     assert!(ok_validation["errors"].as_array().unwrap().is_empty());
 
-    // settings.apply must never allow disabling privacyMode or enabling launchAtLogin.
-    let applied = execute(
+    // settings.apply freely toggles privacyMode and launchAtLogin.
+    let applied_on = execute(
+        root,
+        "input-monitor.settings.apply",
+        json!({ "values": { "privacyMode": true, "launchAtLogin": false } }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(applied_on["values"]["privacyMode"], true);
+    assert_eq!(applied_on["values"]["launchAtLogin"], false);
+
+    let applied_off = execute(
         root,
         "input-monitor.settings.apply",
         json!({ "values": { "privacyMode": false, "launchAtLogin": true } }),
     )
     .await
     .unwrap();
-    assert_eq!(applied["values"]["privacyMode"], true);
-    assert!(applied["values"].get("launchAtLogin").is_none());
+    assert_eq!(applied_off["values"]["privacyMode"], false);
+    assert_eq!(applied_off["values"]["launchAtLogin"], true);
 
-    // schema omits launchAtLogin and marks privacyMode readOnly.
+    // schema exposes mutable privacyMode and launchAtLogin.
     let schema = execute(root, "input-monitor.settings.schema", json!({}))
         .await
         .unwrap();
-    assert!(schema["properties"].get("launchAtLogin").is_none());
-    assert_eq!(schema["properties"]["privacyMode"]["readOnly"], true);
+    assert!(schema["properties"].get("launchAtLogin").is_some());
+    assert!(schema["properties"]["privacyMode"].get("readOnly").is_none());
+    assert!(schema["properties"]["privacyMode"].get("const").is_none());
 }
 
 #[test]
-fn direct_repository_writes_strip_content_even_bypassing_host() {
-    let fixture = TempFixture::new("repo-privacy");
+fn repository_persists_full_records_and_privacy_buckets_faithfully() {
+    let fixture = TempFixture::new("repo-storage");
     let db = MonitorDatabase::open(&fixture.path.join("test.db")).unwrap();
     let repo = EventRepository::new(db.clone(), AppCategoryMap::new());
     let now = Local::now().fixed_offset();
     let day = day_string(now);
 
-    let mut kd = synth_event(InputEventKind::KeyDown, now);
-    kd.key_code = Some(0x41);
-    kd.characters = Some("top-secret".to_string());
-    kd.modifiers = 99;
-    kd.x = Some(12.0);
-    kd.y = Some(34.0);
+    let mut kd_full = synth_event(InputEventKind::KeyDown, now);
+    kd_full.key_code = Some(0x41);
+    kd_full.characters = Some("A".to_string());
+    kd_full.modifiers = 2;
 
-    let mut fc = synth_event(InputEventKind::FlagsChanged, now);
-    fc.key_code = Some(0x10);
-    fc.modifiers = 88;
+    let mut kd_vk_only = synth_event(InputEventKind::KeyDown, now);
+    kd_vk_only.key_code = Some(0x0D);
+
+    let mut kd_bucket = synth_event(InputEventKind::KeyDown, now);
+    kd_bucket.key_code = Some(0x42);
+    kd_bucket.key_bucket = Some(key_buckets::LETTER.to_string());
 
     let mut click = synth_event(InputEventKind::LeftClick, now);
     click.x = Some(500.0);
     click.y = Some(600.0);
 
-    repo.insert_events(&[kd, fc, click]).unwrap();
+    repo.insert_events(&[kd_full, kd_vk_only, kd_bucket, click]).unwrap();
     repo.insert_app_session(&FrontAppSession {
         bundle_id: "chrome.exe".to_string(),
         app_name: "Chrome".to_string(),
-        window_title: Some("https://secret.example/token=123".to_string()),
+        window_title: Some("GitHub - Dashboard".to_string()),
         start: now - chrono::Duration::seconds(15),
         end: Some(now),
         category: AppCategory::Browser,
@@ -877,34 +976,39 @@ fn direct_repository_writes_strip_content_even_bypassing_host() {
         })
         .unwrap();
 
-    assert_eq!(rows.len(), 3);
+    assert_eq!(rows.len(), 4);
+    // Full key event retains key_code, characters, and modifiers.
     assert_eq!(rows[0].0, "keyDown");
-    assert!(rows[0].1.is_none());
-    assert_eq!(rows[0].2.as_deref(), Some(key_buckets::LETTER));
-    assert!(rows[0].3.is_none());
-    assert_eq!(rows[0].4, 0);
-    assert!(rows[0].5.is_none() && rows[0].6.is_none());
+    assert_eq!(rows[0].1, Some(0x41));
+    assert!(rows[0].2.is_none());
+    assert_eq!(rows[0].3.as_deref(), Some("A"));
+    assert_eq!(rows[0].4, 2);
 
-    assert_eq!(rows[1].0, "flagsChanged");
-    assert!(rows[1].1.is_none());
-    assert_eq!(rows[1].2.as_deref(), Some(key_buckets::MODIFIER));
-    assert!(rows[1].3.is_none());
-    assert_eq!(rows[1].4, 0);
+    // Key with only VK code retains key_code.
+    assert_eq!(rows[1].1, Some(0x0D));
+    assert!(rows[1].2.is_none() && rows[1].3.is_none());
 
-    assert_eq!(rows[2].0, "leftClick");
-    assert!(rows[2].1.is_none() && rows[2].2.is_none() && rows[2].3.is_none());
-    assert!(rows[2].5.is_none() && rows[2].6.is_none());
+    // Privacy-bucketed key omits raw key_code and stores key_bucket.
+    assert!(rows[2].1.is_none());
+    assert_eq!(rows[2].2.as_deref(), Some(key_buckets::LETTER));
+
+    // Click event preserves coordinates.
+    assert_eq!(rows[3].0, "leftClick");
+    assert_eq!(rows[3].5, Some(500.0));
+    assert_eq!(rows[3].6, Some(600.0));
 
     let title: Option<String> = db
         .run(|conn| {
             Ok(conn.query_row("SELECT window_title FROM app_usage LIMIT 1;", [], |r| r.get(0))?)
         })
         .unwrap();
-    assert!(title.is_none());
+    assert_eq!(title.as_deref(), Some("GitHub - Dashboard"));
 
     let heat = repo.key_heat(&day, 30).unwrap();
-    assert_eq!(heat.len(), 1);
-    assert_eq!(heat[0].label, key_buckets::LETTER);
+    let labels: Vec<&str> = heat.iter().map(|h| h.label.as_str()).collect();
+    assert!(labels.contains(&"A"));
+    assert!(labels.contains(&"key:13"));
+    assert!(labels.contains(&key_buckets::LETTER));
 }
 
 #[tokio::test]
@@ -1007,6 +1111,13 @@ async fn disable_capture_cancels_generation_and_rejects_late_platform_events() {
     let host = mount_headless_host(root).unwrap();
     let mut sub = subscribe(root, 0).unwrap();
 
+    // Disable first (since default capture_enabled is true), then re-enable via command -> emits CaptureStateChanged { enabled: true }.
+    let initial_off = execute(root, "input-monitor.capture", json!({ "running": false }))
+        .await
+        .unwrap();
+    assert_eq!(initial_off["enabled"], false);
+    assert_eq!(initial_off["running"], false);
+
     // Enable capture via command -> emits CaptureStateChanged { enabled: true }.
     let enabled = execute(root, "input-monitor.capture", json!({ "running": true }))
         .await
@@ -1081,14 +1192,13 @@ async fn system_resume_category_removal_and_status_privacy_checks() {
     let root = &fixture.path;
     let host = mount_headless_host(root).unwrap();
 
-    // Status reports privacy & autostart checks and healthy idle state when opt-in is off.
+    // Status reports privacy mode and healthy state on headless host.
     let status = execute(root, "input-monitor.status", json!({}))
         .await
         .unwrap();
     assert_eq!(status["state"], "running");
     let checks = status["checks"].as_array().unwrap();
-    assert!(checks.iter().any(|c| c["id"] == "privacy.enforced" && c["ok"] == true));
-    assert!(checks.iter().any(|c| c["id"] == "autostart.disabled" && c["ok"] == true));
+    assert!(checks.iter().any(|c| c["id"] == "privacy.mode" && c["ok"] == true));
     assert!(checks.iter().any(|c| c["id"] == "capture.running" && c["ok"] == true));
 
     // Category override add & remove via both `remove: true` and `category: null`.

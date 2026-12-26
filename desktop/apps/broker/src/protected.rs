@@ -321,6 +321,11 @@ pub fn is_user_install_broker_under(install_root: &Path, path: &Path) -> bool {
             _ => None,
         })
         .collect();
+    if segments.len() == 1 {
+        let file = &segments[0];
+        return file.eq_ignore_ascii_case(RUST_BROKER_FILE_NAME)
+            || file.eq_ignore_ascii_case(LEGACY_BROKER_FILE_NAME);
+    }
     if segments.len() != 2 && segments.len() != 3 {
         return false;
     }
@@ -460,23 +465,32 @@ pub fn resolve_sibling_broker_executable(host_executable: &Path) -> Result<PathB
     ))
 }
 
-/// Resolves the installed broker executable under `<LOCALAPPDATA>\Programs\MyPowerTools\Broker\`.
+/// Resolves the installed broker executable next to the current host executable or under
+/// `<LOCALAPPDATA>\Programs\MyPowerTools\` / `<LOCALAPPDATA>\Programs\MyPowerTools\Broker\`.
 /// Prefers `mpt-broker.exe` and falls back to `MyPowerTools.ElevatedBroker.exe`.
 pub fn resolve_broker_executable() -> Result<PathBuf, String> {
+    if let Ok(exe) = std::env::current_exe()
+        && let Ok(sibling) = resolve_sibling_broker_executable(&exe)
+    {
+        return Ok(sibling);
+    }
     let local = local_app_data_dir()
         .ok_or_else(|| "Windows LocalAppData directory is unavailable.".to_owned())?;
-    let broker_dir = local.join("Programs").join("MyPowerTools").join("Broker");
-    for name in [RUST_BROKER_FILE_NAME, LEGACY_BROKER_FILE_NAME] {
-        let candidate = broker_dir.join(name);
-        if candidate.is_file() {
-            reject_device_or_ads_path(&candidate)?;
-            ensure_no_reparse_point(&candidate)?;
-            return Ok(normalize_lexical(&candidate));
+    let install_root = local.join("Programs").join("MyPowerTools");
+    let broker_dir = install_root.join("Broker");
+    for dir in [&install_root, &broker_dir] {
+        for name in [RUST_BROKER_FILE_NAME, LEGACY_BROKER_FILE_NAME] {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                reject_device_or_ads_path(&candidate)?;
+                ensure_no_reparse_point(&candidate)?;
+                return Ok(normalize_lexical(&candidate));
+            }
         }
     }
     Err(format!(
         "MyPowerTools elevated broker is not installed under {}.",
-        broker_dir.display()
+        install_root.display()
     ))
 }
 

@@ -910,8 +910,7 @@ impl ElevatedFileHandleDiagnosticClient {
         })
     }
 
-    /// Runs the file-handle diagnostic end-to-end with the current process token using the
-    /// prevalidated fixed Rust broker GUI executable.
+    /// Runs the elevated diagnostic end-to-end via UAC (`runas`) when not already elevated.
     #[cfg(windows)]
     pub fn run_elevated(
         file_type_index: u16,

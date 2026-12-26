@@ -11,7 +11,7 @@
 
 use anyhow::{Result, anyhow};
 use image::codecs::jpeg::JpegEncoder;
-use image::codecs::png::PngEncoder;
+use image::codecs::png::{CompressionType as PngCompressionType, FilterType as PngFilterType, PngEncoder};
 use image::codecs::webp::WebPEncoder;
 use image::imageops::{self, FilterType};
 use image::{ExtendedColorType, ImageEncoder, ImageFormat, ImageReader, RgbImage, RgbaImage};
@@ -165,7 +165,15 @@ pub fn compress_image(
                 .map_err(|e| anyhow!("图片编码失败：{e}"))?;
         }
         "png" => {
-            let encoder = PngEncoder::new(&mut encoded);
+            let compression = if options.quality <= 50 {
+                PngCompressionType::Best
+            } else if options.quality >= 95 {
+                PngCompressionType::Fast
+            } else {
+                PngCompressionType::Best
+            };
+            let encoder =
+                PngEncoder::new_with_quality(&mut encoded, compression, PngFilterType::Adaptive);
             encoder
                 .write_image(
                     final_rgba.as_raw(),

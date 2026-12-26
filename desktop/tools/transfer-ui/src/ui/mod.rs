@@ -236,11 +236,11 @@ impl Page {
             self.active_conversation_key = self.state.assistant.identity.conversation_key.clone();
         }
 
-        // 3. Emit a single safe initial inspect when host starts with `{}`.
+        // 3. Emit initial assistant inspect on first open (both on empty `{}` and after
+        //    host's default `file-transfer.inspect`) so the conversation thread always loads.
         if !self.initial_inspect_sent
             && !self.state.meta.busy
             && !self.state.assistant.loaded
-            && self.state.meta.command.is_empty()
             && self.state.meta.error.is_empty()
         {
             self.initial_inspect_sent = true;
@@ -375,12 +375,6 @@ impl Page {
     pub(crate) fn open_sheet(&mut self, ui: &mut Ui<'_>, sheet: SheetKind) {
         self.sheet = sheet;
         self.clear_sheet_feedback();
-        if sheet != SheetKind::Pair {
-            self.forms.pair_code_input.clear();
-        }
-        if sheet != SheetKind::Link {
-            self.forms.link_code_input.clear();
-        }
         if sheet == SheetKind::WebDrop && self.forms.drop_ttl_text.is_empty() {
             self.forms.drop_ttl_text = "1800".to_owned();
             self.forms.drop_max_downloads_text = "0".to_owned();
@@ -397,15 +391,8 @@ impl Page {
     pub(crate) fn close_sheet(&mut self, ui: &mut Ui<'_>) {
         self.sheet = SheetKind::None;
         self.clear_sheet_feedback();
-        // Scrub credential/code inputs whenever a sheet closes.
-        self.forms.pair_code_input.clear();
-        self.forms.link_code_input.clear();
         self.forms.forward_item = None;
         self.forms.confirm_remove_peer = false;
-        self.state.legacy.last_pair_code = None;
-        self.state.legacy.last_link_code = None;
-        self.state.legacy.last_pair_preview = None;
-        self.state.legacy.last_link_preview = None;
         ui.close_dialog(SHEET_ID);
     }
 
@@ -904,7 +891,7 @@ pub(crate) fn draw_attachment_summary(ui: &mut Ui<'_>, paths: &[String]) -> Opti
         let size_label = std::fs::metadata(path)
             .ok()
             .map(|m| format_size(m.len() as i64))
-            .unwrap_or_else(|| "路径待校验".to_owned());
+            .unwrap_or_else(|| "待确认".to_owned());
         ui.key(("att", idx, path.as_str()), |ui| {
             ui.row()
                 .w_fill()
@@ -964,7 +951,7 @@ pub(crate) fn draw_receive_settings_fields(
     ui.row().w_fill().gap(6).items_end().children(|ui| {
         ui.field("收件 / 下载保存路径").children(|ui| {
             ui.text_input(&mut page.forms.adv_receive_dir)
-                .placeholder("选择或输入本地绝对路径")
+                .placeholder("选择或输入保存文件夹路径")
                 .w_fill();
         });
         if ui
@@ -984,12 +971,12 @@ pub(crate) fn draw_receive_settings_fields(
         ui.field("本机收件箱名称").children(|ui| {
             ui.text_input(&mut page.forms.adv_device_id).w_fill();
         });
-        ui.field("本机 Tailscale IP").children(|ui| {
+        ui.field("本机直连 IP（可选）").children(|ui| {
             ui.text_input(&mut page.forms.adv_listen_ip)
                 .placeholder("留空自动识别")
                 .w_fill();
         });
-        ui.field("接收上限 (GiB)").children(|ui| {
+        ui.field("单次接收上限（GB）").children(|ui| {
             ui.text_input(&mut page.forms.adv_max_gib_text)
                 .placeholder("1–1024")
                 .w(120);
@@ -999,12 +986,12 @@ pub(crate) fn draw_receive_settings_fields(
             ui.field("本机收件箱名称").children(|ui| {
                 ui.text_input(&mut page.forms.adv_device_id).w(180);
             });
-            ui.field("本机 Tailscale IP").children(|ui| {
+            ui.field("本机直连 IP（可选）").children(|ui| {
                 ui.text_input(&mut page.forms.adv_listen_ip)
                     .placeholder("留空自动识别")
                     .w(180);
             });
-            ui.field("接收上限 (GiB)").children(|ui| {
+            ui.field("单次接收上限（GB）").children(|ui| {
                 ui.text_input(&mut page.forms.adv_max_gib_text)
                     .placeholder("1–1024")
                     .w(90);
@@ -1320,6 +1307,7 @@ mod tests {
         for _ in 0..3 {
             ctx.frame(&mut target, &mut host);
         }
+        host.emitted.clear();
 
         // Verify both rows are real AccessKit buttons with distinct ids, bounds, and descriptions.
         let tree = ctx.accessibility();
@@ -1531,11 +1519,18 @@ mod tests {
             emitted: Vec::new(),
         };
 
-        // Initial frame must render local receive controls and file picker without auto-starting
+        // Initial frame loads conversation via assistant.inspect without auto-starting
         // a listener or upload, and without showing dead-end/admin/missing-runtime messaging.
         let initial_out = ctx.frame(&mut target, &mut host);
         assert!(initial_out.drawn);
-        assert!(host.emitted.is_empty());
+        assert!(
+            host.emitted
+                .iter()
+                .all(|(cmd, _)| cmd == commands::ASSISTANT_INSPECT),
+            "unexpected initial commands: {:?}",
+            host.emitted
+        );
+        host.emitted.clear();
 
         let tree = ctx.accessibility();
         assert!(tree.nodes.iter().any(|(_, n)| {

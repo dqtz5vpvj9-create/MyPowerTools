@@ -224,7 +224,9 @@ pub fn resolve_packaged_broker_executable_within(
     if let Some(local) = local_app_data {
         reject_device_or_ads_path(local)?;
         if local.is_absolute() {
-            dirs.push(normalize_lexical(local).join("Programs").join("MyPowerTools").join("Broker"));
+            let install_root = normalize_lexical(local).join("Programs").join("MyPowerTools");
+            dirs.push(install_root.clone());
+            dirs.push(install_root.join("Broker"));
         }
     }
     for dir in dirs {

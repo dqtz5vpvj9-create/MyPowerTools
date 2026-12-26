@@ -6,8 +6,9 @@ use serde_json::{Value, json};
 
 use crate::confirm::{ConfirmAction, PendingConfirm};
 use crate::model::{
-    ModuleEntry, OtaConsentContext, OtaSnapshot, PackageEntry, Route, SnapshotData, format_bytes,
-    format_version, ota_status_label, ota_status_tone, state_label, state_tone,
+    ModuleEntry, OtaConsentContext, OtaSnapshot, PackageEntry, Route, SnapshotData, channel_label,
+    format_bytes, format_version, install_mode_label, ota_status_label, ota_status_tone,
+    state_label, state_tone,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -115,7 +116,7 @@ pub(crate) fn show_header(
         ui.separator();
 
         if data.busy {
-            ui.alert("正在等待宿主完成当前操作，操作控件已暂时锁定。")
+            ui.alert("正在处理中，请稍候…")
                 .primary()
                 .icon(IconName::Info);
         }
@@ -222,7 +223,7 @@ pub(crate) fn show_system_hub(ui: &mut Ui<'_>, data: &SnapshotData) -> Option<(S
         }
         metric_tile(
             ui,
-            "审计记录",
+            "权限记录",
             data.audit.len().to_string(),
             IconName::ShieldCheck,
             false,
@@ -232,7 +233,7 @@ pub(crate) fn show_system_hub(ui: &mut Ui<'_>, data: &SnapshotData) -> Option<(S
     if attention_services > 0 {
         ui.row().w_fill().gap(8).items_center().children(|ui| {
             ui.alert(format_args!(
-                "有 {attention_services} 个后台服务处于降级、故障或包含错误记录。"
+                "有 {attention_services} 个后台服务运行异常，建议前往查看。"
             ))
             .warning();
             if ui.button("查看服务").outline().small().clicked() && cmd.is_none() {
@@ -245,8 +246,8 @@ pub(crate) fn show_system_hub(ui: &mut Ui<'_>, data: &SnapshotData) -> Option<(S
         && ota.available == Some(true)
     {
         let label = match &ota.latest_version {
-            Some(v) => format!("发现新版本 {}，可前往安装包页面查看详情并升级。", format_version(v)),
-            None => "发现可用的产品更新，可前往安装包页面查看详情并升级。".to_owned(),
+            Some(v) => format!("发现新版本 {}，点击前往升级。", format_version(v)),
+            None => "发现新版本，点击前往升级。".to_owned(),
         };
         ui.row().w_fill().gap(8).items_center().children(|ui| {
             ui.alert(label).primary().icon(IconName::Download);
@@ -406,7 +407,7 @@ pub(crate) fn show_modules(
 
     ui.row().w_fill().gap(8).items_center().children(|ui| {
         ui.text_input(search)
-            .placeholder("搜索组件名称、ID 或说明")
+            .placeholder("搜索组件名称或说明")
             .icon(IconName::Search)
             .clearable()
             .small()
@@ -692,7 +693,7 @@ pub(crate) fn show_services(
             .any(|s| matches!(s.normalized_state().as_str(), "failed" | "error"));
         ui.row().w_fill().gap(8).items_center().children(|ui| {
             ui.alert(format_args!(
-                "有 {attention_count} 个服务出现故障、降级或最近错误记录。"
+                "有 {attention_count} 个后台服务运行异常，请点击查看。"
             ))
             .warning();
             if ui.button("筛选异常").outline().small().clicked() {
@@ -707,7 +708,7 @@ pub(crate) fn show_services(
 
     ui.row().w_fill().gap(8).items_center().children(|ui| {
         ui.text_input(search)
-            .placeholder("搜索服务名称、ID 或所属工具")
+            .placeholder("搜索服务名称或所属工具")
             .icon(IconName::Search)
             .clearable()
             .small()
@@ -716,8 +717,8 @@ pub(crate) fn show_services(
             (ServiceStateFilter::All, "全部状态"),
             (ServiceStateFilter::Active, "运行中"),
             (ServiceStateFilter::Inactive, "已停止"),
-            (ServiceStateFilter::Degraded, "降级"),
-            (ServiceStateFilter::Failed, "故障"),
+            (ServiceStateFilter::Degraded, "部分异常"),
+            (ServiceStateFilter::Failed, "异常"),
         ];
         ui.select(filter, &options)
             .small()
@@ -737,7 +738,7 @@ pub(crate) fn show_services(
     if data.services.is_empty() {
         ui.empty("暂无已注册后台服务")
             .icon(IconName::Server)
-            .description("宿主尚未报告任何受管或独立后台服务。");
+            .description("当前没有运行中的后台服务。");
         return None;
     }
 
@@ -903,7 +904,7 @@ pub(crate) fn show_services(
                                             "—".to_owned()
                                         },
                                     );
-                                    inline_metric(ui, "代次", svc.generation.to_string());
+                                    inline_metric(ui, "运行序号", svc.generation.to_string());
                                     inline_metric(ui, "运行时长", svc.uptime.clone());
                                     inline_metric(ui, "重启次数", svc.restart_count.to_string());
                                     if let Some(code) = svc.exit_code {
@@ -1052,17 +1053,17 @@ pub(crate) fn show_packages(
 
     ui.row().w_fill().gap(8).items_center().children(|ui| {
         ui.text_input(search)
-            .placeholder("搜索安装包名称、ID、发布者或版本")
+            .placeholder("搜索安装包名称、来源或版本")
             .icon(IconName::Search)
             .clearable()
             .small()
             .w_fill();
         ui.segmented(filter)
             .small()
-            .aria_label("安装包信任筛选")
+            .aria_label("安装包安全状态筛选")
             .children(|group| {
                 group.item(PackageFilter::All, "全部");
-                group.item(PackageFilter::Trusted, "已信任");
+                group.item(PackageFilter::Trusted, "安全可信");
                 group.item(PackageFilter::Attention, "需注意");
             });
         if visible.len() == data.packages.len() {
@@ -1075,7 +1076,7 @@ pub(crate) fn show_packages(
     if visible.is_empty() {
         ui.empty("没有匹配的安装包")
             .icon(IconName::Search)
-            .description("请调整搜索关键字或信任筛选条件。");
+            .description("请调整搜索关键字或筛选条件。");
         return cmd;
     }
 
@@ -1123,7 +1124,7 @@ pub(crate) fn show_packages(
                                     ui.flow().gap(8).children(|ui| {
                                         ui.text(&pkg.id).text_sm().mono().muted();
                                         if let Some(publisher) = &pkg.publisher {
-                                            ui.text(format_args!("发布者：{publisher}"))
+                                            ui.text(format_args!("来源：{publisher}"))
                                                 .text_sm()
                                                 .muted();
                                         }
@@ -1147,11 +1148,11 @@ pub(crate) fn show_packages(
                                         ));
                                     }
                                     if ui
-                                        .button("回滚")
+                                        .button("恢复上一版")
                                         .icon(IconName::Rollback)
                                         .outline()
                                         .small()
-                                        .aria_label(format!("回滚 {}", pkg.title))
+                                        .aria_label(format!("恢复 {} 到上一版本", pkg.title))
                                         .disabled(data.busy)
                                         .clicked()
                                     {
@@ -1191,7 +1192,7 @@ pub(crate) fn show_packages(
                         }
 
                         if pkg.has_metadata() {
-                            let detail_cmd = ui.collapsible("信任与详情").children(|ui| {
+                            let detail_cmd = ui.collapsible("安全校验与详情").children(|ui| {
                                 show_package_metadata(ui, pkg, on_open_settings)
                             });
                             if let Some(Some(action)) = detail_cmd
@@ -1410,17 +1411,17 @@ fn module_matches_query(module: &ModuleEntry, query: &str) -> bool {
 
 fn package_attention_summary(pkg: &PackageEntry) -> String {
     if let Some(first_error) = pkg.trust_issues.iter().find(|i| i.is_error()) {
-        return format!("信任校验异常：{}", first_error.message);
+        return format!("安全检查异常：{}", first_error.message);
     }
     if let Some(first_issue) = pkg.trust_issues.first() {
-        return format!("信任提示：{}", first_issue.message);
+        return format!("安全提示：{}", first_issue.message);
     }
     let issues = pkg.effective_issue_count();
     if issues > 0 {
-        return format!("检测到 {issues} 项包完整性或签名校验问题，请展开“信任与详情”查看。");
+        return format!("检测到 {issues} 项安全检查提示，请展开“安全校验与详情”查看。");
     }
     if let Some(trust_state) = &pkg.trust_state {
-        return format!("当前信任状态：{}。", state_label(trust_state));
+        return format!("当前安全状态：{}。", state_label(trust_state));
     }
     format!("当前包状态：{}。", state_label(&pkg.state))
 }
@@ -1436,38 +1437,38 @@ fn show_package_metadata(
     ui.column().w_fill().gap(8).pt(4).children(|ui| {
         ui.description_list().children(|list| {
             if let Some(publisher) = &pkg.publisher {
-                list.item("发布者").text(publisher);
+                list.item("来源").text(publisher);
             }
             if let Some(policy) = &pkg.trust_policy {
-                list.item("信任策略").text(policy);
+                list.item("安全策略").text(policy);
             }
             if let Some(trust_state) = &pkg.trust_state {
-                list.item("信任状态").children(|ui| {
+                list.item("安全状态").children(|ui| {
                     ui.badge(state_label(trust_state))
                         .tone(state_tone(trust_state));
                 });
             }
             if let Some(hook) = &pkg.signing_hook {
-                list.item("签名钩子").text(hook);
+                list.item("安全校验方式").text(hook);
             }
             if let Some(count) = pkg.trust_issue_count {
-                list.item("问题数量").text(count);
+                list.item("提示数量").text(count);
             }
             if let Some(hashes) = &pkg.hashes {
-                list.item("哈希清单").children(|ui| {
+                list.item("文件校验清单").children(|ui| {
                     ui.text(hashes).mono().selectable().w_fill();
                 });
             }
             if let Some(sig) = &pkg.signature_path {
-                list.item("签名路径").children(|ui| {
+                list.item("安全校验文件").children(|ui| {
                     ui.text(sig).mono().selectable().w_fill();
                 });
             }
             if let Some(count) = pkg.module_count {
-                list.item("模块数量").text(count);
+                list.item("组件数量").text(count);
             }
             if let Some(count) = pkg.shared_runtime_count {
-                list.item("共享运行时").text(count);
+                list.item("共享组件").text(count);
             }
             if let Some(dir) = &pkg.directory {
                 list.item("安装目录").children(|ui| {
@@ -1484,7 +1485,7 @@ fn show_package_metadata(
                 .bg_muted()
                 .rounded_sm()
                 .children(|ui| {
-                    ui.text("校验问题").text_sm().font_medium();
+                    ui.text("安全检查提示").text_sm().font_medium();
                     for (idx, issue) in pkg.trust_issues.iter().enumerate() {
                         ui.key(idx, |ui| {
                             ui.row().gap(6).items_start().children(|ui| {
@@ -1623,7 +1624,7 @@ fn show_ota_card(
                         ui.icon(IconName::Download).size(16).text_color(t.accent);
                         ui.column().w_fill().gap(3).children(|ui| {
                             ui.flow().gap(6).children(|ui| {
-                                ui.text("产品更新 (OTA)").font_semibold();
+                                ui.text("在线更新").font_semibold();
                                 if let Some(o) = ota {
                                     if o.error.is_some() {
                                         ui.badge("更新失败").danger();
@@ -1644,7 +1645,7 @@ fn show_ota_card(
                                         parts.push(format!("当前版本 {}", format_version(cur)));
                                     }
                                     if let Some(overlay) = &o.overlay_version {
-                                        parts.push(format!("开发覆盖 {overlay}"));
+                                        parts.push(format!("测试覆盖 {overlay}"));
                                     }
                                     if let Some(latest) = &o.latest_version {
                                         parts.push(format!("最新版本 {}", format_version(latest)));
@@ -1663,7 +1664,7 @@ fn show_ota_card(
                                     ui.text(status_line).text_sm().w_fill();
                                 }
                             } else {
-                                ui.text("请先检查更新以获取版本和签名信息；应用更新前将弹出确认提示。")
+                                ui.text("点击“检查更新”查看是否有新版本可用。")
                                     .text_sm()
                                     .muted();
                             }
@@ -1723,7 +1724,7 @@ fn show_ota_card(
             if let Some(o) = ota {
                 if let Some(overlay) = &o.overlay_version {
                     ui.alert(format_args!(
-                        "当前为开发覆盖（{overlay}）。升级后会切换为发行版，不会自动恢复本地调试覆盖。"
+                        "当前为测试覆盖版本（{overlay}），升级后会切回正式版。"
                     ))
                     .warning();
                 }
@@ -1822,7 +1823,7 @@ fn show_ota_card(
                 }
 
                 if o.has_metadata() {
-                    ui.collapsible("更新与安装器详情").children(|ui| {
+                    ui.collapsible("更新详情").children(|ui| {
                         show_ota_metadata(ui, o);
                     });
                 }
@@ -1859,46 +1860,46 @@ fn show_ota_card(
 fn show_ota_metadata(ui: &mut Ui<'_>, ota: &OtaSnapshot) {
     ui.description_list().children(|list| {
         if let Some(channel) = &ota.channel {
-            list.item("更新渠道").text(channel);
+            list.item("更新通道").text(channel_label(channel));
         }
         if let Some(mode) = &ota.mode {
-            list.item("安装模式").text(mode);
+            list.item("安装方式").text(install_mode_label(mode));
         }
         if let Some(signed) = ota.signed {
-            list.item("签名状态").children(|ui| {
+            list.item("安全校验").children(|ui| {
                 if signed {
-                    ui.badge("已签名").success();
-                } else {
-                    ui.badge("未签名").danger();
-                }
-            });
-        }
-        if let Some(source) = &ota.source {
-            list.item("更新源").children(|ui| {
-                ui.text(source).mono().selectable().w_fill();
-            });
-        }
-        if let Some(has_delta) = ota.has_delta {
-            list.item("增量更新").text(if has_delta {
-                "支持增量包"
-            } else {
-                "全量包"
-            });
-        }
-        if let Some(managed) = ota.managed_install {
-            list.item("托管安装").text(if managed { "是" } else { "否" });
-        }
-        if let Some(health_ok) = ota.health_ok {
-            list.item("健康检查").children(|ui| {
-                if health_ok {
-                    ui.badge("通过").success();
+                    ui.badge("已通过").success();
                 } else {
                     ui.badge("未通过").danger();
                 }
             });
         }
+        if let Some(source) = &ota.source {
+            list.item("更新地址").children(|ui| {
+                ui.text(source).mono().selectable().w_fill();
+            });
+        }
+        if let Some(has_delta) = ota.has_delta {
+            list.item("更新方式").text(if has_delta {
+                "增量更新"
+            } else {
+                "完整安装包"
+            });
+        }
+        if let Some(managed) = ota.managed_install {
+            list.item("自动更新支持").text(if managed { "支持" } else { "不支持" });
+        }
+        if let Some(health_ok) = ota.health_ok {
+            list.item("状态检查").children(|ui| {
+                if health_ok {
+                    ui.badge("正常").success();
+                } else {
+                    ui.badge("异常").danger();
+                }
+            });
+        }
         if let Some(msg) = &ota.health_message {
-            list.item("健康详情").text(msg);
+            list.item("检查详情").text(msg);
         }
         if let Some(checked_at) = &ota.checked_at {
             list.item("上次检查").children(|ui| {
@@ -1912,24 +1913,24 @@ fn show_ota_metadata(ui: &mut Ui<'_>, ota: &OtaSnapshot) {
         }
         if let Some(installer) = &ota.installer {
             if let Some(name) = &installer.name {
-                list.item("安装器").text(name);
+                list.item("安装程序").text(name);
             }
             if let Some(kind) = &installer.kind {
-                list.item("安装器类型").text(kind);
+                list.item("安装方式").text(kind);
             }
             if let Some(channel) = &installer.channel {
-                list.item("安装器渠道").text(channel);
+                list.item("安装包通道").text(channel_label(channel));
             }
             if let Some(platform) = &installer.platform {
-                list.item("目标平台").children(|ui| {
+                list.item("适用系统").children(|ui| {
                     ui.text(platform).mono();
                 });
             }
             if let Some(dist) = &installer.distribution {
-                list.item("分发模式").text(dist);
+                list.item("安装类型").text(dist);
             }
             if let Some(source) = &installer.source {
-                list.item("安装器来源").children(|ui| {
+                list.item("下载来源").children(|ui| {
                     ui.text(source).mono().selectable().w_fill();
                 });
             }
@@ -1945,12 +1946,12 @@ fn show_ota_metadata(ui: &mut Ui<'_>, ota: &OtaSnapshot) {
                 list.item("安装包大小").text(format_bytes(size));
             }
             if let Some(sha) = &installer.sha256 {
-                list.item("SHA-256").children(|ui| {
+                list.item("安全校验码").children(|ui| {
                     ui.text(sha).mono().selectable().w_fill();
                 });
             }
             if let Some(sig) = &installer.signature {
-                list.item("签名信息").children(|ui| {
+                list.item("安全校验信息").children(|ui| {
                     ui.text(sig).mono().selectable().w_fill();
                 });
             }
@@ -1965,7 +1966,7 @@ fn show_ota_metadata(ui: &mut Ui<'_>, ota: &OtaSnapshot) {
                 });
             }
             if let Some(managed) = installer.managed {
-                list.item("受管安装器").text(if managed { "是" } else { "否" });
+                list.item("自动更新支持").text(if managed { "支持" } else { "不支持" });
             }
         }
     });
@@ -1980,7 +1981,7 @@ pub(crate) fn show_permissions(
 ) {
     let t = ui.theme();
 
-    ui.alert("涉及系统服务、安装目录与敏感权限的操作均由宿主 Broker 执行并记录审计日志。")
+    ui.alert("涉及系统服务和重要设置的操作都会记录在这里，方便你随时查看。")
         .icon(IconName::Lock);
 
     let success_count = data.audit.iter().filter(|a| a.is_success()).count();
@@ -2011,14 +2012,14 @@ pub(crate) fn show_permissions(
 
     ui.row().w_fill().gap(8).items_center().children(|ui| {
         ui.text_input(search)
-            .placeholder("搜索模块、动作、结果或原因")
+            .placeholder("搜索工具、操作、结果或说明")
             .icon(IconName::Search)
             .clearable()
             .small()
             .w_fill();
         ui.segmented(filter)
             .small()
-            .aria_label("审计结果筛选")
+            .aria_label("结果筛选")
             .children(|group| {
                 group.item(AuditFilter::All, "全部");
                 group.item(AuditFilter::Success, "允许/成功");
@@ -2027,9 +2028,9 @@ pub(crate) fn show_permissions(
     });
 
     if data.audit.is_empty() {
-        ui.empty("暂无权限审计记录")
+        ui.empty("暂无权限操作记录")
             .icon(IconName::Shield)
-            .description("当模块发起特权操作时，执行结果与原因会显示在此处。");
+            .description("当工具执行需要系统权限的操作时，结果会显示在这里。");
         return;
     }
 
@@ -2054,9 +2055,9 @@ pub(crate) fn show_permissions(
         .collect();
 
     if visible.is_empty() {
-        ui.empty("没有匹配的审计记录")
+        ui.empty("没有匹配的权限记录")
             .icon(IconName::Search)
-            .description("请调整搜索关键字或结果筛选。");
+            .description("请调整搜索关键字或筛选条件。");
         return;
     }
 
@@ -2342,7 +2343,7 @@ mod tests {
                 "unexpected misleading text '{forbidden}' in {texts:?}"
             );
         }
-        assert!(find_node(&ctx, Role::RadioButton, "已信任").is_none());
+        assert!(find_node(&ctx, Role::RadioButton, "安全可信").is_none());
         assert!(find_node(&ctx, Role::RadioButton, "需注意").is_none());
 
         for expected in [

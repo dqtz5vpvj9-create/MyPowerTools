@@ -540,6 +540,13 @@ pub fn resolve_codex_home_env() -> Option<PathBuf> {
 }
 
 pub async fn read_codex_quota(cancel: &CancellationToken) -> Result<CodexQuotaSnapshot> {
+    read_codex_quota_with_home(None, cancel).await
+}
+
+pub async fn read_codex_quota_with_home(
+    codex_home_override: Option<&Path>,
+    cancel: &CancellationToken,
+) -> Result<CodexQuotaSnapshot> {
     let mut app_err = None;
     if let Some(exe) = find_codex_executable() {
         match read_from_app_server(&exe, cancel).await {
@@ -555,7 +562,10 @@ pub async fn read_codex_quota(cancel: &CancellationToken) -> Result<CodexQuotaSn
         app_err = Some("Codex app-server executable was not found.".to_string());
     }
 
-    let Some(codex_home) = resolve_codex_home_env() else {
+    let Some(codex_home) = codex_home_override
+        .map(PathBuf::from)
+        .or_else(resolve_codex_home_env)
+    else {
         bail!(
             "Codex quota is unavailable. App server: {}; sessions: CODEX_HOME not set.",
             app_err.unwrap_or_default()
@@ -1348,8 +1358,8 @@ fn redact_token(text: &str, token: Option<&str>) -> String {
 
 /// Strictly read-only local Codex quota snapshot for user-initiated UI/API display.
 /// Never publishes to the router, never writes heartbeats, and never touches reset-mail state.
-/// Defaults to reading local session JSONL only (does not spawn external processes unless
-/// `allow_app_server` is explicitly true).
+/// When `allow_app_server` is true (default in `xbrd.quota.read`), queries live `codex app-server`
+/// first and falls back to local session JSONL files.
 pub async fn read_codex_readonly_snapshot(
     reader: Option<&QuotaReaderFn>,
     codex_home: Option<&Path>,
@@ -1379,7 +1389,7 @@ pub async fn read_codex_readonly_snapshot(
     let read_res = if let Some(f) = reader {
         f(cancel.clone()).await
     } else if allow_app_server {
-        read_codex_quota(cancel).await
+        read_codex_quota_with_home(codex_home, cancel).await
     } else {
         let home = codex_home
             .map(PathBuf::from)

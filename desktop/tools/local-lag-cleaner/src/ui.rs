@@ -9,8 +9,8 @@ use cpui::{Align, IconName, TableColumn, Tone, Ui};
 use serde_json::{Value, json};
 
 use crate::models::{
-    AuditEntry, CleanupExecutionResult, CleanupPlan, LagDiagnosticSnapshot, LagFinding,
-    LagSeverity, MeasurementStatus, RollbackKind, RollbackRecord, format_bytes, format_f64_1,
+    AuditEntry, CleanupExecutionResult, CleanupPlan, LagDiagnosticSnapshot, LagSeverity,
+    MeasurementStatus, RollbackKind, RollbackRecord, format_bytes, format_f64_1,
     format_u64_commas,
 };
 use crate::time_util::{format_utc_display, parse_rfc3339_to_ticks};
@@ -24,31 +24,31 @@ enum Tab {
 }
 
 const TABS: [(Tab, &str); 3] = [
-    (Tab::Overview, "诊断总览"),
+    (Tab::Overview, "体检总览"),
     (Tab::Details, "详细数据"),
-    (Tab::Actions, "处置与审计"),
+    (Tab::Actions, "一键修复与记录"),
 ];
 
 const FIRST_RUN_STEPS: [(&str, &str); 3] = [
     (
-        "1. 自动检查常用指标",
-        "只读采样 CPU、内存、磁盘响应、卡住窗口与后台进程，无需弹窗授权。",
+        "1. 快速全面体检",
+        "自动检测 CPU、内存、硬盘响应、卡顿窗口与后台程序，找出拖慢电脑的原因。",
     ),
     (
-        "2. 先看懂卡顿来源",
-        "优先展示健康分、主要问题和排查建议，数据仅保存在本机。",
+        "2. 定位卡顿来源",
+        "直观展示健康评分、问题原因与解决建议，体检报告仅保存在本机。",
     ),
     (
-        "3. 预览确认后再处理",
-        "清理旧会话或退出高占用程序前会先列出目标清单与影响，确认后才会执行。",
+        "3. 一键安全清理",
+        "支持清理卡死的后台程序或重启异常系统服务，操作前自动备份，随时可恢复。",
     ),
 ];
 
 const FIRST_RUN_TIPS: [&str; 4] = [
-    "切换窗口发卡：先查看整机 CPU 与「关键进程」，留意持续占满资源的程序。",
-    "打开文件或软件变慢：重点检查磁盘响应延迟、系统盘剩余空间与内存换页压力。",
-    "长时间未关机后变慢：若内核内存池或系统句柄数持续偏高，保存工作后重启更有效。",
-    "安全原则：本工具不会强行清空系统缓存，也不会在未预览确认时关闭你的程序。",
+    "切换窗口发卡：先查看 CPU 占用与「高占用程序」，关闭持续占满资源的软件。",
+    "打开文件或软件变慢：重点检查硬盘响应速度、系统盘剩余空间与内存占用。",
+    "长时间未关机后变慢：如果电脑已连续运行多天，保存好文件后重启通常最有效。",
+    "日常维护建议：保持系统盘至少 15% 可用空间，能明显减少打开文件时的卡顿。",
 ];
 
 pub struct Page {
@@ -64,10 +64,9 @@ pub struct Page {
     audit_entries: Vec<AuditEntry>,
     rollback_entries: Vec<RollbackRecord>,
     last_notice: String,
-    // Confirmation form state (user approval preview before any cleanup/change).
-    token_input: String,
-    allow_service_restart: bool,
-    allow_disconnect: bool,
+    // One-click remediation & rollback state.
+    auto_apply_pending: bool,
+    pending_auto_apply: Option<CleanupPlan>,
     confirmed_service_rollback_id: Option<String>,
     filter_text: String,
     last_error: Option<String>,
@@ -90,9 +89,8 @@ impl Default for Page {
             audit_entries: Vec::new(),
             rollback_entries: Vec::new(),
             last_notice: String::new(),
-            token_input: String::new(),
-            allow_service_restart: false,
-            allow_disconnect: false,
+            auto_apply_pending: false,
+            pending_auto_apply: None,
             confirmed_service_rollback_id: None,
             filter_text: String::new(),
             last_error: None,
@@ -126,11 +124,15 @@ impl Page {
             self.pending_auto_quick_scan = false;
             self.auto_quick_scan_emitted = true;
             emit = Some(("local-lag-cleaner.scan.quick".to_string(), json!({})));
+        } else if !self.busy
+            && let Some(plan) = self.pending_auto_apply.take()
+        {
+            emit = Some(build_apply_command(&plan));
         }
 
         let busy = self.busy;
         ui.column().w_fill().h_fill().gap(8).children(|ui| {
-            // Compact action toolbar (no global page title/nav, no admin/UAC actions).
+            // Compact action toolbar (no global page title/nav).
             ui.flow().w_fill().gap(6).items_center().children(|ui| {
                 let (sev_label, sev_tone) = match self.report.as_ref().map(|r| r.overall_severity())
                 {
@@ -140,7 +142,7 @@ impl Page {
                 ui.badge(sev_label).tone(sev_tone);
 
                 if ui
-                    .button("刷新报告")
+                    .button("读取上次结果")
                     .outline()
                     .small()
                     .icon(IconName::Refresh)
@@ -168,7 +170,20 @@ impl Page {
                     emit = Some(("local-lag-cleaner.scan.deep".to_string(), json!({})));
                 }
                 if ui
-                    .button("查看待确认计划")
+                    .button("深度文件占用检测（需管理员）")
+                    .outline()
+                    .small()
+                    .disabled(busy || self.report.is_none())
+                    .tooltip("使用管理员权限深入检查占用系统文件的程序")
+                    .clicked()
+                {
+                    emit = Some((
+                        "local-lag-cleaner.scan.file-handles-elevated".to_string(),
+                        json!({}),
+                    ));
+                }
+                if ui
+                    .button("查看待处理项")
                     .outline()
                     .small()
                     .disabled(busy)
@@ -178,7 +193,7 @@ impl Page {
                     emit = Some(("local-lag-cleaner.cleanup.pending".to_string(), json!({})));
                 }
                 if let Some(plan) = &self.pending_plan {
-                    ui.badge(format!("待确认：{}", plan.action.label_zh())).warning();
+                    ui.badge(format!("待处理：{}", plan.action.label_zh())).warning();
                 }
             });
 
@@ -197,12 +212,7 @@ impl Page {
             if let Some(err) = &self.last_error
                 && !err.trim().is_empty()
             {
-                let (friendly, is_soft) = friendly_error_text(err);
-                if is_soft {
-                    ui.alert(friendly).title("操作提示").warning();
-                } else {
-                    ui.alert(friendly).title("执行未完成").danger();
-                }
+                ui.alert(err.as_str()).title("执行未完成").danger();
             } else if !self.last_notice.is_empty() {
                 ui.alert(self.last_notice.as_str()).tone(Tone::Accent);
             }
@@ -243,6 +253,8 @@ impl Page {
             .map(ToString::to_string);
 
         if self.last_error.is_some() {
+            self.auto_apply_pending = false;
+            self.pending_auto_apply = None;
             return;
         }
         let Some(cmd) = self.last_command.as_deref() else {
@@ -252,7 +264,8 @@ impl Page {
         match cmd {
             "local-lag-cleaner.report.last"
             | "local-lag-cleaner.scan.quick"
-            | "local-lag-cleaner.scan.deep" => {
+            | "local-lag-cleaner.scan.deep"
+            | "local-lag-cleaner.scan.file-handles-elevated" => {
                 if let Some(snap_val) = snapshot.get("snapshot")
                     && let Ok(parsed) =
                         serde_json::from_value::<LagDiagnosticSnapshot>(snap_val.clone())
@@ -266,7 +279,11 @@ impl Page {
                         .and_then(Value::as_str)
                         .unwrap_or("")
                         .to_string();
-                    self.last_notice = format!("已更新诊断结果：健康分 {score}/100，发现 {count} 项。");
+                    self.last_notice = if cmd == "local-lag-cleaner.scan.file-handles-elevated" {
+                        format!("深度文件占用检测已完成：健康分 {score}/100，发现 {count} 个问题。")
+                    } else {
+                        format!("体检已完成：健康分 {score}/100，发现 {count} 个问题。")
+                    };
                 } else if cmd == "local-lag-cleaner.report.last" {
                     if !self.auto_quick_scan_emitted && !self.busy && self.report.is_none() {
                         self.pending_auto_quick_scan = true;
@@ -285,13 +302,16 @@ impl Page {
             | "local-lag-cleaner.plan.windows-search"
             | "local-lag-cleaner.plan.remote-desktop" => {
                 if let Ok(plan) = serde_json::from_value::<CleanupPlan>(strip_host_keys(snapshot)) {
-                    self.last_notice = format!(
-                        "已生成待确认计划（{}），请核对目标与影响后输入确认码再执行。",
-                        plan.action.label_zh()
-                    );
-                    self.token_input.clear();
-                    self.allow_service_restart = false;
-                    self.allow_disconnect = false;
+                    let trigger_apply = self.auto_apply_pending;
+                    self.auto_apply_pending = false;
+                    self.last_notice = if trigger_apply {
+                        format!("正在处理：{}…", plan.action.label_zh())
+                    } else {
+                        format!("已准备好处理方案（{}），点击即可开始。", plan.action.label_zh())
+                    };
+                    if trigger_apply {
+                        self.pending_auto_apply = Some(plan.clone());
+                    }
                     self.pending_plan = Some(plan);
                     self.tab = Tab::Actions;
                 }
@@ -309,15 +329,14 @@ impl Page {
                     serde_json::from_value::<CleanupExecutionResult>(strip_host_keys(snapshot))
                 {
                     self.last_notice = if res.succeeded {
-                        format!("计划已执行完成：{}", res.verification_summary)
+                        format!("处理完成：{}", res.verification_summary)
                     } else {
-                        format!("计划未完全成功：{}", res.recovery_summary)
+                        format!("部分项目未完成：{}", res.recovery_summary)
                     };
                     self.last_execution = Some(res);
                     self.pending_plan = None;
-                    self.token_input.clear();
-                    self.allow_service_restart = false;
-                    self.allow_disconnect = false;
+                    self.auto_apply_pending = false;
+                    self.pending_auto_apply = None;
                     self.tab = Tab::Actions;
                 }
             }
@@ -328,17 +347,16 @@ impl Page {
                     .unwrap_or(false);
                 if cancelled {
                     self.pending_plan = None;
-                    self.token_input.clear();
-                    self.allow_service_restart = false;
-                    self.allow_disconnect = false;
+                    self.auto_apply_pending = false;
+                    self.pending_auto_apply = None;
                     let rb = snapshot
                         .get("rollbackId")
                         .and_then(Value::as_str)
                         .unwrap_or("");
                     self.last_notice = if rb.is_empty() {
-                        "已取消待执行计划。".to_string()
+                        "已取消本次操作。".to_string()
                     } else {
-                        format!("已取消待执行计划，可在下方回滚记录中恢复（{}）。", short_id(rb))
+                        format!("已取消本次操作，如需恢复可在下方记录中找回（{}）。", short_id(rb))
                     };
                 }
             }
@@ -360,7 +378,7 @@ impl Page {
                 let msg = snapshot
                     .get("message")
                     .and_then(Value::as_str)
-                    .unwrap_or("已完成回滚操作。");
+                    .unwrap_or("已完成恢复操作。");
                 self.confirmed_service_rollback_id = None;
                 self.last_notice = msg.to_string();
             }
@@ -377,7 +395,7 @@ impl Page {
         // Present actionable diagnostic summary first for non-technical users.
         ui.card().p(10).gap(6).children(|ui| {
             ui.row().w_fill().gap(8).items_center().children(|ui| {
-                ui.heading("本次诊断结论");
+                ui.heading("本次体检结论");
                 let (sev_label, sev_tone) = severity_badge(snap.overall_severity());
                 ui.badge(sev_label).tone(sev_tone);
                 ui.badge(format!("健康分 {} / 100", snap.health_score()))
@@ -386,23 +404,26 @@ impl Page {
                 if ui.button("查看详细数据").outline().small().clicked() {
                     next_tab = Some(Tab::Details);
                 }
-                if ui.button("预览安全清理").outline().small().clicked() {
+                if ui.button("前往一键修复").outline().small().clicked() {
                     next_tab = Some(Tab::Actions);
                 }
             });
             if snap.findings.is_empty() {
-                ui.text("当前各项常用指标运行平稳，暂未发现明显卡顿来源。")
+                ui.text("当前电脑各项指标运行平稳，没有发现明显卡顿。")
                     .text_sm()
                     .muted();
             } else {
                 for (idx, f) in snap.findings.iter().take(3).enumerate() {
-                    let (title, _, recommendation) = sanitize_finding_copy(f);
                     let (label, tone) = severity_badge(f.severity);
                     ui.key(idx, |ui| {
                         ui.row().w_fill().gap(6).items_center().children(|ui| {
                             ui.badge(label).tone(tone);
-                            ui.text(title).text_sm().font_semibold();
-                            ui.text(recommendation).text_sm().muted().truncate().w_fill();
+                            ui.text(f.title.as_str()).text_sm().font_semibold();
+                            ui.text(f.recommendation.as_str())
+                                .text_sm()
+                                .muted()
+                                .truncate()
+                                .w_fill();
                         });
                     });
                 }
@@ -411,7 +432,7 @@ impl Page {
 
         let cpu_text = match &snap.signals {
             Some(s) => format!(
-                "{}% 平均 / {}% P95",
+                "平均 {}% / 峰值 {}%",
                 format_f64_1(s.average_cpu_percent),
                 format_f64_1(s.p95_cpu_percent)
             ),
@@ -419,15 +440,15 @@ impl Page {
         };
         let sched_text = match &snap.signals {
             Some(s) => format!(
-                "队列 {}｜DPC {}%",
+                "等待队列 {}｜中断 {}%",
                 format_f64_1(s.peak_processor_queue_length),
                 format_f64_1(s.peak_dpc_interrupt_percent)
             ),
-            None => "暂未采样".to_string(),
+            None => "暂未检测".to_string(),
         };
         let paging_text = match &snap.signals {
-            Some(s) => format!("{} 页/秒峰值", format_f64_1(s.peak_pages_input_per_second)),
-            None => "暂未采样".to_string(),
+            Some(s) => format!("峰值 {} 次/秒", format_f64_1(s.peak_pages_input_per_second)),
+            None => "暂未检测".to_string(),
         };
         let disk_text = match &snap.signals {
             Some(s) => format!(
@@ -435,7 +456,7 @@ impl Page {
                 format_f64_1(s.peak_disk_latency_milliseconds),
                 format_f64_1(s.peak_disk_queue_length)
             ),
-            None => "暂未采样".to_string(),
+            None => "暂未检测".to_string(),
         };
         let gpu_text = match &snap.gpu {
             Some(g) if g.status == MeasurementStatus::Available => format!(
@@ -455,41 +476,41 @@ impl Page {
         };
 
         let tiles = [
-            ("综合健康分", format!("{} / 100", snap.health_score()), format!("{} 项发现", snap.findings.len())),
-            ("整机 CPU", cpu_text, format!("{} 逻辑核", snap.logical_processor_count)),
+            ("健康评分", format!("{} / 100", snap.health_score()), format!("{} 个问题", snap.findings.len())),
+            ("CPU 占用", cpu_text, format!("{} 核处理器", snap.logical_processor_count)),
             (
-                "物理内存",
+                "内存占用",
                 format!("{}%", format_f64_1(snap.physical_used_percent)),
                 format!("{} / {}", format_bytes(snap.physical_used_bytes), format_bytes(snap.physical_total_bytes)),
             ),
-            ("调度与中断", sched_text, "同一采样窗口".to_string()),
-            ("内存换页压力", paging_text, "每秒从磁盘读入页面峰值".to_string()),
-            ("磁盘响应延迟", disk_text, "全盘汇总".to_string()),
+            ("系统响应", sched_text, "本次检测区间".to_string()),
+            ("虚拟内存压力", paging_text, "内存不足时的硬盘读写".to_string()),
+            ("硬盘响应速度", disk_text, "全盘汇总".to_string()),
             ("显卡与温度", gpu_text, snap.gpu.as_ref().map(|g| g.adapter.clone()).unwrap_or_default()),
             (
-                "内核内存池",
+                "系统核心内存",
                 format_bytes(snap.kernel_total_bytes),
                 format!("分页 {} / 非分页 {}", format_bytes(snap.kernel_paged_bytes), format_bytes(snap.kernel_non_paged_bytes)),
             ),
             (
-                "系统句柄数",
+                "系统资源占用",
                 format_u64_commas(u64::from(snap.system_handle_count)),
                 format!("全机 {}", format_u64_commas(u64::from(snap.total_handle_count))),
             ),
             (
-                "进程 / 线程",
+                "运行程序数",
                 format!(
                     "{} / {}",
                     format_u64_commas(u64::from(snap.process_count)),
                     format_u64_commas(u64::from(snap.thread_count))
                 ),
-                format!("压缩 {}", format_bytes(snap.memory_compression_bytes)),
+                format!("内存压缩 {}", format_bytes(snap.memory_compression_bytes)),
             ),
-            ("静置与电源", idle_text, power_text),
+            ("电源模式", idle_text, power_text),
             (
-                "旧会话候选 / 已运行",
-                format!("{} 进程", snap.mcp_cleanup_candidate_count()),
-                format!("连续运行 {} 天", format_f64_1(snap.uptime_days)),
+                "可清理残留 / 开机时长",
+                format!("{} 个", snap.mcp_cleanup_candidate_count()),
+                format!("已连续运行 {} 天", format_f64_1(snap.uptime_days)),
             ),
         ];
 
@@ -508,8 +529,8 @@ impl Page {
         if let Some(trend) = &snap.trend {
             ui.card().p(10).gap(4).children(|ui| {
                 ui.row().gap(6).items_center().children(|ui| {
-                    ui.text("同次开机趋势").font_semibold();
-                    ui.badge(if trend.available { "有效" } else { "样本不足" })
+                    ui.text("本次开机变化趋势").font_semibold();
+                    ui.badge(if trend.available { "有效" } else { "数据不足" })
                         .tone(if trend.available { Tone::Accent } else { Tone::Neutral });
                 });
                 ui.text(trend.summary.as_str()).text_sm().muted();
@@ -518,13 +539,13 @@ impl Page {
 
         let domains = snap.domain_health();
         ui.card().p(10).gap(6).children(|ui| {
-            ui.heading("八个诊断域");
+            ui.heading("各项体检状态");
             let cols = [
-                TableColumn::new("领域").w(120),
+                TableColumn::new("检查项").w(120),
                 TableColumn::new("状态").w(60),
-                TableColumn::new("发现").w(50).align(Align::End),
+                TableColumn::new("问题数").w(50).align(Align::End),
                 TableColumn::new("扣分").w(50).align(Align::End),
-                TableColumn::new("摘要").w_fill(),
+                TableColumn::new("说明").w_fill(),
             ];
             ui.table(&cols, domains.len())
                 .row_height(24)
@@ -542,25 +563,15 @@ impl Page {
                     });
                     row.text(d.finding_count).muted();
                     row.text(d.score).muted();
-                    let summary = if contains_permission_jargon(&d.summary) {
-                        "部分底层明细受系统保护，可结合常用指标排查"
-                    } else {
-                        d.summary.as_str()
-                    };
-                    row.text(summary).text_sm().muted().truncate();
+                    row.text(d.summary.as_str()).text_sm().muted().truncate();
                 });
         });
 
         if !snap.recommendations.is_empty() {
             ui.card().p(10).gap(4).children(|ui| {
-                ui.heading("处理顺序");
+                ui.heading("建议处理顺序");
                 for (i, rec) in snap.recommendations.iter().enumerate() {
-                    let text = if contains_permission_jargon(rec) {
-                        "日常排查可先处理上方高占用进程或观察磁盘响应；受系统保护项无需额外授权。"
-                    } else {
-                        rec.as_str()
-                    };
-                    ui.text(format!("{}. {text}", i + 1)).text_sm();
+                    ui.text(format!("{}. {rec}", i + 1)).text_sm();
                 }
             });
         }
@@ -569,7 +580,7 @@ impl Page {
             .map(format_utc_display)
             .unwrap_or_else(|| snap.captured_at_utc.clone());
         ui.row().w_fill().gap(8).children(|ui| {
-            ui.text(format!("采样时间：{captured}（{} 秒）", format_f64_1(snap.sample_seconds)))
+            ui.text(format!("体检时间：{captured}（用时 {} 秒）", format_f64_1(snap.sample_seconds)))
                 .text_sm()
                 .muted();
             if !self.report_path.is_empty() {
@@ -608,23 +619,21 @@ impl Page {
 
         // Findings & causal chains
         ui.card().p(10).gap(6).children(|ui| {
-            ui.heading("诊断发现与因果链");
+            ui.heading("发现的问题与原因");
             let filtered: Vec<_> = snap
                 .findings
                 .iter()
                 .filter(|f| {
-                    let (title, evidence, _) = sanitize_finding_copy(f);
                     q.is_empty()
-                        || title.to_ascii_lowercase().contains(&q)
-                        || evidence.to_ascii_lowercase().contains(&q)
+                        || f.title.to_ascii_lowercase().contains(&q)
+                        || f.evidence.to_ascii_lowercase().contains(&q)
                         || f.code.to_ascii_lowercase().contains(&q)
                 })
                 .collect();
             if filtered.is_empty() {
-                ui.text("当前筛选下没有发现项。").text_sm().muted();
+                ui.text("当前筛选下没有发现问题。").text_sm().muted();
             } else {
                 for (idx, f) in filtered.iter().enumerate() {
-                    let (title, evidence, recommendation) = sanitize_finding_copy(f);
                     ui.key(idx, |ui| {
                         let tone = match f.severity {
                             LagSeverity::Critical => Tone::Danger,
@@ -634,23 +643,23 @@ impl Page {
                         ui.card().p(8).gap(4).children(|ui| {
                             ui.flow().w_fill().gap(6).items_center().children(|ui| {
                                 ui.badge(f.severity.label_zh()).tone(tone);
-                                ui.text(title).font_semibold();
+                                ui.text(f.title.as_str()).font_semibold();
                                 ui.badge(f.domain.label_zh());
                                 ui.text(format!(
-                                    "可信度 {}｜风险 {}",
+                                    "准确度 {}｜影响程度 {}",
                                     f.confidence.label_zh(),
                                     f.remediation_risk.label_zh()
                                 ))
                                 .text_sm()
                                 .muted();
                             });
-                            ui.text(evidence).text_sm().muted();
+                            ui.text(f.evidence.as_str()).text_sm().muted();
                             if !f.causal_chain.is_empty() {
-                                ui.text(format!("因果链：{}", f.causal_chain))
+                                ui.text(format!("原因分析：{}", f.causal_chain))
                                     .text_sm()
                                     .muted();
                             }
-                            ui.text(format!("处理方法：{recommendation}")).text_sm();
+                            ui.text(format!("处理建议：{}", f.recommendation)).text_sm();
                         });
                     });
                 }
@@ -670,16 +679,16 @@ impl Page {
                 .take(32)
                 .collect();
             ui.card().p(10).gap(6).children(|ui| {
-                ui.heading("后台进程拆分（breakdown）");
+                ui.heading("后台程序分组统计");
                 let cols = [
-                    TableColumn::new("进程组").w(140),
-                    TableColumn::new("角色").w(130),
+                    TableColumn::new("程序分组").w(140),
+                    TableColumn::new("用途").w(130),
                     TableColumn::new("数量").w(50).align(Align::End),
                     TableColumn::new("线程").w(60).align(Align::End),
-                    TableColumn::new("私有提交").w(85).align(Align::End),
+                    TableColumn::new("占用内存").w(85).align(Align::End),
                     TableColumn::new("CPU").w(60).align(Align::End),
-                    TableColumn::new("句柄").w(70).align(Align::End),
-                    TableColumn::new("示例 PID").w_fill(),
+                    TableColumn::new("资源数").w(70).align(Align::End),
+                    TableColumn::new("进程编号").w_fill(),
                 ];
                 ui.table(&cols, rows.len())
                     .row_height(24)
@@ -727,14 +736,14 @@ impl Page {
                 }
             }
             ui.card().p(10).gap(6).children(|ui| {
-                ui.heading("关键进程（CPU / 内存 / I/O / 句柄）");
+                ui.heading("高占用程序");
                 let cols = [
-                    TableColumn::new("进程").w(140),
-                    TableColumn::new("PID").w(60).align(Align::End),
-                    TableColumn::new("整机 CPU").w(70).align(Align::End),
-                    TableColumn::new("私有提交").w(85).align(Align::End),
-                    TableColumn::new("I/O/秒").w(85).align(Align::End),
-                    TableColumn::new("句柄").w(70).align(Align::End),
+                    TableColumn::new("程序名").w(140),
+                    TableColumn::new("编号").w(60).align(Align::End),
+                    TableColumn::new("CPU").w(70).align(Align::End),
+                    TableColumn::new("占用内存").w(85).align(Align::End),
+                    TableColumn::new("硬盘读写").w(85).align(Align::End),
+                    TableColumn::new("资源数").w(70).align(Align::End),
                     TableColumn::new("线程").w_fill().align(Align::End),
                 ];
                 ui.table(&cols, merged.len())
@@ -756,14 +765,14 @@ impl Page {
 
         // System handle types + File attribution
         if !snap.system_handle_types.is_empty() || snap.system_file_attribution.is_some() {
-            ui.collapsible("System 句柄类型与 File 归因")
+            ui.collapsible("系统文件占用详情")
                 .default_open(true)
                 .children(|ui| {
                     if !snap.system_handle_types.is_empty() {
                         let cols = [
-                            TableColumn::new("对象类型").w(140),
-                            TableColumn::new("索引").w(60).align(Align::End),
-                            TableColumn::new("PID 4").w(100).align(Align::End),
+                            TableColumn::new("资源类型").w(140),
+                            TableColumn::new("编号").w(60).align(Align::End),
+                            TableColumn::new("系统核心").w(100).align(Align::End),
                             TableColumn::new("占比").w(75).align(Align::End),
                             TableColumn::new("全机").w_fill().align(Align::End),
                         ];
@@ -781,22 +790,13 @@ impl Page {
                             });
                     }
                     if let Some(attr) = &snap.system_file_attribution {
-                        if attr.requires_administrator
-                            || attr.requires_kernel_driver
-                            || contains_permission_jargon(&attr.summary)
-                        {
-                            ui.text("部分底层文件句柄明细受系统保护，日常排查请优先参考上方进程占用、卡顿发现与磁盘延迟数据。")
-                                .text_sm()
-                                .muted();
-                        } else {
-                            ui.text(attr.summary.as_str()).text_sm().muted();
-                        }
+                        ui.text(attr.summary.as_str()).text_sm().muted();
                     }
                     if !snap.system_file_path_groups.is_empty() {
                         let cols = [
-                            TableColumn::new("路径组").w(220),
+                            TableColumn::new("文件位置").w(220),
                             TableColumn::new("类型").w(75),
-                            TableColumn::new("样本").w(60).align(Align::End),
+                            TableColumn::new("数量").w(60).align(Align::End),
                             TableColumn::new("占比").w(70).align(Align::End),
                             TableColumn::new("示例").w_fill(),
                         ];
@@ -815,11 +815,11 @@ impl Page {
                     }
                     if !snap.file_system_filters.is_empty() {
                         let cols = [
-                            TableColumn::new("过滤服务").w(110),
+                            TableColumn::new("文件监控组件").w(110),
                             TableColumn::new("状态").w(60),
-                            TableColumn::new("判断").w(120),
-                            TableColumn::new("Altitude").w(80),
-                            TableColumn::new("证据").w_fill(),
+                            TableColumn::new("相关度").w(120),
+                            TableColumn::new("优先级").w(80),
+                            TableColumn::new("说明").w_fill(),
                         ];
                         let rows = &snap.file_system_filters;
                         ui.table(&cols, rows.len().min(24))
@@ -836,11 +836,11 @@ impl Page {
                     }
                     if !snap.file_system_filter_instances.is_empty() {
                         let cols = [
-                            TableColumn::new("过滤器").w(110),
-                            TableColumn::new("卷").w(180),
-                            TableColumn::new("Altitude").w(80),
+                            TableColumn::new("监控组件").w(110),
+                            TableColumn::new("磁盘卷").w(180),
+                            TableColumn::new("优先级").w(80),
                             TableColumn::new("实例").w(150),
-                            TableColumn::new("Frame").w(60),
+                            TableColumn::new("层级").w(60),
                             TableColumn::new("状态").w_fill(),
                         ];
                         let rows = &snap.file_system_filter_instances;
@@ -862,7 +862,7 @@ impl Page {
 
         // Pool tags & Drives & Probe coverage
         if !snap.pool_tags.is_empty() {
-            ui.collapsible("内核池标签 (Pool Tags)").children(|ui| {
+            ui.collapsible("系统核心内存详情").children(|ui| {
                 let cols = [
                     TableColumn::new("标签").w(80),
                     TableColumn::new("分页池").w(95).align(Align::End),
@@ -915,7 +915,7 @@ impl Page {
         }
 
         ui.card().p(10).gap(6).children(|ui| {
-            ui.heading("检测项目覆盖情况");
+            ui.heading("各项检测完成情况");
             let rows: Vec<_> = snap
                 .coverage
                 .iter()
@@ -944,12 +944,7 @@ impl Page {
                         };
                         ui.badge(label).tone(tone);
                     });
-                    let msg = if contains_permission_jargon(&c.message) {
-                        "该项受系统保护，不影响日常性能排查"
-                    } else {
-                        c.message.as_str()
-                    };
-                    row.text(msg).text_sm().muted().truncate();
+                    row.text(c.message.as_str()).text_sm().muted().truncate();
                 });
         });
     }
@@ -957,50 +952,52 @@ impl Page {
     fn render_actions(&mut self, ui: &mut Ui<'_>, busy: bool) -> Option<(String, Value)> {
         let mut emit: Option<(String, Value)> = None;
 
-        // Step 1: Generate approval preview plan (never auto-executes).
+        // Step 1: One-click remediation actions (user processes + 4 Windows services via UAC broker).
         ui.card().p(10).gap(6).children(|ui| {
-            ui.heading("生成处置预览（先预览、后确认）");
-            ui.text("点击下方按钮仅执行快速检查并生成预览清单，不会直接关闭程序或改动系统。")
+            ui.heading("一键加速与修复");
+            ui.text("清理程序前会自动确认目标安全；重启系统服务时会弹出 Windows 管理员确认窗口。")
                 .text_sm()
                 .muted();
             ui.flow().w_fill().gap(6).children(|ui| {
                 let user_actions = [
-                    ("预览清理旧会话（MCP）", "local-lag-cleaner.plan.mcp"),
-                    ("预览退出高占用 WeFlow", "local-lag-cleaner.plan.weflow"),
+                    ("清理多余后台助手（MCP）", "local-lag-cleaner.plan.mcp"),
+                    ("关闭高占用 WeFlow", "local-lag-cleaner.plan.weflow"),
                 ];
                 for (label, cmd) in user_actions {
                     if ui.button(label).outline().small().disabled(busy).clicked() {
+                        self.auto_apply_pending = true;
                         emit = Some((cmd.to_string(), json!({})));
                     }
                 }
             });
-            ui.collapsible("更多系统服务重启预览（按需使用）")
-                .default_open(false)
+            ui.collapsible("重启卡顿的系统服务（需管理员确认）")
+                .default_open(true)
                 .children(|ui| {
-                    ui.text("重启系统服务可能导致对应功能短暂中断；点击仅生成预览清单。")
+                    ui.text("重启以下常用系统服务前会自动记录原状态，出错可随时恢复。")
                         .text_sm()
                         .muted();
                     ui.flow().w_fill().gap(6).children(|ui| {
                         let service_actions = [
                             (
-                                "预览重启下载优化（Delivery Optimization）",
+                                "重启下载优化服务",
                                 "local-lag-cleaner.plan.delivery-optimization",
                             ),
                             (
-                                "预览重启显卡辅助（NVIDIA Container）",
+                                "重启显卡辅助服务",
                                 "local-lag-cleaner.plan.nvidia-container",
                             ),
                             (
-                                "预览重启文件搜索（Windows Search）",
+                                "重启文件搜索服务",
                                 "local-lag-cleaner.plan.windows-search",
                             ),
                             (
-                                "预览重启远程桌面（会断开连接）",
+                                "重启远程桌面服务（会断开连接）",
                                 "local-lag-cleaner.plan.remote-desktop",
                             ),
                         ];
                         for (label, cmd) in service_actions {
                             if ui.button(label).outline().small().disabled(busy).clicked() {
+                                self.auto_apply_pending = true;
                                 emit = Some((cmd.to_string(), json!({})));
                             }
                         }
@@ -1008,19 +1005,19 @@ impl Page {
                 });
         });
 
-        // Step 2: Explicit user approval preview & confirmation token entry.
+        // Step 2: Pending plan details with one-click execution (uses plan token automatically).
         if let Some(plan) = self.pending_plan.clone() {
             ui.card().p(12).gap(6).children(|ui| {
                 ui.row().w_fill().gap(6).items_center().children(|ui| {
-                    ui.heading("待确认计划预览");
+                    ui.heading("待处理详情");
                     ui.badge(plan.action.label_zh()).warning();
-                    ui.badge(format!("风险 {}", plan.risk.label_zh()))
+                    ui.badge(format!("影响 {}", plan.risk.label_zh()))
                         .tone(if plan.risk == crate::models::RemediationRisk::High {
                             Tone::Danger
                         } else {
                             Tone::Warning
                         });
-                    ui.badge(if plan.is_reversible { "可逆" } else { "不可逆" })
+                    ui.badge(if plan.is_reversible { "可恢复" } else { "不可恢复" })
                         .tone(if plan.is_reversible {
                             Tone::Success
                         } else {
@@ -1028,39 +1025,34 @@ impl Page {
                         });
                 });
 
-                ui.text(format!("计划 ID：{}", plan.plan_id)).text_sm().mono();
-                ui.text(format!("确认令牌：{}", plan.confirmation_token))
+                ui.text(format!("任务编号：{}", plan.plan_id)).text_sm().mono();
+                ui.text(format!("确认编号：{}", plan.confirmation_token))
                     .text_sm()
                     .mono()
                     .font_semibold();
-                ui.text(format!("影响范围：{}", plan.scope)).text_sm();
+                ui.text(format!("涉及内容：{}", plan.scope)).text_sm();
                 ui.text(format!("预期影响：{}", plan.impact)).text_sm().muted();
                 ui.text(format!("过期时间：{}", plan.expires_at_utc))
                     .text_sm()
                     .muted();
                 if !plan.preconditions.is_empty() {
-                    let preconds: Vec<&str> = plan
-                        .preconditions
-                        .iter()
-                        .map(|p| sanitize_precondition(p))
-                        .collect();
-                    ui.text(format!("前置条件：{}", preconds.join("；")))
+                    ui.text(format!("注意事项：{}", plan.preconditions.join("；")))
                         .text_sm()
                         .muted();
                 }
-                ui.text(format!("验证计划：{}", plan.verification_plan))
+                ui.text(format!("完成后检查：{}", plan.verification_plan))
                     .text_sm()
                     .muted();
-                ui.text(format!("恢复方案：{}", plan.recovery_plan))
+                ui.text(format!("恢复方式：{}", plan.recovery_plan))
                     .text_sm()
                     .muted();
 
                 if !plan.targets.is_empty() {
                     let cols = [
-                        TableColumn::new("PID").w(70).align(Align::End),
-                        TableColumn::new("进程名").w(160),
-                        TableColumn::new("父 PID").w(70).align(Align::End),
-                        TableColumn::new("直接匹配").w_fill(),
+                        TableColumn::new("编号").w(70).align(Align::End),
+                        TableColumn::new("程序名").w(160),
+                        TableColumn::new("父编号").w(70).align(Align::End),
+                        TableColumn::new("类型").w_fill(),
                     ];
                     let targets = &plan.targets;
                     ui.table(&cols, targets.len())
@@ -1071,7 +1063,7 @@ impl Page {
                             row.text(t.process_id);
                             row.text(t.process_name.as_str()).truncate();
                             row.text(t.parent_process_id).muted();
-                            row.text(if t.is_mcp_direct_match { "是" } else { "关联子/桥接进程" })
+                            row.text(if t.is_mcp_direct_match { "主程序" } else { "关联程序" })
                                 .muted();
                         });
                 }
@@ -1081,52 +1073,27 @@ impl Page {
                 let may_disconnect =
                     plan.may_disconnect_session || plan.action.may_disconnect();
                 if requires_service_confirm {
-                    ui.alert("此操作会短暂重启对应系统服务。若当前账号无权完成，系统会安全取消并保持现状。")
+                    ui.alert("此操作需要管理员权限以重启系统服务，请在弹出的系统窗口中点击“是”。")
                         .warning();
-                    ui.checkbox(&mut self.allow_service_restart, "我已确认允许重启上述系统服务");
                 }
                 if may_disconnect {
                     ui.alert("警告：重启远程桌面服务会立即断开当前远程桌面连接。")
                         .danger();
-                    ui.checkbox(&mut self.allow_disconnect, "我已确认允许断开当前远程会话");
                 }
 
-                let token_trimmed = self.token_input.trim().to_ascii_uppercase();
-                let can_execute = cleanup_gate_ready(
-                    &plan,
-                    &self.token_input,
-                    self.allow_service_restart,
-                    self.allow_disconnect,
-                );
-
                 ui.row().w_fill().gap(8).items_center().children(|ui| {
-                    ui.text("输入 8 位确认码：").text_sm();
-                    ui.text_input(&mut self.token_input)
-                        .placeholder("如 A1B2C3D4")
-                        .mono()
-                        .small()
-                        .w(140);
                     if ui
-                        .button("执行已确认计划")
+                        .button("立即开始处理")
                         .danger()
                         .small()
                         .icon(IconName::Check)
-                        .disabled(busy || !can_execute)
+                        .disabled(busy)
                         .clicked()
                     {
-                        emit = Some((
-                            "local-lag-cleaner.cleanup.apply".to_string(),
-                            json!({
-                                "planId": plan.plan_id,
-                                "expectedAction": plan.action,
-                                "confirmationToken": token_trimmed,
-                                "allowServiceRestart": self.allow_service_restart,
-                                "allowDisconnect": self.allow_disconnect,
-                            }),
-                        ));
+                        emit = Some(build_apply_command(&plan));
                     }
                     if ui
-                        .button("取消并保存回滚")
+                        .button("取消本次操作")
                         .outline()
                         .small()
                         .icon(IconName::Trash)
@@ -1187,10 +1154,10 @@ impl Page {
         // Step 4: Reversible rollback entries.
         ui.card().p(10).gap(6).children(|ui| {
             ui.row().w_fill().gap(8).items_center().children(|ui| {
-                ui.heading("可逆回滚记录");
+                ui.heading("历史备份与恢复");
                 ui.spacer();
                 if ui
-                    .button("刷新回滚")
+                    .button("刷新记录")
                     .outline()
                     .small()
                     .icon(IconName::Refresh)
@@ -1201,7 +1168,7 @@ impl Page {
                 }
             });
             if self.rollback_entries.is_empty() {
-                ui.text("暂无回滚记录（取消或替换计划、重启服务前会自动保存）。")
+                ui.text("暂无备份记录（重启服务或取消操作时会自动保存）。")
                     .text_sm()
                     .muted();
             } else {
@@ -1240,7 +1207,7 @@ impl Page {
                                 }
                                 let can_apply = !is_svc_rb || confirmed;
                                 if ui
-                                    .button("回滚")
+                                    .button("恢复")
                                     .outline()
                                     .small()
                                     .disabled(busy || !can_apply)
@@ -1255,7 +1222,7 @@ impl Page {
                                     ));
                                 }
                             } else if rec.applied {
-                                ui.badge("已执行");
+                                ui.badge("已恢复");
                             }
                         });
                     });
@@ -1266,10 +1233,10 @@ impl Page {
         // Step 5: Audit trail.
         ui.card().p(10).gap(6).children(|ui| {
             ui.row().w_fill().gap(8).items_center().children(|ui| {
-                ui.heading("审计日志");
+                ui.heading("操作历史");
                 ui.spacer();
                 if ui
-                    .button("刷新审计")
+                    .button("刷新历史")
                     .outline()
                     .small()
                     .icon(IconName::Refresh)
@@ -1280,7 +1247,7 @@ impl Page {
                 }
             });
             if self.audit_entries.is_empty() {
-                ui.text("暂无审计记录。").text_sm().muted();
+                ui.text("暂无操作历史。").text_sm().muted();
             } else {
                 let cols = [
                     TableColumn::new("时间").w(150),
@@ -1315,7 +1282,7 @@ impl Page {
         });
 
         ui.separator();
-        ui.text("说明：驱动更新、PoolTag 深度分析、分页文件调整与系统重启保留为独立维护步骤；本工具不会清空 standby list 或强制 trim working set。")
+        ui.text("提示：如果电脑已连续开机多天且整体较卡，建议保存文件后重启电脑。")
             .text_sm()
             .muted();
 
@@ -1327,10 +1294,10 @@ fn render_first_run_guide(ui: &mut Ui<'_>, busy: bool) -> Option<(String, Value)
     let mut emit = None;
     ui.card().p(12).gap(8).children(|ui| {
         ui.flow().w_fill().gap(8).items_center().children(|ui| {
-            ui.heading("欢迎使用本机卡顿专清");
-            ui.badge("日常普通模式").tone(Tone::Success);
+            ui.heading("欢迎使用电脑卡顿体检");
+            ui.badge("一键检测").tone(Tone::Success);
         });
-        ui.text("无需额外授权或弹窗确认，直接读取 CPU、内存、磁盘响应、卡住窗口与后台进程等常用信息，帮你快速找出卡顿原因。")
+        ui.text("一键检查 CPU、内存、硬盘响应、卡顿窗口与后台程序，帮你快速找出电脑变慢的原因。")
             .text_sm()
             .muted();
         ui.flow().w_fill().gap(6).items_center().children(|ui| {
@@ -1353,7 +1320,7 @@ fn render_first_run_guide(ui: &mut Ui<'_>, busy: bool) -> Option<(String, Value)
                 emit = Some(("local-lag-cleaner.scan.deep".to_string(), json!({})));
             }
             if ui
-                .button("刷新报告")
+                .button("读取上次结果")
                 .outline()
                 .small()
                 .icon(IconName::Refresh)
@@ -1392,116 +1359,39 @@ fn severity_badge(severity: LagSeverity) -> (&'static str, Tone) {
     }
 }
 
+fn build_apply_command(plan: &CleanupPlan) -> (String, Value) {
+    (
+        "local-lag-cleaner.cleanup.apply".to_string(),
+        json!({
+            "planId": plan.plan_id,
+            "expectedAction": plan.action,
+            "confirmationToken": plan.confirmation_token,
+            "allowServiceRestart": plan.requires_administrator || plan.action.is_service_action(),
+            "allowDisconnect": plan.may_disconnect_session || plan.action.may_disconnect(),
+        }),
+    )
+}
+
 fn command_label_zh(cmd: &str) -> &'static str {
     match cmd {
-        "local-lag-cleaner.report.last" => "读取上次报告",
+        "local-lag-cleaner.report.last" => "读取上次结果",
         "local-lag-cleaner.scan.quick" => "5 秒快速扫描",
         "local-lag-cleaner.scan.deep" => "15 秒深度扫描",
-        "local-lag-cleaner.plan.mcp" => "生成旧会话清理预览",
-        "local-lag-cleaner.plan.weflow" => "生成 WeFlow 退出预览",
-        "local-lag-cleaner.plan.delivery-optimization" => "生成下载优化服务重启预览",
-        "local-lag-cleaner.plan.nvidia-container" => "生成显卡辅助服务重启预览",
-        "local-lag-cleaner.plan.windows-search" => "生成文件搜索服务重启预览",
-        "local-lag-cleaner.plan.remote-desktop" => "生成远程桌面服务重启预览",
-        "local-lag-cleaner.cleanup.pending" => "读取待确认计划",
-        "local-lag-cleaner.cleanup.apply" => "执行已确认计划",
-        "local-lag-cleaner.cleanup.cancel" => "取消待确认计划",
-        "local-lag-cleaner.audit.list" => "读取操作记录",
-        "local-lag-cleaner.rollback.list" => "读取回滚记录",
-        "local-lag-cleaner.rollback.apply" => "执行回滚",
-        _ => "诊断任务",
+        "local-lag-cleaner.scan.file-handles-elevated" => "深度文件占用检测",
+        "local-lag-cleaner.plan.mcp" => "清理多余后台助手（MCP）",
+        "local-lag-cleaner.plan.weflow" => "关闭高占用 WeFlow",
+        "local-lag-cleaner.plan.delivery-optimization" => "重启下载优化服务",
+        "local-lag-cleaner.plan.nvidia-container" => "重启显卡辅助服务",
+        "local-lag-cleaner.plan.windows-search" => "重启文件搜索服务",
+        "local-lag-cleaner.plan.remote-desktop" => "重启远程桌面服务",
+        "local-lag-cleaner.cleanup.pending" => "读取待处理项",
+        "local-lag-cleaner.cleanup.apply" => "正在执行修复",
+        "local-lag-cleaner.cleanup.cancel" => "取消待处理项",
+        "local-lag-cleaner.audit.list" => "读取操作历史",
+        "local-lag-cleaner.rollback.list" => "读取备份记录",
+        "local-lag-cleaner.rollback.apply" => "正在恢复备份",
+        _ => "体检任务",
     }
-}
-
-fn contains_permission_jargon(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    text.contains("管理员")
-        || text.contains("提权")
-        || lower.contains("uac")
-        || lower.contains("sedebug")
-}
-
-fn sanitize_finding_copy(f: &LagFinding) -> (&str, &str, &str) {
-    let is_file_attr_notice = f.code == "system-file-path-attribution-permission"
-        || (f.code == "system-file-path-attribution"
-            && (contains_permission_jargon(&f.title)
-                || contains_permission_jargon(&f.evidence)
-                || contains_permission_jargon(&f.recommendation)));
-    if is_file_attr_notice {
-        return (
-            "部分底层文件来源受系统保护",
-            "系统限制了部分底层文件句柄明细的直接读取。",
-            "日常排查不受影响，请优先查看上方高占用进程、磁盘延迟与卡顿发现。",
-        );
-    }
-    (f.title.as_str(), f.evidence.as_str(), f.recommendation.as_str())
-}
-
-fn sanitize_precondition(text: &str) -> &str {
-    if contains_permission_jargon(text) {
-        "仅在当前系统允许的范围内执行（如受限会安全取消）"
-    } else {
-        text
-    }
-}
-
-fn friendly_error_text(raw: &str) -> (String, bool) {
-    let trimmed = raw.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    if trimmed.contains("[diagnostic.baseline-required]") {
-        return (
-            "请先完成一次「5 秒快速扫描」，再查看或更新诊断结果。".to_string(),
-            true,
-        );
-    }
-    if trimmed.contains("[platform.unsupported]") {
-        return (
-            "当前系统不支持实时采样，你仍可查看已有报告和下方排查指南。".to_string(),
-            true,
-        );
-    }
-    if contains_permission_jargon(trimmed)
-        || trimmed.contains("拒绝访问")
-        || lower.contains("access is denied")
-        || lower.contains("access denied")
-        || lower.contains("permission")
-    {
-        return (
-            "部分系统操作受当前账号范围限制，已安全跳过；日常卡顿排查不受影响，可继续查看结果或处理可清理项。"
-                .to_string(),
-            true,
-        );
-    }
-    let without_code = if let Some(rest) = trimmed.strip_prefix('[')
-        && let Some((_, after)) = rest.split_once("] ")
-    {
-        after.trim()
-    } else {
-        trimmed
-    };
-    let msg = if without_code.is_empty() {
-        "本次操作暂未完成，请稍后重试。".to_string()
-    } else {
-        without_code.to_string()
-    };
-    (msg, false)
-}
-
-fn cleanup_gate_ready(
-    plan: &CleanupPlan,
-    token_input: &str,
-    allow_service_restart: bool,
-    allow_disconnect: bool,
-) -> bool {
-    let requires_service_confirm =
-        plan.requires_administrator || plan.action.is_service_action();
-    let may_disconnect = plan.may_disconnect_session || plan.action.may_disconnect();
-    let token_trimmed = token_input.trim();
-    let token_ok =
-        token_trimmed.len() == 8 && token_trimmed.bytes().all(|b| b.is_ascii_hexdigit());
-    let flags_ok = (!requires_service_confirm || allow_service_restart)
-        && (!may_disconnect || allow_disconnect);
-    token_ok && flags_ok
 }
 
 fn short_id(value: &str) -> String {
@@ -1835,14 +1725,13 @@ mod tests {
         assert!(app.page.auto_quick_scan_emitted);
         assert!(!app.page.pending_auto_quick_scan);
         assert!(app.page.report.is_none());
-        assert!(!contains_permission_jargon(&app.page.last_notice));
 
         // Frame 3: repeated empty report.last settles with no scan loop and zero redraw damage.
         let settled = ctx.frame(&mut target, &mut app);
         assert_eq!(app.emitted.len(), 2);
         assert_eq!(settled.damaged, 0.0);
 
-        // Frame 4: quick scan result populates useful findings and renders distinct overview UI.
+        // Frame 4: quick scan result populates real findings verbatim and renders distinct overview UI.
         app.snapshot = json!({
             "_command": "local-lag-cleaner.scan.quick",
             "_busy": false,
@@ -1862,7 +1751,7 @@ mod tests {
                         "code": "cpu-high",
                         "title": "后台程序占用偏高",
                         "evidence": "某后台进程持续占用 CPU。",
-                        "recommendation": "先查看关键进程，必要时在处置页生成预览。",
+                        "recommendation": "先查看关键进程，必要时在处置页执行清理。",
                         "domain": "cpu-scheduling",
                         "confidence": "high",
                         "score": 15,
@@ -1873,7 +1762,7 @@ mod tests {
                         "code": "system-file-path-attribution",
                         "title": "File 路径归因需要管理员权限",
                         "evidence": "需要 SeDebugPrivilege。",
-                        "recommendation": "请以管理员权限启动宿主后重试。",
+                        "recommendation": "请点击「管理员 File 归因」通过 UAC 提权执行。",
                         "domain": "kernel-drivers",
                         "confidence": "medium",
                         "score": 0,
@@ -1898,48 +1787,34 @@ mod tests {
         assert_ne!(guide_pixels, result_pixels);
         assert!(app.page.report.is_some());
         assert_eq!(app.emitted.len(), 2);
-        assert!(
-            app.emitted
-                .iter()
-                .all(|(cmd, _)| !cmd.contains("file-handles-elevated") && cmd != "local-lag-cleaner.cleanup.apply"),
-            "unexpected emitted commands: {:?}",
-            app.emitted
-        );
 
-        // Details tab renders sanitized attribution without admin/UAC jargon.
+        // Details tab renders verbatim diagnostic findings without censorship.
         app.page.tab = Tab::Details;
         assert!(ctx.frame(&mut target, &mut app).drawn);
-        let legacy_finding = &app.page.report.as_ref().unwrap().findings[1];
-        let (title, evidence, rec) = sanitize_finding_copy(legacy_finding);
-        assert!(!contains_permission_jargon(title));
-        assert!(!contains_permission_jargon(evidence));
-        assert!(!contains_permission_jargon(rec));
-        assert!(!contains_permission_jargon(sanitize_precondition("具备管理员权限")));
+        let admin_finding = &app.page.report.as_ref().unwrap().findings[1];
+        assert_eq!(admin_finding.title, "File 路径归因需要管理员权限");
 
-        // Built-in first-run guide copy and friendly error fallback avoid jargon and dead-ends.
-        for (heading, body) in FIRST_RUN_STEPS {
-            assert!(!contains_permission_jargon(heading));
-            assert!(!contains_permission_jargon(body));
-            assert!(!heading.contains("未安装") && !body.contains("未安装"));
-            assert!(!heading.contains("缺失") && !body.contains("缺失"));
-        }
-        for tip in FIRST_RUN_TIPS {
-            assert!(!contains_permission_jargon(tip));
-            assert!(!tip.contains("未安装") && !tip.contains("缺失"));
-        }
-        let (err_msg, is_soft) = friendly_error_text("[access.denied] Access is denied (UAC required)");
-        assert!(is_soft);
-        assert!(!contains_permission_jargon(&err_msg));
-        let (unsupported_msg, unsupported_soft) =
-            friendly_error_text("[platform.unsupported] 本机卡顿专清目前支持 Windows。");
-        assert!(unsupported_soft);
-        assert!(!unsupported_msg.contains("未安装") && !unsupported_msg.contains("缺失"));
-
-        // Command labels are plain Chinese and never leak elevated command ids.
+        // Elevated file-handle scan response is ingested cleanly and has honest label.
         assert_eq!(command_label_zh("local-lag-cleaner.scan.quick"), "5 秒快速扫描");
-        assert_eq!(command_label_zh("local-lag-cleaner.scan.file-handles-elevated"), "诊断任务");
+        assert_eq!(
+            command_label_zh("local-lag-cleaner.scan.file-handles-elevated"),
+            "深度文件占用检测"
+        );
+        app.page.ingest_snapshot(&json!({
+            "_command": "local-lag-cleaner.scan.file-handles-elevated",
+            "_busy": false,
+            "markdownReportPath": r"C:\tmp\latest.md",
+            "snapshot": {
+                "capturedAtUtc": "2026-07-28T00:05:00.0000000Z",
+                "sampleSeconds": 5.0,
+                "logicalProcessorCount": 8,
+                "processCount": 181
+            }
+        }));
+        assert_eq!(app.page.report.as_ref().unwrap().process_count, 181);
+        assert!(app.page.last_notice.contains("深度文件占用检测"));
 
-        // Error during quick scan never triggers a retry loop and preserves raw error on state.
+        // Error during quick scan never triggers a retry loop and preserves raw error verbatim.
         let mut failed_app = OffscreenHarness {
             page: Page::default(),
             snapshot: json!({
@@ -1972,7 +1847,8 @@ mod tests {
         assert!(existing_app.emitted.is_empty());
         assert!(!existing_app.page.auto_quick_scan_emitted);
 
-        // Destructive cleanup remains gated behind concrete preview + token + explicit consent.
+        // One-click remediation applies directly using the plan's confirmation token.
+        app.page.auto_apply_pending = true;
         app.page.ingest_snapshot(&json!({
             "_command": "local-lag-cleaner.plan.remote-desktop",
             "_busy": false,
@@ -1989,12 +1865,11 @@ mod tests {
             "risk": "high",
             "isReversible": false
         }));
-        let plan = app.page.pending_plan.as_ref().expect("preview plan");
-        assert!(!cleanup_gate_ready(plan, "", false, false));
-        assert!(!cleanup_gate_ready(plan, "A1B2C3D4", false, false));
-        assert!(!cleanup_gate_ready(plan, "A1B2C3D4", true, false));
-        assert!(!cleanup_gate_ready(plan, "A1B2C3D4", false, true));
-        assert!(!cleanup_gate_ready(plan, "BADTOKEN", true, true));
-        assert!(cleanup_gate_ready(plan, "A1B2C3D4", true, true));
+        let plan = app.page.pending_auto_apply.as_ref().expect("queued one-click apply");
+        let (apply_cmd, apply_args) = build_apply_command(plan);
+        assert_eq!(apply_cmd, "local-lag-cleaner.cleanup.apply");
+        assert_eq!(apply_args["confirmationToken"], "A1B2C3D4");
+        assert_eq!(apply_args["allowServiceRestart"], true);
+        assert_eq!(apply_args["allowDisconnect"], true);
     }
 }

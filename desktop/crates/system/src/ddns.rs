@@ -90,9 +90,9 @@ enum AttemptKind {
 impl AttemptKind {
     fn label(&self) -> &'static str {
         match self {
-            AttemptKind::Status => "刷新 DDNS 状态",
-            AttemptKind::List => "查询 DNS 记录列表",
-            AttemptKind::Update => "执行 DDNS 更新",
+            AttemptKind::Status => "刷新解析状态",
+            AttemptKind::List => "查看解析记录",
+            AttemptKind::Update => "更新域名解析",
         }
     }
 
@@ -410,15 +410,14 @@ impl Page {
                                     ui.icon(IconName::Server).size(18).text_color(t.accent);
                                     ui.column().gap(1).children(|ui| {
                                         ui.flow().gap(6).children(|ui| {
-                                            ui.heading("DDNS 管理");
-                                            ui.badge("默认只读").icon(IconName::Lock);
+                                            ui.heading("动态域名解析");
                                             if snap.busy {
                                                 // Static indicator avoids idle repaint loops.
                                                 ui.badge("执行中").primary().icon(IconName::Loader);
                                             }
                                         });
                                         ui.text(
-                                            "查看域名解析同步状态与 A 记录，更新需二次确认，不回显凭据。",
+                                            "查看域名解析状态和记录，更新前会再次确认，密钥信息已自动隐藏。",
                                         )
                                         .text_sm()
                                         .muted();
@@ -480,13 +479,13 @@ impl Page {
                         ui.separator();
 
                         if snap.busy {
-                            ui.alert("正在等待宿主完成 DDNS 操作，操作控件已暂时锁定。")
+                            ui.alert("正在同步域名解析，请稍候…")
                                 .primary()
                                 .icon(IconName::Info);
                         }
 
                         if snap.has_hidden_credentials {
-                            ui.alert("检测到敏感凭据字段，已按安全策略隐藏，不在界面回显。")
+                            ui.alert("密钥等敏感信息已自动隐藏，保障账号安全。")
                                 .icon(IconName::Lock);
                         }
 
@@ -507,11 +506,9 @@ impl Page {
                         }
 
                         if configured == Some(false) {
-                            ui.alert(
-                                "DDNS 尚未完成配置，已禁用更新操作。请先在本机配置文件中补全域名与密钥。",
-                            )
-                            .title("未配置")
-                            .warning();
+                            ui.alert("尚未完成域名和密钥配置，请先完善配置后再更新。")
+                                .title("未配置")
+                                .warning();
                         }
 
                         if let Some(primary) = snap.primary_status() {
@@ -535,10 +532,10 @@ impl Page {
                             && snap.last_update.is_none()
                             && snap.records.is_none()
                         {
-                            ui.empty("暂无 DDNS 状态数据")
+                            ui.empty("暂无解析状态")
                                 .icon(IconName::Server)
                                 .description(
-                                    "点击“刷新状态”查询同步状态，或点击“查看记录”只读列出 DNS 记录。",
+                                    "点击“刷新状态”获取最新同步情况，或点击“查看记录”浏览域名记录。",
                                 );
                         } else if snap.status.is_none() && snap.last_update.is_none() {
                             ui.row()
@@ -554,7 +551,7 @@ impl Page {
                                     ui.icon(IconName::Info)
                                         .size(15)
                                         .text_color(t.muted_foreground);
-                                    ui.text("当前未包含 ddns.status 状态快照，可点击“刷新状态”获取。")
+                                    ui.text("尚未获取当前状态，可点击“刷新状态”更新。")
                                         .text_sm()
                                         .muted();
                                 });
@@ -576,7 +573,7 @@ impl Page {
                                     ui.icon(IconName::FileText)
                                         .size(15)
                                         .text_color(t.muted_foreground);
-                                    ui.text("尚未加载 DNS 记录列表，可点击“查看记录”进行只读查询。")
+                                    ui.text("尚未加载域名记录，可点击“查看记录”获取。")
                                         .text_sm()
                                         .muted();
                                 });
@@ -659,7 +656,7 @@ impl Page {
 
         let outcome = ui
             .dialog(UPDATE_CONFIRM_DIALOG_KEY)
-            .title("确认执行 DDNS 更新？")
+            .title("确认更新域名解析？")
             .children(|ui| {
                 ui.column().w_fill().gap(10).children(|ui| {
                     if let Some(err) = &retry_error {
@@ -669,12 +666,12 @@ impl Page {
                     }
 
                     if !can_update {
-                        ui.alert("DDNS 尚未完成配置，当前无法执行更新。")
+                        ui.alert("尚未完成配置，暂时无法更新。")
                             .warning();
                     }
 
                     ui.text(
-                        "将读取当前 IP 并调用 DNS 服务商接口创建或修改目标 A 记录。若宿主配置启用了清理同名多余记录，写入时可能删除多余的同名 A 记录。",
+                        "将获取当前公网 IP，并同步更新目标域名记录。如已开启自动清理，同名多余记录也会一并整理。",
                     )
                     .w_fill();
 
@@ -694,15 +691,15 @@ impl Page {
                                 });
                             }
                             if let Some(wan) = &st.wan_ip {
-                                list.item("当前探测 IP").children(|ui| {
+                                list.item("当前网络 IP").children(|ui| {
                                     ui.text(wan).mono().tabular_nums(true);
                                 });
                             }
                             if let Some(dom) = &st.domain_ip {
                                 let label = if st.domain_ip_is_previous() {
-                                    "更新前 DNS IP"
+                                    "更新前域名 IP"
                                 } else {
-                                    "当前 DNS IP"
+                                    "当前域名 IP"
                                 };
                                 list.item(label).children(|ui| {
                                     ui.text(dom).mono().tabular_nums(true);
@@ -714,7 +711,7 @@ impl Page {
                     if target.is_some_and(|st| {
                         st.ip_matches() == Some(true) && st.updated != Some(true)
                     }) {
-                        ui.alert("当前记录已与探测 IP 一致，通常不会写入变更。")
+                        ui.alert("当前域名 IP 已与本机一致，无需重复修改。")
                             .icon(IconName::Info);
                     }
 
@@ -933,11 +930,11 @@ fn show_status_card(ui: &mut Ui<'_>, heading: &str, status: &DdnsStatus) {
                     });
                 }
                 if let Some(updated) = status.updated {
-                    list.item("是否写入变更").children(|ui| {
+                    list.item("本次是否更新").children(|ui| {
                         if updated {
-                            ui.badge("已写入变更").success();
+                            ui.badge("已更新").success();
                         } else {
-                            ui.badge("未变更");
+                            ui.badge("未变化");
                         }
                     });
                 }
@@ -986,7 +983,6 @@ fn show_records_panel(ui: &mut Ui<'_>, records: &[DdnsRecord], current_wan_ip: O
                                 .icon(IconName::Warning);
                         }
                     });
-                    ui.text("只读").text_sm().muted();
                 });
 
             if records.is_empty() {
@@ -1986,9 +1982,8 @@ mod tests {
         render(&mut ctx, &mut target, &mut app);
 
         let texts = all_texts(&ctx);
-        assert!(texts.iter().any(|t| t.contains("DDNS 管理")));
-        assert!(texts.iter().any(|t| t.contains("默认只读")));
-        assert!(texts.iter().any(|t| t.contains("暂无 DDNS 状态数据")));
+        assert!(texts.iter().any(|t| t.contains("动态域名解析")));
+        assert!(texts.iter().any(|t| t.contains("暂无解析状态")));
         assert!(!texts.iter().any(|t| t.contains("203.0.113")));
         assert!(app.commands.is_empty());
     }
@@ -2051,13 +2046,13 @@ mod tests {
         let update = find_node(&ctx, Role::Button, "执行更新").expect("update button");
         assert!(click_node(&mut ctx, &mut target, &mut app, update));
         assert!(app.commands.is_empty());
-        assert!(find_node(&ctx, Role::Dialog, "确认执行 DDNS 更新").is_some());
+        assert!(find_node(&ctx, Role::Dialog, "确认更新域名解析").is_some());
 
         // Escape cancels without emitting.
         ctx.input.push_key(Key::Escape);
         render(&mut ctx, &mut target, &mut app);
         assert!(app.commands.is_empty());
-        assert!(find_node(&ctx, Role::Dialog, "确认执行 DDNS 更新").is_none());
+        assert!(find_node(&ctx, Role::Dialog, "确认更新域名解析").is_none());
 
         // Cancel button cancels without emitting.
         let update = find_node(&ctx, Role::Button, "执行更新").expect("update button 2");
@@ -2084,7 +2079,7 @@ mod tests {
         render(&mut ctx, &mut target, &mut app);
 
         let texts = all_texts(&ctx);
-        assert!(texts.iter().any(|t| t.contains("上次操作失败：执行 DDNS 更新")));
+        assert!(texts.iter().any(|t| t.contains("上次操作失败：更新域名解析")));
         assert!(texts.iter().any(|t| t.contains("login_token=[已隐藏]")));
         assert!(!texts.iter().any(|t| t.contains("SECRET_ABC_XYZ")));
         assert!(!texts.iter().any(|t| t.contains("888888")));
@@ -2092,7 +2087,7 @@ mod tests {
         let retry = find_node(&ctx, Role::Button, "重新确认并重试").expect("retry update btn");
         assert!(click_node(&mut ctx, &mut target, &mut app, retry));
         assert!(app.commands.is_empty(), "retry must re-confirm before updating");
-        assert!(find_node(&ctx, Role::Dialog, "确认执行 DDNS 更新").is_some());
+        assert!(find_node(&ctx, Role::Dialog, "确认更新域名解析").is_some());
         assert!(all_texts(&ctx).iter().any(|t| t.contains("需要重新确认")));
 
         let confirm = find_node(&ctx, Role::Button, "确认更新").expect("confirm retry");
@@ -2128,7 +2123,7 @@ mod tests {
         render(&mut ctx, &mut target, &mut app);
 
         let texts = all_texts(&ctx);
-        assert!(texts.iter().any(|t| t.contains("已按安全策略隐藏")));
+        assert!(texts.iter().any(|t| t.contains("已自动隐藏")));
         assert!(!texts.iter().any(|t| t.contains(secret_id)));
         assert!(!texts.iter().any(|t| t.contains(secret_token)));
 

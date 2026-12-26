@@ -40,8 +40,12 @@ impl Core{
                             let t=mpt_catalog::find(id)?;
                             if !core.catalog.read().enabled(t){return None;}
                         }
-                        // The preview can run alongside the installed client.
-                        if std::env::var_os("MPT_RUST_DEV").is_some()&&v["isUser"]!=true{return None;}
+                        if (std::env::var("MPT_DISABLE_GLOBAL_HOTKEYS").as_deref() == Ok("1")
+                            || std::env::var("MPT_SKIP_DEV_HOTKEYS").as_deref() == Ok("1"))
+                            && v["isUser"] != true
+                        {
+                            return None;
+                        }
                         let id=v["id"].as_str()?;
                         let gesture=v["gesture"].as_str()?.trim();
                         if gesture.is_empty(){return None;}

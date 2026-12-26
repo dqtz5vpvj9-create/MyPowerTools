@@ -49,4 +49,6 @@ pub use store::{
 };
 
 #[cfg(feature = "ui")]
+mod qr;
+#[cfg(feature = "ui")]
 pub mod ui;

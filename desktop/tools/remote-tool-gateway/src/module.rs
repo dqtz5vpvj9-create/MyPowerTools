@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 use tokio::sync::Mutex as AsyncMutex;
@@ -12,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 use crate::dispatcher::{CallbackDispatcher, CoreDispatchCallback, CoreDispatcher, FailClosedDispatcher};
 use crate::redaction::redact_text;
 use crate::service::{ChangeListener, RemoteToolGatewayOptions, RemoteToolGatewayService};
-use crate::store::{SecretStore, UnavailableSecretStore};
+use crate::store::{LocalFileSecretStore, SecretStore};
 use crate::tailnet::{is_loopback, try_parse_tailnet};
 use crate::wire::{DEFAULT_PORT, FILE_TRANSFER_PORT, MODULE_ID, commands};
 
@@ -35,8 +36,8 @@ struct ModuleState {
 
 /// Shared per-data-root gateway handle managing `preferences.json` and [`RemoteToolGatewayService`].
 ///
-/// Defaults to [`FailClosedDispatcher`] and [`UnavailableSecretStore`] so neither command
-/// execution nor credential storage ever falls back silently.
+/// Defaults to [`FailClosedDispatcher`] for command execution and [`LocalFileSecretStore`] for
+/// standalone credential persistence (hosts may still inject an OS vault via `set_secret_store`).
 pub struct GatewayHandle {
     root: PathBuf,
     service: AsyncMutex<Arc<RemoteToolGatewayService>>,
@@ -50,7 +51,7 @@ pub struct GatewayHandle {
 
 impl GatewayHandle {
     pub fn new(root: PathBuf, allow_loopback_for_tests: bool) -> Self {
-        let secrets: Arc<dyn SecretStore> = Arc::new(UnavailableSecretStore);
+        let secrets: Arc<dyn SecretStore> = Arc::new(LocalFileSecretStore::new(&root));
         let dispatcher: Arc<dyn CoreDispatcher> = Arc::new(FailClosedDispatcher);
         let options = RemoteToolGatewayOptions {
             allow_loopback_transport: allow_loopback_for_tests,
@@ -87,7 +88,7 @@ impl GatewayHandle {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
-            .unwrap_or_else(|| Arc::new(UnavailableSecretStore))
+            .unwrap_or_else(|| Arc::new(LocalFileSecretStore::new(&self.root)))
     }
 
     fn current_listeners(&self) -> Vec<ChangeListener> {
@@ -439,30 +440,116 @@ impl GatewayHandle {
         })
     }
 
+    async fn try_recover_listener(&self, service: &Arc<RemoteToolGatewayService>) -> bool {
+        if !self.setting_bool("listenerEnabled") {
+            return true;
+        }
+        let available = service.available_tailnet_addresses();
+        let port_i64 = self.setting_i64("port");
+        let Ok(port) = u16::try_from(port_i64) else {
+            return false;
+        };
+
+        if service.listener_running().await {
+            let current = service.listener_address().await;
+            let current_ip: Option<std::net::IpAddr> = current.parse().ok();
+            let current_is_loopback = current_ip.is_some_and(is_loopback);
+            let current_still_present = current_ip.is_some_and(|ip| available.contains(&ip));
+            if current_is_loopback || current_still_present || available.is_empty() {
+                return true;
+            }
+            // Tailscale IP changed; rebind to the new Tailscale address.
+            let next_ip = available[0].to_string();
+            let _op = self.operations.lock().await;
+            if !self.setting_bool("listenerEnabled") {
+                return true;
+            }
+            match service.start_listener(&next_ip, port).await {
+                Ok(_) => {
+                    {
+                        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                        st.settings
+                            .insert("listenAddress".to_owned(), Value::String(next_ip));
+                        st.listener_error.clear();
+                    }
+                    let _ = self.persist_settings().await;
+                    return true;
+                }
+                Err(err) => {
+                    self.state.lock().unwrap_or_else(|e| e.into_inner()).listener_error =
+                        redact_text(&err.to_string());
+                    return false;
+                }
+            }
+        }
+
+        // Listener is enabled but not currently running (e.g. Tailscale not yet up at boot).
+        let _op = self.operations.lock().await;
+        if !self.setting_bool("listenerEnabled") || service.listener_running().await {
+            return true;
+        }
+        let configured = self.setting_string("listenAddress");
+        let configured_valid = configured
+            .parse::<std::net::IpAddr>()
+            .ok()
+            .is_some_and(|ip| {
+                available.contains(&ip) || (self.allow_loopback_for_tests && is_loopback(ip))
+            });
+        let address = if configured_valid {
+            configured
+        } else if let Some(first_ip) = available.first() {
+            first_ip.to_string()
+        } else {
+            configured
+        };
+        if address.is_empty() {
+            return false;
+        }
+        match service.start_listener(&address, port).await {
+            Ok(_) => {
+                {
+                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.settings
+                        .insert("listenAddress".to_owned(), Value::String(address));
+                    st.listener_error.clear();
+                }
+                let _ = self.persist_settings().await;
+                true
+            }
+            Err(err) => {
+                self.state.lock().unwrap_or_else(|e| e.into_inner()).listener_error =
+                    redact_text(&err.to_string());
+                false
+            }
+        }
+    }
+
     pub async fn run_service(&self, unit: String, cancel: CancellationToken) -> anyhow::Result<()> {
         let service = self.ensure_initialized().await?;
         service
             .audit
             .record("service-start", "", "", "", "", "starting", &format!("unit={unit}"));
 
-        // Listener is off by default; when disabled, zero sockets are bound and we block silently.
-        if self.setting_bool("listenerEnabled") {
-            let mut address = self.setting_string("listenAddress");
-            if address.is_empty()
-                && let Some(first_ip) = service.available_tailnet_addresses().first()
-            {
-                address = first_ip.to_string();
-            }
-            let port_i64 = self.setting_i64("port");
-            if let Ok(port) = u16::try_from(port_i64)
-                && let Err(err) = service.start_listener(&address, port).await
-            {
-                self.state.lock().unwrap_or_else(|e| e.into_inner()).listener_error =
-                    redact_text(&err.to_string());
+        // Listener is off by default; when enabled, attempt initial bind and recover on
+        // Tailscale / network changes while sleeping quietly when healthy or disabled.
+        let mut healthy = self.try_recover_listener(&service).await;
+
+        loop {
+            let sleep_dur = if !self.setting_bool("listenerEnabled") {
+                Duration::from_secs(15)
+            } else if healthy {
+                Duration::from_secs(10)
+            } else {
+                Duration::from_secs(5)
+            };
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                _ = tokio::time::sleep(sleep_dur) => {
+                    healthy = self.try_recover_listener(&service).await;
+                }
             }
         }
 
-        cancel.cancelled().await;
         service.shutdown().await;
         self.state.lock().unwrap_or_else(|e| e.into_inner()).initialized = false;
         Ok(())

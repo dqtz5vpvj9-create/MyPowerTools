@@ -86,6 +86,24 @@ pub fn resolve_backend(
         .unwrap_or(resolved);
     }
 
+    if backend_id == "snow-shot" {
+        return match normalize_override(env, platform, executable_override) {
+            Ok(Some(path)) => found(env, platform, &path),
+            Ok(None) => {
+                let discovered = match platform {
+                    ScreenshotPlatform::Windows => find_windows(env),
+                    ScreenshotPlatform::MacOs => find_mac(env),
+                    ScreenshotPlatform::Linux => find_linux(env),
+                };
+                match discovered {
+                    Some(path) => found(env, platform, &path),
+                    None => missing(platform, install_hint_for(platform)),
+                }
+            }
+            Err(err) => missing(platform, &err),
+        };
+    }
+
     match normalize_override(env, platform, executable_override) {
         Ok(Some(path)) => found(env, platform, &path),
         Ok(None) => {

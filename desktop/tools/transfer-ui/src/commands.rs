@@ -267,39 +267,72 @@ pub fn cloud_authorize_begin_args(provider_id: &str, account_id: Option<&str>) -
     Value::Object(map)
 }
 
-/// Returns a safe Chinese message for errors without leaking secrets or stack traces.
-pub fn sanitize_error(command: &str, raw_error: &str) -> String {
+/// Returns a user-visible error message preserving real network/pairing/auth diagnostics
+/// while redacting only embedded secret/token values.
+pub fn sanitize_error(_command: &str, raw_error: &str) -> String {
     let trimmed = raw_error.trim();
     if trimmed.is_empty() {
         return "操作未完成，请重试。".to_owned();
     }
-    if is_secret_command(command) {
-        return "私密凭据或连接码操作未完成，请检查输入内容和连接状态后重试。".to_owned();
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.contains("http://")
-        || lower.contains("https://")
-        || lower.contains("mpt://")
-        || lower.contains("connection refused")
-    {
-        return "操作未完成，请重试。连接详情可在诊断中查看。".to_owned();
-    }
-    if lower.contains("cookie")
-        || lower.contains("refreshtoken")
-        || lower.contains("refresh_token")
-        || lower.contains("password")
-        || lower.contains("authorization:")
-        || lower.contains("bearer ")
-        || lower.contains("token=")
-        || lower.contains("depositkey")
-        || lower.contains("ownerkey")
-    {
-        return "操作未完成，请检查账号凭据状态后重试。".to_owned();
-    }
-    // Truncate overly verbose errors while preserving concise Chinese backend messages.
-    let mut out = trimmed.chars().take(180).collect::<String>();
-    if trimmed.chars().count() > 180 {
+    let cleaned = redact_inline_secrets(trimmed);
+    let mut out = cleaned.chars().take(480).collect::<String>();
+    if cleaned.chars().count() > 480 {
         out.push('…');
+    }
+    out
+}
+
+fn starts_with_ascii_ci(haystack: &str, needle: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let nb = needle.as_bytes();
+    hb.len() >= nb.len() && hb[..nb.len()].eq_ignore_ascii_case(nb)
+}
+
+fn is_secret_delim(ch: char) -> bool {
+    ch.is_whitespace() || matches!(ch, '&' | ';' | ',' | '"' | '\'' | ')' | ']' | '}')
+}
+
+fn redact_inline_secrets(input: &str) -> String {
+    const PREFIXES: &[(&str, &str)] = &[
+        ("mpt://pair/", "mpt://pair/[redacted]"),
+        ("mpt://assistant/", "mpt://assistant/[redacted]"),
+        ("mpt://cloud/", "mpt://cloud/[redacted]"),
+        ("authorization: bearer ", "Authorization: Bearer [redacted]"),
+        ("bearer ", "Bearer [redacted]"),
+        ("refresh_token=", "refresh_token=[redacted]"),
+        ("refreshtoken=", "refreshToken=[redacted]"),
+        ("password=", "password=[redacted]"),
+        ("cookie=", "cookie=[redacted]"),
+        ("depositkey=", "depositKey=[redacted]"),
+        ("ownerkey=", "ownerKey=[redacted]"),
+        ("token=", "token=[redacted]"),
+    ];
+
+    let mut out = String::with_capacity(input.len());
+    let mut idx = 0;
+    while idx < input.len() {
+        let rest = &input[idx..];
+        let mut matched = false;
+        for &(pat, replacement) in PREFIXES {
+            if starts_with_ascii_ci(rest, pat) {
+                out.push_str(replacement);
+                let after = idx + pat.len();
+                let tail = &input[after..];
+                let skip = tail
+                    .char_indices()
+                    .find(|&(_, ch)| is_secret_delim(ch))
+                    .map(|(off, _)| off)
+                    .unwrap_or(tail.len());
+                idx = after + skip;
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            let ch = rest.chars().next().unwrap();
+            out.push(ch);
+            idx += ch.len_utf8();
+        }
     }
     out
 }
@@ -326,13 +359,18 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_error_suppresses_secrets_and_urls() {
-        let msg = sanitize_error(PAIR_IMPORT, "bad token mpt://pair/secret-xyz");
+    fn sanitize_error_redacts_secrets_while_preserving_diagnostics() {
+        let msg = sanitize_error(PAIR_IMPORT, "连接码无效：mpt://pair/secret-xyz");
+        assert!(msg.contains("连接码无效"));
         assert!(!msg.contains("secret-xyz"));
-        assert!(!msg.contains("mpt://pair/"));
+        assert!(msg.contains("mpt://pair/[redacted]"));
 
-        let url_msg = sanitize_error(ASSISTANT_SYNC, "failed connecting to https://example.com/dav");
-        assert!(!url_msg.contains("https://"));
+        let url_msg = sanitize_error(
+            ASSISTANT_SYNC,
+            "failed connecting to https://example.com/dav: connection refused",
+        );
+        assert!(url_msg.contains("https://example.com/dav"));
+        assert!(url_msg.contains("connection refused"));
 
         let ok_msg = sanitize_error(ASSISTANT_CANCEL, "条目已送达，无法取消。");
         assert_eq!(ok_msg, "条目已送达，无法取消。");
@@ -359,17 +397,15 @@ mod tests {
 
     #[test]
     fn sanitize_error_catches_case_insensitive_secret_markers() {
-        for raw in [
-            "Refresh_Token=xyz",
-            "Authorization: Bearer secret-123",
-            "bad mpt://assistant/opaque",
-            "ownerKey missing",
+        for (raw, secret) in [
+            ("Refresh_Token=xyz failed", "xyz"),
+            ("Authorization: Bearer secret-123 rejected", "secret-123"),
+            ("bad mpt://assistant/opaque code", "opaque"),
+            ("ownerKey=deadbeef mismatch", "deadbeef"),
         ] {
             let sanitized = sanitize_error(CLOUD_ACCOUNTS_INSPECT, raw);
-            assert!(!sanitized.contains("xyz"));
-            assert!(!sanitized.contains("secret-123"));
-            assert!(!sanitized.contains("opaque"));
-            assert!(!sanitized.contains("ownerKey"));
+            assert!(!sanitized.contains(secret), "leaked secret in {sanitized}");
+            assert!(sanitized.contains("[redacted]"), "expected redaction in {sanitized}");
         }
     }
 

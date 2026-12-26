@@ -63,7 +63,7 @@ fn draw_home(page: &mut Page, ui: &mut Ui<'_>) {
     if page.state.cloud.mode_or_auto() == "cloudOnly" {
         ui.card().children(|ui| {
             ui.text("仅经网盘已开启").font_semibold().text_sm();
-            ui.text("网盘不可用时，内容会保留在待发队列，不会改用其他方式。")
+            ui.text("网盘不可用时，文件会暂时留在待发列表，不会自动切换其他方式。")
                 .text_size(11)
                 .muted();
             if ui.button("更改使用方式").outline().small().clicked() {
@@ -318,13 +318,13 @@ fn draw_authorization(page: &mut Page, ui: &mut Ui<'_>) {
     if matches!(op.state.as_str(), "waiting" | "preparing") {
         ui.card().gap(4).children(|ui| {
             ui.text(if op.state == "waiting" {
-                "请在外部登录窗口中完成授权，无需在 MPT 中填写密码、Cookie 或令牌。"
+                "请在弹出的登录窗口中完成授权，无需在这里输入密码或登录凭证。"
             } else {
-                "正在创建专用目录并确认读写能力。完成前不会把账号标为可用。"
+                "正在创建专用文件夹并检查连接状态，请稍候…"
             })
             .text_sm()
             .muted();
-            ui.text("桌面宿主会在授权完成后自动回传结果，也可点击下方按钮刷新状态。")
+            ui.text("授权完成后主程序会自动更新状态，也可以点击下方按钮手动刷新。")
                 .text_size(11)
                 .muted();
         });
@@ -550,7 +550,7 @@ fn draw_cleanup(page: &mut Page, ui: &mut Ui<'_>) {
     ui.text(if !page.state.cloud.cleanup_unavailable_reason.is_empty() {
         page.state.cloud.cleanup_unavailable_reason.as_str()
     } else {
-        "当前版本还不能安全识别可清理的中转副本，暂不提供自动清理。网盘文件会继续保留。"
+        "暂不支持自动清理网盘中转文件，网盘里的原有文件都会保留。"
     })
     .text_sm()
     .muted();
@@ -570,7 +570,7 @@ fn draw_privacy(ui: &mut Ui<'_>) {
 
 fn draw_help(page: &mut Page, ui: &mut Ui<'_>) {
     ui.text("帮助与高级设置").font_semibold();
-    ui.text("网盘是可选的中转方式。手动 OpenList / WebDAV 配置位于高级批量传输页面。")
+    ui.text("网盘为可选中转方式，如需手动配置 OpenList 或自定义网盘，可前往高级批量传输页面。")
         .text_sm()
         .muted();
     if ui.button("打开高级手动配置").icon(IconName::Settings).outline().w_fill().clicked() {

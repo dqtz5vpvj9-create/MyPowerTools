@@ -20,6 +20,7 @@ pub const DNSPOD_TIMEOUT: Duration = Duration::from_secs(20);
 pub const DEFAULT_DNSPOD_BASE_URL: &str = "https://dnsapi.cn";
 pub const DEFAULT_IP_ENDPOINTS: [&str; 2] = ["https://api.ipify.org", "https://ifconfig.me/ip"];
 const MAX_DELAY_SLICE: Duration = Duration::from_millis((u32::MAX - 1) as u64);
+const MAX_ERROR_MESSAGE_CHARS: usize = 2000;
 
 #[derive(Clone, Debug)]
 pub struct WatchOptions {
@@ -205,7 +206,7 @@ pub async fn invoke_dnspod_api(
             let body = resp.text().await.unwrap_or_default();
             bail!(
                 "DNSPod {action} HTTP {status}: {}",
-                truncate_str(&config.redact(&body), 200)
+                truncate_chars(&config.redact(&body), MAX_ERROR_MESSAGE_CHARS)
             );
         }
         let body = resp.text().await.map_err(|err| {
@@ -217,7 +218,7 @@ pub async fn invoke_dnspod_api(
         let parsed: Value = serde_json::from_str(&body).map_err(|err| {
             anyhow::anyhow!(
                 "DNSPod {action} invalid JSON: {}",
-                truncate_str(&config.redact(&err.to_string()), 200)
+                truncate_chars(&config.redact(&err.to_string()), MAX_ERROR_MESSAGE_CHARS)
             )
         })?;
         Ok(parsed)
@@ -248,7 +249,7 @@ pub async fn invoke_dnspod_api(
         let message = json_string_scalar(response.pointer("/status/message"));
         bail!(
             "DNSPod {action} failed: {} (code {code})",
-            truncate_str(&config.redact(&message), 200)
+            truncate_chars(&config.redact(&message), MAX_ERROR_MESSAGE_CHARS)
         );
     }
 
@@ -539,7 +540,7 @@ pub async fn run_with_options(
                 let (ts, _) = format_timestamps(SystemTime::now());
                 let safe = redact_sensitive(&err.to_string());
                 let msg = format!("CONFIG-MISSING: {safe}");
-                safe_error = truncate_str(&msg, 200).to_string();
+                safe_error = truncate_chars(&msg, MAX_ERROR_MESSAGE_CHARS).to_string();
                 let line = format!("{ts} ERROR: {msg}");
                 if let Err(log_err) = append_log(&data_root.join("ddns.log"), &line) {
                     eprintln!("DDNS: {msg}. Log unavailable: {log_err}");
@@ -577,7 +578,7 @@ pub async fn run_with_options(
                             status = "error";
                             let (ts, _) = format_timestamps(SystemTime::now());
                             let safe = loaded.config.redact(&err.to_string());
-                            safe_error = truncate_str(&safe, 200).to_string();
+                            safe_error = truncate_chars(&safe, MAX_ERROR_MESSAGE_CHARS).to_string();
                             let line = format!("{ts} ERROR: {safe}");
                             if let Err(log_err) = append_log(&loaded.data_root.join("ddns.log"), &line)
                             {
@@ -672,13 +673,9 @@ fn json_string_scalar(value: Option<&Value>) -> String {
     }
 }
 
-fn truncate_str(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
+fn truncate_chars(s: &str, max_chars: usize) -> &str {
+    match s.char_indices().nth(max_chars) {
+        Some((idx, _)) => &s[..idx],
+        None => s,
     }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
 }

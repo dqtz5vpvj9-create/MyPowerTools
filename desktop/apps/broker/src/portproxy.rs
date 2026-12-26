@@ -792,7 +792,26 @@ fn read_bounded_exclusive(path: &Path, max_bytes: u64) -> std::io::Result<Vec<u8
     #[cfg(windows)]
     let mut file = {
         use std::os::windows::fs::OpenOptionsExt;
-        OpenOptions::new().read(true).share_mode(0).open(path)?
+        // FILE_SHARE_READ (1): forbid concurrent writers/deleters while tolerating transient AV scans.
+        let mut last_err = None;
+        let mut opened = None;
+        for attempt in 0..10u32 {
+            match OpenOptions::new().read(true).share_mode(1).open(path) {
+                Ok(f) => {
+                    opened = Some(f);
+                    break;
+                }
+                Err(err) if matches!(err.raw_os_error(), Some(32) | Some(5)) && attempt < 9 => {
+                    last_err = Some(err);
+                    std::thread::sleep(Duration::from_millis(2 + u64::from(attempt)));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        match opened {
+            Some(f) => f,
+            None => return Err(last_err.unwrap()),
+        }
     };
     #[cfg(not(windows))]
     let mut file = OpenOptions::new().read(true).open(path)?;

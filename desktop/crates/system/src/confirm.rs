@@ -4,7 +4,7 @@
 use cpui::{IconName, Ui};
 use serde_json::{Map, Value, json};
 
-use crate::model::{OtaConsentContext, format_version};
+use crate::model::{OtaConsentContext, channel_label, format_version};
 
 pub(crate) const CONFIRM_DIALOG_KEY: &str = "mpt-system-confirm";
 
@@ -26,9 +26,9 @@ impl ConfirmAction {
             ConfirmAction::ServiceStop { title, .. } => format!("停止服务“{title}”？"),
             ConfirmAction::ServiceRestart { title, .. } => format!("重启服务“{title}”？"),
             ConfirmAction::PackageRepair { title, .. } => format!("修复安装包“{title}”？"),
-            ConfirmAction::PackageRollback { title, .. } => format!("回滚安装包“{title}”？"),
+            ConfirmAction::PackageRollback { title, .. } => format!("恢复“{title}”到上一版本？"),
             ConfirmAction::PackageRemove { title, .. } => format!("卸载安装包“{title}”？"),
-            ConfirmAction::OtaApply { .. } => "确认应用产品更新？".to_owned(),
+            ConfirmAction::OtaApply { .. } => "确认开始更新？".to_owned(),
         }
     }
 
@@ -38,34 +38,34 @@ impl ConfirmAction {
             ConfirmAction::ServiceStop { title, .. } => format!("停止服务“{title}”"),
             ConfirmAction::ServiceRestart { title, .. } => format!("重启服务“{title}”"),
             ConfirmAction::PackageRepair { title, .. } => format!("修复安装包“{title}”"),
-            ConfirmAction::PackageRollback { title, .. } => format!("回滚安装包“{title}”"),
+            ConfirmAction::PackageRollback { title, .. } => format!("恢复“{title}”到上一版本"),
             ConfirmAction::PackageRemove { title, .. } => format!("卸载安装包“{title}”"),
-            ConfirmAction::OtaApply { .. } => "应用产品更新".to_owned(),
+            ConfirmAction::OtaApply { .. } => "开始更新".to_owned(),
         }
     }
 
     pub(crate) fn description(&self) -> String {
         match self {
-            ConfirmAction::DisableModule { id, .. } => format!(
-                "停用组件（{id}）会停止其后台任务与观察器，已保存的设置会保留，后续可随时重新启用。"
-            ),
-            ConfirmAction::ServiceStop { id, .. } => {
-                format!("停止后台服务（{id}）会立即中断正在进行的后台处理，直到手动重新启动。")
+            ConfirmAction::DisableModule { .. } => {
+                "停用后将暂停该组件的后台功能，已保存的设置会保留，随时可以重新开启。".to_owned()
             }
-            ConfirmAction::ServiceRestart { id, .. } => {
-                format!("重启后台服务（{id}）会短暂中断当前请求，并重新拉起新的服务代次。")
+            ConfirmAction::ServiceStop { .. } => {
+                "停止后将暂停正在进行的后台任务，需要时可再次启动。".to_owned()
             }
-            ConfirmAction::PackageRepair { id, .. } => {
-                format!("将校验并尝试修复安装包（{id}）的完整性问题。")
+            ConfirmAction::ServiceRestart { .. } => {
+                "重启期间服务会短暂中断，随后自动重新启动。".to_owned()
             }
-            ConfirmAction::PackageRollback { id, .. } => {
-                format!("将把安装包（{id}）恢复到上一版本并重载相关模块，当前版本的改动可能回退。")
+            ConfirmAction::PackageRepair { .. } => {
+                "将检查并尝试修复该安装包的文件问题。".to_owned()
             }
-            ConfirmAction::PackageRemove { id, .. } => {
-                format!("卸载安装包（{id}）会移除该包及其关联组件文件。确认不再需要后再继续。")
+            ConfirmAction::PackageRollback { .. } => {
+                "将该安装包恢复到上一版本，当前版本的改动将被还原。".to_owned()
+            }
+            ConfirmAction::PackageRemove { .. } => {
+                "卸载后会移除该安装包及其相关文件，确认不再需要后再继续。".to_owned()
             }
             ConfirmAction::OtaApply { .. } => {
-                "应用更新可能会关闭正在使用安装目录的程序并在完成后重新打开。请先保存未完成的工作。"
+                "更新过程中可能会暂时关闭正在运行的程序，完成后会自动重新打开。请先保存未完成的工作。"
                     .to_owned()
             }
         }
@@ -77,7 +77,7 @@ impl ConfirmAction {
             ConfirmAction::ServiceStop { .. } => "停止服务",
             ConfirmAction::ServiceRestart { .. } => "立即重启",
             ConfirmAction::PackageRepair { .. } => "开始修复",
-            ConfirmAction::PackageRollback { .. } => "确认回滚",
+            ConfirmAction::PackageRollback { .. } => "恢复上一版本",
             ConfirmAction::PackageRemove { .. } => "确认卸载",
             ConfirmAction::OtaApply { .. } => "关闭并升级",
         }
@@ -267,12 +267,10 @@ fn show_ota_consent_body(
             ui.badge(format_version(&consent.latest_version)).primary();
         });
         if let Some(ch) = channel {
-            list.item("更新渠道").children(|ui| {
-                ui.text(ch).mono();
-            });
+            list.item("更新通道").text(channel_label(ch));
         }
         if let Some(installer) = &consent.installer_name {
-            list.item("安装器").children(|ui| {
+            list.item("安装包").children(|ui| {
                 ui.text(installer).mono();
             });
         }
@@ -325,7 +323,7 @@ fn show_ota_consent_body(
 
     if let Some(overlay) = &consent.overlay_version {
         ui.alert(format_args!(
-            "当前为开发覆盖（{overlay}），升级后将切换为发行版，不会自动恢复本地调试覆盖。"
+            "当前为测试覆盖版本（{overlay}），升级后将切回正式版。"
         ))
         .warning();
     }

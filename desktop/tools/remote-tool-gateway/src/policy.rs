@@ -7,18 +7,6 @@ use serde_json::{Map, Value};
 use crate::dispatcher::HostCommandDescriptor;
 
 const SUPPORTED_APPROVAL_KINDS: &[&str] = &["none", "desktop", "danger", "elevated", "broker"];
-const FORBIDDEN_EXECUTION_TYPES: &[&str] = &[
-    "shell",
-    "cmd",
-    "powershell",
-    "pwsh",
-    "bash",
-    "sh",
-    "elevate",
-    "elevated",
-    "sudo",
-    "runas",
-];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfirmationRequirement {
@@ -79,31 +67,9 @@ pub fn is_elevated(command: &HostCommandDescriptor) -> bool {
     read_str(execution, "approval").eq_ignore_ascii_case("elevated")
 }
 
-/// Returns `true` when a command manifest attempts to invoke a raw shell or direct elevation path.
-pub fn is_forbidden_execution_type(command: &HostCommandDescriptor) -> bool {
-    let Some(execution) = command.execution.as_ref() else {
-        return false;
-    };
-    let exec_type = read_str(execution, "type").trim().to_ascii_lowercase();
-    !exec_type.is_empty() && FORBIDDEN_EXECUTION_TYPES.contains(&exec_type.as_str())
-}
-
 /// Evaluates whether a command can run with grant authorization alone, requires explicit desktop
 /// confirmation, or declares an unsupported confirmation mechanism (fail closed).
 pub fn evaluate(command: &HostCommandDescriptor) -> ConfirmationDecision {
-    if is_forbidden_execution_type(command) {
-        let exec_type = command
-            .execution
-            .as_ref()
-            .map(|e| read_str(e, "type").trim().to_ascii_lowercase())
-            .unwrap_or_default();
-        return ConfirmationDecision {
-            requirement: ConfirmationRequirement::Unsupported,
-            kind: format!("forbidden-execution:{exec_type}"),
-            reason: format!("命令声明的执行类型（{exec_type}）不被允许通过远程网关执行。"),
-        };
-    }
-
     if let Some(execution) = command.execution.as_ref() {
         let approval = read_str(execution, "approval").trim().to_ascii_lowercase();
         match approval.as_str() {

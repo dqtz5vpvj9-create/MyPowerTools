@@ -15,19 +15,54 @@ pub(crate) fn policy(id:&str)->RestartPolicy{
     }
 }
 
+fn legacy_unit_autostart(root:&Path,unit:&str)->Option<bool>{
+    let dir=root.join("ServiceManager").join("units");
+    let candidates=[dir.join(format!("{unit}.json")),dir.join(format!("{unit}.service.json"))];
+    for path in candidates{
+        let Ok(raw)=std::fs::read_to_string(&path) else{continue};
+        let trimmed=raw.trim_start_matches('\u{feff}');
+        let Ok(serde_json::Value::Object(map))=serde_json::from_str::<serde_json::Value>(trimmed) else{continue};
+        if map.get("enabled").and_then(|v|v.as_bool())==Some(false){
+            return Some(false);
+        }
+        if let Some(flag)=map.get("autostart").and_then(|v|v.as_bool()){
+            return Some(flag);
+        }
+    }
+    None
+}
+
 pub(crate) fn specs(catalog:&Catalog,root:&Path,store:&Store)->Result<Vec<UnitSpec>>{
-    // A recorded per-unit switch has priority over migrated settings.
-    // An unconfigured install must never contact an external account on first run.
+    // Priority: explicit desktop.settings.json override -> legacy ServiceManager/units/*.service.json
+    // -> tool-specific configured state.
     let settings=store.get_settings("desktop")?;
     let startup=settings.values.get("autostart");
     let should_start=|id:&str,configured:bool|
-        startup.and_then(|v|v.get(id)).and_then(|v|v.as_bool()).unwrap_or(configured);
+        startup.and_then(|v|v.get(id)).and_then(|v|v.as_bool())
+            .or_else(||legacy_unit_autostart(root,id))
+            .unwrap_or(configured);
     let mut specs=vec![];
     for t in catalog.visible(true){
         for unit in &t.units{
             let timeout=match unit.as_str(){"adb-forwarder.service"=>8,"doubao-agent.controller.service"=>10,_=>5};
             let configured=match t.id.as_str(){
                 "remote-notifications"=>mpt_tools::notification_root(root).join("settings.json").is_file(),
+                "file-transfer"=>[
+                    "state/tools/file-transfer/preferences.json",
+                    "tools/file-transfer/preferences.json",
+                    "file-transfer/preferences.json",
+                    "state/tools/file-transfer/settings.json",
+                ].iter().any(|file|root.join(file).is_file())
+                    ||store.paths().module_settings_path(&t.module).is_ok_and(|path|path.is_file()),
+                "input-monitor"=>[
+                    "state/tools/input-monitor/settings.json",
+                    "state/tools/input-monitor/input-monitor.db",
+                    "tools/input-monitor/settings.json",
+                    "tools/input-monitor/input-monitor.db",
+                    "input-monitor/settings.json",
+                    "input-monitor/input-monitor.db",
+                ].iter().any(|file|root.join(file).is_file())
+                    ||store.paths().module_settings_path(&t.module).is_ok_and(|path|path.is_file()),
                 _=>root.join("state/tools").join(&t.id).join("settings.json").is_file()
                     ||store.paths().module_settings_path(&t.module).is_ok_and(|path|path.is_file()),
             };

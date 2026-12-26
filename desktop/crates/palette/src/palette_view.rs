@@ -513,11 +513,7 @@ impl PaletteState {
                                     });
                                 });
                                 if composing {
-                                    ui.text("IME 组合输入中，已暂停导航按键")
-                                        .text_sm()
-                                        .muted();
-                                } else if !self.query.is_empty() {
-                                    ui.text("IME 组合输入期间暂停导航按键")
+                                    ui.text("正在输入文字…")
                                         .text_sm()
                                         .muted();
                                 }
@@ -766,7 +762,7 @@ impl PaletteState {
                                         ui.badge("已禁用");
                                     }
                                     if cmd.is_dynamic() {
-                                        ui.badge("动态操作");
+                                        ui.badge("工具操作");
                                     }
                                     if cmd.requires_elevation {
                                         ui.badge("需确认").warning().icon(IconName::Lock);
@@ -775,7 +771,7 @@ impl PaletteState {
                                         ui.badge("高危").danger().icon(IconName::Warning);
                                     }
                                     if needs_dry_run {
-                                        ui.badge("预演确认").primary();
+                                        ui.badge("先检查").primary();
                                     }
                                     if data.busy {
                                         ui.badge("正在执行…").primary();
@@ -862,7 +858,7 @@ impl PaletteState {
                                                         } else if param.is_number() {
                                                             "数值"
                                                         } else if param.is_password() {
-                                                            "敏感输入（预览已隐藏）"
+                                                            "密码或密钥（已自动隐藏）"
                                                         } else {
                                                             "文本"
                                                         };
@@ -909,7 +905,7 @@ impl PaletteState {
                                         self.danger_confirmed = false;
                                         self.dry_run_checked = false;
                                         self.validation_message =
-                                            "参数已变更，请重新核对预演预览并确认。".to_owned();
+                                            "参数已修改，请重新检查并确认。".to_owned();
                                         ui.request_repaint();
                                     }
                                     self.active_raw_signature = Some(raw_sig);
@@ -936,11 +932,11 @@ impl PaletteState {
                                             .justify_between()
                                             .items_center()
                                             .children(|ui| {
-                                                ui.text("执行预览（安全预演）")
+                                                ui.text("操作预览")
                                                     .text_sm()
                                                     .font_semibold();
                                                 if ui
-                                                    .button("校验参数")
+                                                    .button("检查参数")
                                                     .outline()
                                                     .small()
                                                     .disabled(data.busy || disabled)
@@ -954,7 +950,7 @@ impl PaletteState {
                                                     } else {
                                                         self.dry_run_checked = true;
                                                         self.validation_message =
-                                                            "参数预演校验通过，可以确认执行。"
+                                                            "参数检查通过，可以继续执行。"
                                                                 .to_owned();
                                                     }
                                                 }
@@ -972,7 +968,7 @@ impl PaletteState {
                                     let resp = ui
                                         .checkbox(
                                             &mut self.dry_run_checked,
-                                            "我已核对上方预演参数预览",
+                                            "我已核对上方参数信息",
                                         )
                                         .disabled(data.busy || disabled || has_errors)
                                         .response();
@@ -985,11 +981,11 @@ impl PaletteState {
                                     let warning_text = cmd.plain_confirmation_text();
                                     ui.alert(&warning_text)
                                         .warning()
-                                        .title("需要显式确认");
+                                        .title("需要确认");
                                     let resp = ui
                                         .checkbox(
                                             &mut self.danger_confirmed,
-                                            "我已知晓风险并确认执行此命令",
+                                            "我已知晓风险，确认执行",
                                         )
                                         .disabled(data.busy || disabled)
                                         .response();
@@ -1214,9 +1210,9 @@ fn render_palette_row(ui: &mut Ui<'_>, item: &PaletteItem, is_selected: bool, sh
                 } else if command.requires_elevation {
                     ui.badge("需确认").warning();
                 } else if command.requires_dry_run() {
-                    ui.badge("预演").primary();
+                    ui.badge("先检查").primary();
                 } else if command.is_dynamic() {
-                    ui.badge("动态");
+                    ui.badge("快捷");
                 } else if !command.parameters.is_empty() {
                     ui.badge(format_args!("{} 参数", command.parameters.len()));
                 } else if command.is_navigation() {
@@ -1611,7 +1607,7 @@ mod tests {
         render_palette(&mut ctx, &mut target, &mut state, &data);
         let broker_texts = collect_texts(&ctx);
         assert_no_restricted_jargon(&broker_texts, "broker command detail");
-        assert!(broker_texts.iter().any(|t| t.contains("受控变更")));
+        assert!(broker_texts.iter().any(|t| t.contains("重要操作")));
         assert!(broker_texts.iter().any(|t| t == "需确认"));
         let exec_btn = ctx
             .accessibility()

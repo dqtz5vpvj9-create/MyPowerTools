@@ -74,7 +74,7 @@ const NOTIFICATION_DESTINATIONS: &[NavDestination] = &[
     },
     NavDestination {
         id: "diagnostics",
-        label: "诊断",
+        label: "系统检测",
         icon: IconName::Bug,
         windows_only: false,
     },
@@ -89,19 +89,19 @@ const SYSTEM_DESTINATIONS: &[NavDestination] = &[
     },
     NavDestination {
         id: "modules",
-        label: "模块管理",
+        label: "功能组件",
         icon: IconName::Modules,
         windows_only: false,
     },
     NavDestination {
         id: "permissions",
-        label: "权限",
+        label: "权限记录",
         icon: IconName::ShieldCheck,
         windows_only: false,
     },
     NavDestination {
         id: "packages",
-        label: "工具包",
+        label: "更新与安装包",
         icon: IconName::Package,
         windows_only: false,
     },
@@ -714,12 +714,12 @@ fn render_header(
             // Search / Command Palette trigger.
             if narrow_search {
                 if ui
-                    .button("打开命令面板")
+                    .button("打开快捷搜索")
                     .icon(IconName::Search)
                     .outline()
                     .small()
                     .icon_only()
-                    .tooltip("搜索工具或命令")
+                    .tooltip("搜索工具或功能")
                     .clicked()
                 {
                     emit(event, "palette", json!({}));
@@ -734,9 +734,9 @@ fn render_header(
                 let activated = focus_surface(
                     ui,
                     Role::Button,
-                    "打开命令面板",
-                    Some("搜索工具或命令"),
-                    Some("搜索工具或命令"),
+                    "打开快捷搜索",
+                    Some("搜索工具或功能"),
+                    Some("搜索工具或功能"),
                     FocusSurface {
                         outer: Style::stack()
                             .w(trigger_width)
@@ -754,7 +754,7 @@ fn render_header(
                             ui.icon(IconName::Search)
                                 .size(13)
                                 .text_color(t.muted_foreground);
-                            ui.text("搜索工具或命令…")
+                            ui.text("搜索工具或功能…")
                                 .text_sm()
                                 .text_color(t.muted_foreground)
                                 .truncate()
@@ -965,7 +965,7 @@ fn render_status_bar(
             // Hide core memory completely when missing or zero.
             if let Some(mib) = snapshot.core_mib {
                 ui.row().gap(5).items_center().children(|ui| {
-                    ui.text("核心内存")
+                    ui.text("后台内存")
                         .text_size(11.5)
                         .text_color(t.muted_foreground);
                     ui.text(format_core_memory(mib))

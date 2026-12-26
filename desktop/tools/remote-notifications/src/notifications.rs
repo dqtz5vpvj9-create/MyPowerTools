@@ -602,8 +602,9 @@ pub mod macos_notification {
 
     /// Desktop notification sink wired to `mpt-macos` `UserNotifications`.
     ///
-    /// By default `prompt_on_publish` is `false`, so neither service startup nor
-    /// background delivery pops a macOS permission dialog before authorization is granted.
+    /// By default `prompt_on_publish` is `true`, so publishing a notification when
+    /// status is `NotDetermined` requests macOS notification authorization instead
+    /// of silently dropping notifications. Startup status probing never prompts.
     pub struct MacOsNotificationSink {
         provider: Arc<dyn MacNotificationProvider>,
         allow_dev_fallback: bool,
@@ -627,14 +628,13 @@ pub mod macos_notification {
             Self {
                 provider,
                 allow_dev_fallback,
-                prompt_on_publish: false,
+                prompt_on_publish: true,
                 cached_status: Mutex::new(None),
             }
         }
 
-        /// Opts in to allowing `publish()` to trigger `UNUserNotificationCenter`
-        /// authorization prompting when status is `NotDetermined`. Keep `false` for
-        /// headless/startup service contexts.
+        /// Controls whether `publish()` triggers `UNUserNotificationCenter`
+        /// authorization prompting when status is `NotDetermined` (defaults to `true`).
         pub fn with_prompt_on_publish(mut self, enabled: bool) -> Self {
             self.prompt_on_publish = enabled;
             self
@@ -1237,12 +1237,13 @@ pub mod windows_toast {
     }
 
     impl WindowsToastSink {
-        /// Creates a Windows toast sink without mutating the registry or Start Menu automatically.
-        /// Hosts should call [`register_activation`] or [`register_windows_activation_opt_in`]
-        /// explicitly during install/startup, or enable [`Self::with_auto_register`].
+        /// Creates a Windows toast sink that automatically registers AUMID,
+        /// Start Menu `.lnk`, and `mypowertools://` protocol before showing toasts
+        /// (matching original `ToastRuntime.cs`). Call [`Self::with_auto_register(false)`]
+        /// to disable automatic registration in tests.
         pub fn new() -> Self {
             Self {
-                auto_register: false,
+                auto_register: true,
                 registered: Mutex::new(false),
             }
         }
@@ -1643,6 +1644,8 @@ pub mod windows_toast {
             assert_eq!(std::mem::size_of::<PropVariant>(), 24);
             #[cfg(target_pointer_width = "32")]
             assert_eq!(std::mem::size_of::<PropVariant>(), 16);
+            assert!(WindowsToastSink::new().auto_register);
+            assert!(!WindowsToastSink::new().with_auto_register(false).auto_register);
         }
     }
 }
@@ -1832,8 +1835,8 @@ mod tests {
         }
 
         #[test]
-        fn startup_and_not_determined_publish_never_trigger_approval_prompt() {
-            let tmp = TempDir::new("mac_startup_no_prompt");
+        fn startup_never_prompts_and_publish_requests_authorization_by_default() {
+            let tmp = TempDir::new("mac_startup_and_default_prompt");
             let provider = FakeMacProvider::new(MacAuthStatus::NotDetermined);
             let sink = Arc::new(MacOsNotificationSink::with_provider(
                 provider.clone(),
@@ -1854,7 +1857,7 @@ mod tests {
             assert_eq!(probed.state, "permission-required");
             assert!(provider.published.lock().unwrap().is_empty());
 
-            // Default background delivery does NOT prompt when NotDetermined.
+            // Default publish delegates when NotDetermined so macOS prompts for authorization.
             let rec = RemoteNotificationRecord {
                 id: "mac-1".into(),
                 channel: "default".into(),
@@ -1862,20 +1865,20 @@ mod tests {
                 ..Default::default()
             };
             let shown = tracker.dispatch_banners(&[rec], false, &CancellationToken::new());
-            assert_eq!(shown, 0);
-            assert!(provider.published.lock().unwrap().is_empty());
-            assert_eq!(tracker.snapshot().state, "permission-required");
+            assert_eq!(shown, 1);
+            assert_eq!(provider.published.lock().unwrap().len(), 1);
+            assert_eq!(tracker.snapshot().state, "shown");
         }
 
         #[test]
-        fn opt_in_prompt_on_publish_delegates_when_not_determined() {
+        fn opt_out_prompt_on_publish_suppresses_not_determined_delivery() {
             let provider = FakeMacProvider::new(MacAuthStatus::NotDetermined);
             let sink = MacOsNotificationSink::with_provider(provider.clone(), false)
-                .with_prompt_on_publish(true);
+                .with_prompt_on_publish(false);
             let outcome = sink.publish(&sample_envelope());
-            assert!(outcome.shown);
-            assert_eq!(outcome.state, "shown");
-            assert_eq!(provider.published.lock().unwrap().len(), 1);
+            assert!(!outcome.shown);
+            assert_eq!(outcome.state, "permission-required");
+            assert!(provider.published.lock().unwrap().is_empty());
         }
 
         #[test]

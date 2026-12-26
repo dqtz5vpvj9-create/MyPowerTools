@@ -61,7 +61,7 @@ pub(crate) fn render_catalog(
                         panel_card(ui, palette, |ui| {
                             ui.empty("暂无已安装工具")
                                 .icon(IconName::Modules)
-                                .description("连接服务后，已安装的工具模块将自动显示在这里。");
+                                .description("后台服务连接后，可用工具会自动显示在这里。");
                         });
                         return;
                     }
@@ -126,7 +126,7 @@ pub(crate) fn render_catalog(
 fn render_catalog_header(ui: &mut Ui<'_>, snapshot: &SnapshotView, palette: &WorkspacePalette) {
     let t = &palette.theme;
     let subtitle = if snapshot.tools.is_empty() {
-        "尚未发现可打开的工具模块。".to_string()
+        "暂时没有可用工具。".to_string()
     } else {
         let mut parts = vec![format!("共 {} 个工具", snapshot.tools.len())];
         push_tool_read_state_counts(snapshot, &mut parts);
@@ -156,7 +156,7 @@ fn render_toolbar(
     let render_search = |ws: &mut Workspace, ui: &mut Ui<'_>| {
         let resp = ui
             .text_input(&mut ws.catalog_query)
-            .placeholder("按名称、ID、分类或描述筛选…")
+            .placeholder("搜索工具名称、分类或说明…")
             .aria_label("搜索工具")
             .icon(IconName::Search)
             .clearable()

@@ -367,7 +367,7 @@ impl BrokerAuditEntry {
         } else if !self.module.is_empty() {
             &self.module
         } else {
-            "未命名审计记录"
+            "未命名权限记录"
         }
     }
 }
@@ -898,13 +898,13 @@ pub fn display_audit_result(raw: &str) -> String {
 
 pub fn format_dropped_logs_notice(dropped: u64, retained: usize) -> String {
     format!(
-        "有界日志历史：已淘汰 {dropped} 条较早日志。当前仅保留最新 {retained} 条记录，已淘汰内容无法在此恢复。"
+        "较早的 {dropped} 条日志已自动清理，当前保留最新 {retained} 条记录。"
     )
 }
 
 pub fn format_dropped_notifications_notice(dropped: u64, retained: usize) -> String {
     format!(
-        "滚动通知历史：已移除 {dropped} 条较早通知（未读通知不会被自动标为已读）。当前仅显示保留中的 {retained} 条记录，已淘汰内容无法在此恢复。"
+        "较早的 {dropped} 条通知已自动清理（未读通知不会被自动标为已读），当前显示最新 {retained} 条记录。"
     )
 }
 
@@ -967,7 +967,7 @@ pub fn module_state_label(raw: &str) -> &'static str {
         "starting" => "启动中",
         "restarting" => "重启中",
         "stopping" => "停止中",
-        "degraded" => "降级",
+        "degraded" => "部分异常",
         "warning" | "warn" => "警告",
         "error" | "err" | "fault" | "faulted" => "错误",
         "failed" | "fail" => "失败",

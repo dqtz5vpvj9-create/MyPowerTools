@@ -340,23 +340,23 @@ pub fn export_overrides_json(overrides: &[(String, Vec<ShortcutBinding>, bool)])
 /// payloads ready for `("shortcuts.apply", {"revision": n, "edits": [...]})`.
 pub fn parse_import_edits(json_text: &str) -> Result<Vec<Value>, String> {
     let doc: Value = serde_json::from_str(json_text.trim())
-        .map_err(|err| format!("JSON 解析失败：{err}"))?;
+        .map_err(|err| format!("备份内容格式有误：{err}"))?;
     let obj = doc
         .as_object()
-        .ok_or_else(|| "导入内容必须是 JSON 对象（schemaVersion: 1）。".to_owned())?;
+        .ok_or_else(|| "导入内容格式不正确，请粘贴完整的备份文本。".to_owned())?;
 
     let version = obj
         .get("schemaVersion")
         .and_then(Value::as_u64)
-        .ok_or_else(|| "缺少有效的 schemaVersion 字段（仅支持版本 1）。".to_owned())?;
+        .ok_or_else(|| "备份文件缺少版本信息，无法导入。".to_owned())?;
     if version != 1 {
-        return Err(format!("不支持的 schemaVersion：{version}（仅支持版本 1）。"));
+        return Err(format!("不支持的备份版本（v{version}）。"));
     }
 
     let overrides = obj
         .get("overrides")
         .and_then(Value::as_array)
-        .ok_or_else(|| "缺少 overrides 数组字段。".to_owned())?;
+        .ok_or_else(|| "备份内容缺少快捷键列表。".to_owned())?;
 
     let mut seen_ids: Vec<String> = Vec::with_capacity(overrides.len());
     let mut edits = Vec::with_capacity(overrides.len());

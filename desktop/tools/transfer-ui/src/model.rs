@@ -185,9 +185,9 @@ impl AssistantItem {
             Some("cloud-baidu") => "百度网盘",
             Some("cloud") => "网盘中转",
             Some("direct") => "设备直传",
-            Some("tail-relay") => "Tailscale 中转",
+            Some("tail-relay") => "局域网中转",
             Some("public-relay") => "公网中转",
-            Some("webdav") => "WebDAV 中转",
+            Some("webdav") => "自定义网盘中转",
             _ => "",
         }
     }
@@ -316,7 +316,7 @@ impl AssistantItem {
                 "中转服务暂时不可用（HTTP 503），请稍后重试。" => {
                     "中转服务暂时不可用，请稍后重试接收。"
                 }
-                _ => "接收未完成，可以重试接收或取消此条接收。若再次失败，请在连接诊断中检查服务配置。",
+                _ => "接收未完成，可以点击重试或取消。若再次失败，请在连接检查中查看网络状态。",
             }
         } else {
             match err {
@@ -348,7 +348,7 @@ impl AssistantItem {
                 "同一条目 id 已经存在且内容不同，请换一个新的 itemId 重试。" => {
                     "此条记录与已暂存的内容冲突。请取消此条记录，重新选择内容发送。"
                 }
-                _ => "发送未完成，内容仍保留。可以重试或取消此条发送；若再次失败，请在连接诊断中检查服务配置。",
+                _ => "发送未完成，内容已保留，可以点击重试或取消。若再次失败，请在连接检查中查看网络状态。",
             }
         }
     }
@@ -1025,16 +1025,16 @@ impl AppState {
             commands::ASSISTANT_SEND => {
                 let accepted = bool_field(snapshot, "accepted");
                 self.last_notice = if accepted {
-                    "已加入发送队列。".to_owned()
+                    "已开始发送。".to_owned()
                 } else {
-                    "发送没有被接受，请重试。".to_owned()
+                    "发送没有成功，请重试。".to_owned()
                 };
                 self.last_notice_is_error = !accepted;
             }
             commands::ASSISTANT_CANCEL => {
                 let cancelled = bool_field(snapshot, "cancelled");
                 self.last_notice = if cancelled {
-                    "已请求取消。".to_owned()
+                    "已取消。".to_owned()
                 } else {
                     "该条目无法取消，可能已送达或已结束。".to_owned()
                 };
@@ -1043,7 +1043,7 @@ impl AppState {
             commands::ASSISTANT_RETRY => {
                 let retried = bool_field(snapshot, "retried");
                 self.last_notice = if retried {
-                    "已重新加入队列。".to_owned()
+                    "已开始重试。".to_owned()
                 } else {
                     "该条目当前无需重试。".to_owned()
                 };
@@ -1553,7 +1553,7 @@ impl AppState {
             self.cloud.transfer_unavailable_reason = {
                 let r = str_field(prefs, "transferUnavailableReason");
                 if r.is_empty() {
-                    "当前版本尚未接入网盘发送。自动方式仍可传输；仅经网盘会保留待发内容。"
+                    "当前暂不支持通过网盘发送，自动模式仍可正常传输。"
                 } else {
                     r
                 }
@@ -1754,7 +1754,7 @@ impl AppState {
                     "私人共享会话 · 可在设置中加入公屏".to_owned()
                 }
             } else if is_archive {
-                "只读历史记录".to_owned()
+                "历史记录".to_owned()
             } else {
                 "文字、照片和文件".to_owned()
             };

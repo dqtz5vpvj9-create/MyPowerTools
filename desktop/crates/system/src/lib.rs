@@ -72,13 +72,13 @@ impl LastAttempt {
             }
             "settings.save" => {
                 let id = args.get("id").and_then(Value::as_str).unwrap_or("");
-                format!("保存模块“{id}”设置")
+                format!("保存组件“{id}”设置")
             }
             "settings.load" => {
                 let id = args.get("id").and_then(Value::as_str).unwrap_or("");
-                format!("加载模块“{id}”设置")
+                format!("加载组件“{id}”设置")
             }
-            "ota.check" => "检查产品更新".to_owned(),
+            "ota.check" => "检查更新".to_owned(),
             _ => return None,
         };
         Some(Self {

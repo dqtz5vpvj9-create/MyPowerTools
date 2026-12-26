@@ -66,24 +66,29 @@ pub fn requires_elevation(operation: &str) -> bool {
     PRIVILEGED_OPERATIONS.contains(&operation)
 }
 
-/// Process-launch policy for daily NSSM operations.
+/// Process-launch policy for privileged NSSM operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BrokerLaunchMode {
-    /// Launch validated native `mpt-broker.exe` using the caller's existing token
-    /// with no console window and no elevation fallback.
+    /// Caller is already elevated: launch validated native `mpt-broker.exe` directly
+    /// with no console window and no redundant UAC prompt.
     SameTokenNoConsole,
+    /// Caller is not elevated: request Windows UAC elevation via `ShellExecuteExW` (`runas`).
+    ElevatedUac,
 }
 
 /// Resolves the process-launch policy for an approved NSSM operation.
-/// Daily NSSM operations always run under the caller's existing token.
 pub fn launch_mode_for_operation(
     operation: &str,
-    _caller_is_elevated: bool,
+    caller_is_elevated: bool,
 ) -> Result<BrokerLaunchMode> {
     if !requires_elevation(operation) {
         bail!("该操作不在允许的 NSSM 操作列表中。");
     }
-    Ok(BrokerLaunchMode::SameTokenNoConsole)
+    if caller_is_elevated {
+        Ok(BrokerLaunchMode::SameTokenNoConsole)
+    } else {
+        Ok(BrokerLaunchMode::ElevatedUac)
+    }
 }
 
 /// Returns `true` when the connected secret-pipe client PID matches the spawned
@@ -137,7 +142,7 @@ fn is_device_or_ads_path(path_str: &str) -> bool {
 fn format_remote_error_message(message: &str, native_error_code: Option<i32>) -> String {
     match native_error_code {
         Some(5) => "当前账户权限不足，系统拒绝了此服务操作。".to_string(),
-        Some(740) => "当前操作需要更高权限，已按策略拒绝自动提权。".to_string(),
+        Some(740) => "当前操作需要管理员权限 (Win32 740)。".to_string(),
         _ => message.to_string(),
     }
 }
@@ -867,7 +872,8 @@ pub fn is_path_inside(root: &Path, path: &Path) -> bool {
     p_str.starts_with(&r_str)
 }
 
-/// Walks upward from `path` until an existing entry is found and ensures no reparse points.
+/// Walks upward from `path` until an existing entry is found and ensures that entry
+/// is not a symlink / Windows reparse point (does not walk above user/data roots).
 pub fn ensure_no_reparse_point_on_existing_ancestor(path: &Path) -> Result<()> {
     let mut current = normalize_lexical(path);
     while fs::symlink_metadata(&current).is_err() {
@@ -882,26 +888,42 @@ pub fn ensure_no_reparse_point_on_existing_ancestor(path: &Path) -> Result<()> {
     ensure_no_reparse_point(&current)
 }
 
-/// Ensures neither `path` nor any existing ancestor (raw or lexically normalized)
-/// is a symlink / Windows reparse point.
+/// Ensures `path` itself (raw and lexically normalized) is not a symlink / Windows reparse point.
+/// Does not walk ancestors above the target root so junctions above `MPT_DATA_ROOT` or
+/// `%LOCALAPPDATA%` do not break valid installations.
 pub fn ensure_no_reparse_point(path: &Path) -> Result<()> {
-    check_ancestors_no_reparse(path)?;
+    check_leaf_no_reparse(path)?;
     let normalized = normalize_lexical(path);
     if normalized != path {
-        check_ancestors_no_reparse(&normalized)?;
+        check_leaf_no_reparse(&normalized)?;
     }
     Ok(())
 }
 
-fn check_ancestors_no_reparse(path: &Path) -> Result<()> {
-    let mut current: Option<&Path> = Some(path);
+/// Ensures `path` and every component inside `root` (up to and including `root`, stopping
+/// before parents above `root`) contains no symlink / Windows reparse point.
+pub fn ensure_no_reparse_point_within(root: &Path, path: &Path) -> Result<()> {
+    let norm_root = normalize_lexical(root);
+    let norm_path = normalize_lexical(path);
+    if norm_path != norm_root && !is_path_inside(&norm_root, &norm_path) {
+        bail!("Path escaped root directory.");
+    }
+    let mut current: Option<&Path> = Some(&norm_path);
     while let Some(item) = current {
-        if let Ok(meta) = fs::symlink_metadata(item) {
-            if is_reparse_or_symlink(&meta) {
-                bail!("Path contains a reparse point.");
-            }
+        check_leaf_no_reparse(item)?;
+        if item == norm_root.as_path() {
+            return Ok(());
         }
         current = item.parent().filter(|p| !p.as_os_str().is_empty());
+    }
+    Ok(())
+}
+
+fn check_leaf_no_reparse(path: &Path) -> Result<()> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if is_reparse_or_symlink(&meta) {
+            bail!("Path contains a reparse point.");
+        }
     }
     Ok(())
 }
@@ -1189,7 +1211,8 @@ impl BrokerTransport for LiveBrokerTransport {
         password: Option<&SecretBytes>,
         cancel: CancellationToken,
     ) -> Result<i32> {
-        let _ = launch_mode_for_operation(&request.operation, false)?;
+        let caller_elevated = crate::win_native::is_current_process_elevated();
+        let _ = launch_mode_for_operation(&request.operation, caller_elevated)?;
         validate_native_broker_image(&request.broker_path, &request.broker_sha256)?;
         let caller_sid = crate::win_native::current_user_sid_string()?;
         crate::win_native::launch_elevated_broker_and_wait(request, &caller_sid, password, cancel)
@@ -1267,11 +1290,11 @@ mod tests {
     }
 
     #[test]
-    fn nssm_daily_actions_do_not_elevate() {
+    fn nssm_broker_launch_policy_and_validation() {
         for op in PRIVILEGED_OPERATIONS {
             assert_eq!(
                 launch_mode_for_operation(op, false).unwrap(),
-                BrokerLaunchMode::SameTokenNoConsole
+                BrokerLaunchMode::ElevatedUac
             );
             assert_eq!(
                 launch_mode_for_operation(op, true).unwrap(),
@@ -1280,7 +1303,7 @@ mod tests {
         }
         assert!(launch_mode_for_operation("nssm-manager.unknown", false).is_err());
 
-        let temp = TempDir::new("no-elevate");
+        let temp = TempDir::new("uac-policy");
         let native_broker = temp.path().join(RUST_BROKER_FILE_NAME);
         fs::write(&native_broker, b"MZ-native-broker-fixture").expect("write native broker");
         let native_hash = sha256_file_hex_lower(&native_broker).expect("hash native broker");
@@ -1321,7 +1344,7 @@ mod tests {
         assert!(!is_matching_pipe_client_pid(0, 0));
         assert!(!is_matching_pipe_client_pid(0, 4242));
 
-        // Denied Win32 results surface plain concise Chinese while preserving structured metadata.
+        // Denied Win32 results preserve structured metadata and clear Chinese messages.
         let token = "0123456789abcdef0123456789abcdef";
         let digest = sha256_hex_lower(b"fixture-request");
         let denied_path = temp.path().join("denied.result.json");
@@ -1368,30 +1391,25 @@ mod tests {
             .downcast_ref::<BrokerOperationError>()
             .expect("BrokerOperationError");
         assert_eq!(elev.native_error_code, Some(740));
-        assert_eq!(elev.message, "当前操作需要更高权限，已按策略拒绝自动提权。");
+        assert!(elev.message.contains("管理员权限"));
 
-        // Windows launcher source must use unconditional CreateProcessW + CREATE_NO_WINDOW
-        // with PID-bound secret pipe and zero runas / ShellExecute / legacy broker references.
+        // Windows launcher source supports UAC ShellExecuteExW ("runas") when standard user
+        // and direct CreateProcessW + CREATE_NO_WINDOW when already elevated.
         let win_native_src = include_str!("win_native.rs");
         let code_only: String = win_native_src
             .lines()
             .filter(|line| !line.trim_start().starts_with("//"))
             .collect::<Vec<_>>()
             .join("\n");
-        for forbidden in [
+        assert!(
+            !code_only.contains("LEGACY_BROKER_FILE_NAME"),
+            "unexpected legacy broker reference in win_native.rs"
+        );
+        for required in [
             "ShellExecuteExW",
             "ShellExecuteInfoW",
-            "\"shell32\"",
             "\"runas\"",
             "SEE_MASK_NOCLOSEPROCESS",
-            "LEGACY_BROKER_FILE_NAME",
-        ] {
-            assert!(
-                !code_only.contains(forbidden),
-                "unexpected elevation or legacy broker token in win_native.rs: {forbidden}"
-            );
-        }
-        for required in [
             "CreateProcessW",
             "CREATE_NO_WINDOW",
             "validate_native_broker_image",

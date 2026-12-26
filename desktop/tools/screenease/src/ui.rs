@@ -293,11 +293,11 @@ impl OverlayRuntimeView {
     fn status_text(&self, setting_enabled: bool) -> &'static str {
         match self.state.trim().to_ascii_lowercase().as_str() {
             "applied" => "遮罩正在显示",
-            "logical-only" => "设置已启用 · 当前平台仅保存",
-            "unavailable" => "已启用 · 当前没有可用显示窗口",
-            "failed" => "遮罩启动失败",
+            "logical-only" => "已开启（当前系统暂不支持显示遮罩）",
+            "unavailable" => "已开启（暂未找到可用屏幕）",
+            "failed" => "遮罩开启失败",
             "hidden" => "遮罩已关闭",
-            _ if setting_enabled => "等待遮罩运行状态",
+            _ if setting_enabled => "正在开启遮罩",
             _ => "遮罩已关闭",
         }
     }
@@ -749,7 +749,7 @@ impl Page {
                 if command == "screenease.hotkeys.configure" {
                     self.hotkeys_dirty = false;
                     self.hotkey_message = if self.hotkeys_need_sync {
-                        "快捷键已保存，等待宿主注册。".to_owned()
+                        "快捷键已保存，正在生效。".to_owned()
                     } else {
                         "快捷键已保存并同步。".to_owned()
                     };
@@ -777,9 +777,9 @@ impl Page {
                 let success = read_bool(obj, "success", true);
                 let message = read_str(obj, "message");
                 self.operation_message = if success {
-                    format!("显示器伽马已复位：{message}")
+                    format!("屏幕色彩已恢复默认：{message}")
                 } else {
-                    format!("显示器伽马复位失败：{message}")
+                    format!("屏幕色彩恢复失败：{message}")
                 };
             }
             _ => {}
@@ -907,7 +907,7 @@ impl Page {
                 self.effect.color_temperature_kelvin, self.effect.brightness_percent
             )
         } else {
-            "已应用逻辑状态；当前会话未写入显示器硬件。".to_owned()
+            "护眼设置已保存，但当前远程桌面无法直接调节屏幕。".to_owned()
         };
     }
 
@@ -918,9 +918,9 @@ impl Page {
         let succeeded = reset.is_none_or(|r| read_bool(r, "success", true));
         let message = reset.map(|r| read_str(r, "message")).unwrap_or_default();
         self.operation_message = if attempted && !succeeded {
-            format!("护眼逻辑已关闭；显示器硬件复位失败：{message}")
+            format!("护眼模式已关闭，但恢复屏幕色彩失败：{message}")
         } else if attempted {
-            "护眼模式已关闭，显示器硬件已复位。".to_owned()
+            "护眼模式已关闭，屏幕已恢复默认色彩。".to_owned()
         } else {
             "护眼模式已关闭。".to_owned()
         };
@@ -1119,7 +1119,7 @@ impl Page {
         } else if self.native_writer.available {
             "已连接"
         } else {
-            "已连接 · 当前会话只读"
+            "已连接（当前会话暂不支持调色）"
         }
     }
 
@@ -1131,9 +1131,9 @@ impl Page {
                 "护眼已关闭"
             }
         } else if self.effect.enabled {
-            "护眼逻辑已开启 · 硬件当前只读"
+            "护眼已开启（当前暂无法直接调色）"
         } else {
-            "护眼已关闭 · 硬件当前只读"
+            "护眼已关闭（当前暂无法直接调色）"
         }
     }
 
@@ -1272,7 +1272,7 @@ impl Page {
             if self.drafts.remove(&self.selected_profile_id).is_some() {
                 self.load_selected_draft();
                 self.operation_message =
-                    "已恢复当前模式的已保存值；显示器效果未改变。".to_owned();
+                    "已撤销未保存的修改。".to_owned();
             }
             return;
         }
@@ -2183,7 +2183,7 @@ impl Page {
                             ui.icon(IconName::Settings).size(15);
                             ui.text("平滑过渡").font_semibold();
                         });
-                        ui.text("保留原 ScreenEase 的过渡参数；显示驱动按原实现立即应用。")
+                        ui.text("调节色温或亮度时的渐变过渡时间。")
                             .text_sm()
                             .muted();
                         ui.checkbox(&mut self.smooth_transitions, "启用平滑过渡")
@@ -2233,7 +2233,7 @@ impl Page {
                     // Soft overlay
                     ui.card().children(|ui| {
                         ui.text("柔光遮罩").font_semibold();
-                        ui.text("在每台显示器上创建鼠标穿透的顶层暖色遮罩。")
+                        ui.text("在屏幕上叠加一层柔和的暖色护眼膜，不影响正常点击操作。")
                             .text_sm()
                             .muted();
                         ui.grid_cols(2).gap(8).children(|ui| {
@@ -2491,20 +2491,20 @@ impl Page {
     ) {
         let has_usable = self.displays.iter().any(DisplayItem::is_usable);
         let writer_label = if self.native_writer.available {
-            "硬件调节可用"
+            "屏幕调节正常"
         } else if has_usable {
-            "当前会话无法访问显示器硬件"
+            "当前会话暂不支持直接调色"
         } else {
             "等待显示器连接"
         };
         let writer_detail = if self.native_writer.available {
-            "色温和亮度调节会写入当前显示器。"
+            "色温和亮度调节会直接应用到屏幕。"
         } else if has_usable {
             "你仍可编辑和保存模式。返回本地桌面后，再尝试应用到显示器。"
         } else {
-            "连接显示器后，ScreenEase 会重新检测可用的调节能力。"
+            "连接显示器后，会自动重新检测调节能力。"
         };
-        let writer_code = format!("状态代码：{}", normalize_writer_state(&self.native_writer.state));
+        let writer_code = format!("当前状态：{}", normalize_writer_state(&self.native_writer.state));
         let display_count_text = if self.displays.len() == 1 {
             "1 台显示器".to_owned()
         } else {
@@ -2528,17 +2528,17 @@ impl Page {
                                     IconName::Info
                                 })
                                 .size(15);
-                                ui.text("显示器硬件调节").font_semibold();
+                                ui.text("屏幕调色状态").font_semibold();
                             });
                             ui.text(writer_label).font_bold();
                             ui.text(writer_detail).text_sm().muted();
-                            ui.text(writer_code).text_sm().mono().muted();
+                            ui.text(writer_code).text_sm().muted();
                             if !self.native_writer.message.is_empty() {
                                 ui.text(&self.native_writer.message).text_sm().muted();
                             }
                             ui.flow().gap(6).children(|ui| {
                                 if ui
-                                    .button("检测写入能力")
+                                    .button("重新检测屏幕")
                                     .outline()
                                     .small()
                                     .disabled(busy)
@@ -2550,7 +2550,7 @@ impl Page {
                                     ));
                                 }
                                 if ui
-                                    .button("恢复默认伽马")
+                                    .button("恢复默认屏幕色彩")
                                     .outline()
                                     .small()
                                     .disabled(busy)
@@ -2817,14 +2817,14 @@ fn parse_hotkeys(value: Option<&Value>) -> Vec<HotkeyView> {
 
 fn normalize_writer_state(state: &str) -> &'static str {
     match state.trim().to_ascii_lowercase().as_str() {
-        "ready" => "ready",
-        "enabled" => "enabled",
-        "disabled" => "disabled",
-        "unsupported" => "unsupported",
-        "unavailable" => "unavailable",
-        "remote-session" => "remote-session",
-        "write-failed" => "write-failed",
-        _ => "unknown",
+        "ready" => "正常",
+        "enabled" => "已启用",
+        "disabled" => "已禁用",
+        "unsupported" => "暂不支持",
+        "unavailable" => "暂不可用",
+        "remote-session" => "远程桌面会话",
+        "write-failed" => "调节失败",
+        _ => "未知",
     }
 }
 
@@ -2946,7 +2946,7 @@ mod tests {
         assert_eq!(page.mode_name, "长读柔光");
         assert_eq!(page.kelvin as i32, 5000);
         assert_eq!(page.brightness as i32, 85);
-        assert_eq!(page.connection_text(), "已连接 · 当前会话只读");
+        assert_eq!(page.connection_text(), "已连接（当前会话暂不支持调色）");
 
         // Edit day draft, switch to night preview, verify night values load without losing day draft.
         page.kelvin = 4600.0;

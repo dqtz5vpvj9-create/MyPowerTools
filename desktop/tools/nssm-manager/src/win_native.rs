@@ -14,7 +14,7 @@ use anyhow::{Result, bail};
 use tokio_util::sync::CancellationToken;
 
 use crate::broker::{
-    BrokerLaunchRequest, RUST_BROKER_FILE_NAME, ensure_no_reparse_point,
+    BrokerLaunchMode, BrokerLaunchRequest, RUST_BROKER_FILE_NAME, ensure_no_reparse_point,
     ensure_no_reparse_point_on_existing_ancestor, is_matching_pipe_client_pid,
     launch_mode_for_operation, validate_broker_command_line, validate_native_broker_image,
     validate_native_broker_path,
@@ -60,6 +60,7 @@ const ERROR_MORE_DATA: i32 = 234;
 const ERROR_NO_MORE_ITEMS: i32 = 259;
 const ERROR_ELEVATION_REQUIRED: i32 = 740;
 const ERROR_SERVICE_DOES_NOT_EXIST: i32 = 1060;
+const ERROR_CANCELLED: i32 = 1223;
 const ERROR_IO_PENDING: i32 = 997;
 const ERROR_PIPE_CONNECTED: i32 = 535;
 
@@ -75,6 +76,8 @@ const SDDL_REVISION_1: u32 = 1;
 
 // Process / Pipe constants
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const SEE_MASK_NOCLOSEPROCESS: u32 = 0x0000_0040;
+const SW_HIDE: i32 = 0;
 const WAIT_OBJECT_0: u32 = 0;
 const WAIT_TIMEOUT: u32 = 0x0000_0102;
 const PIPE_ACCESS_OUTBOUND: u32 = 0x0000_0002;
@@ -183,6 +186,25 @@ struct ProcessInformation {
     thread: *mut c_void,
     process_id: u32,
     thread_id: u32,
+}
+
+#[repr(C)]
+struct ShellExecuteInfoW {
+    cb_size: u32,
+    f_mask: u32,
+    hwnd: *mut c_void,
+    lp_verb: *const u16,
+    lp_file: *const u16,
+    lp_parameters: *const u16,
+    lp_directory: *const u16,
+    n_show: i32,
+    h_inst_app: *mut c_void,
+    lp_id_list: *mut c_void,
+    lp_class: *const u16,
+    hkey_class: *mut c_void,
+    dw_hot_key: u32,
+    h_icon_or_monitor: *mut c_void,
+    process: *mut c_void,
 }
 
 #[repr(C)]
@@ -342,6 +364,7 @@ unsafe extern "system" {
         process_information: *mut ProcessInformation,
     ) -> i32;
     fn GetExitCodeProcess(process: *mut c_void, exit_code: *mut u32) -> i32;
+    fn GetProcessId(process: *mut c_void) -> u32;
     fn WaitForSingleObject(handle: *mut c_void, milliseconds: u32) -> u32;
     fn WaitForMultipleObjects(
         count: u32,
@@ -383,6 +406,11 @@ unsafe extern "system" {
     fn FlushFileBuffers(file: *mut c_void) -> i32;
     fn DisconnectNamedPipe(pipe: *mut c_void) -> i32;
     fn GetNamedPipeClientProcessId(pipe: *mut c_void, client_process_id: *mut u32) -> i32;
+}
+
+#[link(name = "shell32")]
+unsafe extern "system" {
+    fn ShellExecuteExW(exec_info: *mut ShellExecuteInfoW) -> i32;
 }
 
 #[link(name = "crypt32")]
@@ -717,6 +745,17 @@ pub fn protect_request_directory(path: &Path, caller_sid: &str) -> Result<()> {
 
 pub fn resolve_broker_path() -> Result<PathBuf> {
     if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            for candidate in [
+                parent.join(RUST_BROKER_FILE_NAME),
+                parent.join("Broker").join(RUST_BROKER_FILE_NAME),
+            ] {
+                if candidate.is_file() {
+                    validate_native_broker_path(&candidate)?;
+                    return Ok(candidate);
+                }
+            }
+        }
         let mut dir = exe.parent();
         while let Some(current) = dir {
             let candidate = current
@@ -734,14 +773,17 @@ pub fn resolve_broker_path() -> Result<PathBuf> {
         }
     }
     if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
-        let installed = PathBuf::from(local_app_data)
+        let program_root = PathBuf::from(local_app_data)
             .join("Programs")
-            .join("MyPowerTools")
-            .join("Broker")
-            .join(RUST_BROKER_FILE_NAME);
-        if installed.is_file() {
-            validate_native_broker_path(&installed)?;
-            return Ok(installed);
+            .join("MyPowerTools");
+        for installed in [
+            program_root.join(RUST_BROKER_FILE_NAME),
+            program_root.join("Broker").join(RUST_BROKER_FILE_NAME),
+        ] {
+            if installed.is_file() {
+                validate_native_broker_path(&installed)?;
+                return Ok(installed);
+            }
         }
     }
     bail!("未找到原生服务执行组件 mpt-broker.exe。");
@@ -786,9 +828,10 @@ pub fn launch_elevated_broker_and_wait(
     cancel: CancellationToken,
 ) -> Result<i32> {
     if cancel.is_cancelled() {
-        bail!("permission.cancelled: 操作已取消。");
+        bail!("permission.cancelled: Windows UAC confirmation was cancelled.");
     }
-    let _ = launch_mode_for_operation(&request.operation, false)?;
+    let launch_mode =
+        launch_mode_for_operation(&request.operation, is_current_process_elevated())?;
     validate_native_broker_image(&request.broker_path, &request.broker_sha256)?;
     let cli_args = request.command_line_args();
     validate_broker_command_line(cli_args.get(2..).unwrap_or(&[]))?;
@@ -812,73 +855,115 @@ pub fn launch_elevated_broker_and_wait(
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
 
-    let (process_handle, process_id) = {
-        let broker_path_str = request.broker_path.to_string_lossy();
-        let broker_path_w = to_wide_null(&broker_path_str);
-        let full_cmd = format!("{} {params_str}", quote_windows_argument(&broker_path_str));
-        let mut cmd_w = to_wide_null(&full_cmd);
-        let dir_w = to_wide_null(&broker_dir);
-        let startup = StartupInfoW {
-            cb: mem::size_of::<StartupInfoW>() as u32,
-            reserved: ptr::null_mut(),
-            desktop: ptr::null_mut(),
-            title: ptr::null_mut(),
-            x: 0,
-            y: 0,
-            x_size: 0,
-            y_size: 0,
-            x_count_chars: 0,
-            y_count_chars: 0,
-            fill_attribute: 0,
-            flags: 0,
-            show_window: 0,
-            cb_reserved2: 0,
-            lp_reserved2: ptr::null_mut(),
-            std_input: ptr::null_mut(),
-            std_output: ptr::null_mut(),
-            std_error: ptr::null_mut(),
-        };
-        let mut info = ProcessInformation {
-            process: ptr::null_mut(),
-            thread: ptr::null_mut(),
-            process_id: 0,
-            thread_id: 0,
-        };
-        let ok = unsafe {
-            CreateProcessW(
-                broker_path_w.as_ptr(),
-                cmd_w.as_mut_ptr(),
-                ptr::null(),
-                ptr::null(),
-                0,
-                CREATE_NO_WINDOW,
-                ptr::null(),
-                if broker_dir.is_empty() {
+    let (process_handle, process_id) = match launch_mode {
+        BrokerLaunchMode::SameTokenNoConsole => {
+            let broker_path_str = request.broker_path.to_string_lossy();
+            let broker_path_w = to_wide_null(&broker_path_str);
+            let full_cmd = format!("{} {params_str}", quote_windows_argument(&broker_path_str));
+            let mut cmd_w = to_wide_null(&full_cmd);
+            let dir_w = to_wide_null(&broker_dir);
+            let startup = StartupInfoW {
+                cb: mem::size_of::<StartupInfoW>() as u32,
+                reserved: ptr::null_mut(),
+                desktop: ptr::null_mut(),
+                title: ptr::null_mut(),
+                x: 0,
+                y: 0,
+                x_size: 0,
+                y_size: 0,
+                x_count_chars: 0,
+                y_count_chars: 0,
+                fill_attribute: 0,
+                flags: 0,
+                show_window: 0,
+                cb_reserved2: 0,
+                lp_reserved2: ptr::null_mut(),
+                std_input: ptr::null_mut(),
+                std_output: ptr::null_mut(),
+                std_error: ptr::null_mut(),
+            };
+            let mut info = ProcessInformation {
+                process: ptr::null_mut(),
+                thread: ptr::null_mut(),
+                process_id: 0,
+                thread_id: 0,
+            };
+            let ok = unsafe {
+                CreateProcessW(
+                    broker_path_w.as_ptr(),
+                    cmd_w.as_mut_ptr(),
+                    ptr::null(),
+                    ptr::null(),
+                    0,
+                    CREATE_NO_WINDOW,
+                    ptr::null(),
+                    if broker_dir.is_empty() {
+                        ptr::null()
+                    } else {
+                        dir_w.as_ptr()
+                    },
+                    &startup,
+                    &mut info,
+                )
+            };
+            if ok == 0 {
+                let err = io::Error::last_os_error();
+                match err.raw_os_error() {
+                    Some(ERROR_ACCESS_DENIED) => {
+                        bail!("当前账户权限不足，无法启动服务执行组件，操作未执行。");
+                    }
+                    Some(ERROR_ELEVATION_REQUIRED) => {
+                        bail!("服务执行组件要求管理员权限 (Win32 740)。");
+                    }
+                    _ => bail!("无法启动服务执行组件：{err}"),
+                }
+            }
+            let _thread = KernelHandle(info.thread);
+            if info.process.is_null() {
+                bail!("服务执行组件未返回有效进程句柄。");
+            }
+            (KernelHandle(info.process), info.process_id)
+        }
+        BrokerLaunchMode::ElevatedUac => {
+            let verb_w = to_wide_null("runas");
+            let file_w = to_wide_null(&request.broker_path.to_string_lossy());
+            let params_w = to_wide_null(&params_str);
+            let dir_w = to_wide_null(&broker_dir);
+            let mut exec_info = ShellExecuteInfoW {
+                cb_size: mem::size_of::<ShellExecuteInfoW>() as u32,
+                f_mask: SEE_MASK_NOCLOSEPROCESS,
+                hwnd: ptr::null_mut(),
+                lp_verb: verb_w.as_ptr(),
+                lp_file: file_w.as_ptr(),
+                lp_parameters: params_w.as_ptr(),
+                lp_directory: if broker_dir.is_empty() {
                     ptr::null()
                 } else {
                     dir_w.as_ptr()
                 },
-                &startup,
-                &mut info,
-            )
-        };
-        if ok == 0 {
-            let err = io::Error::last_os_error();
-            match err.raw_os_error() {
-                Some(ERROR_ACCESS_DENIED) => {
-                    bail!("当前账户权限不足，无法启动服务执行组件，操作未执行。");
+                n_show: SW_HIDE,
+                h_inst_app: ptr::null_mut(),
+                lp_id_list: ptr::null_mut(),
+                lp_class: ptr::null(),
+                hkey_class: ptr::null_mut(),
+                dw_hot_key: 0,
+                h_icon_or_monitor: ptr::null_mut(),
+                process: ptr::null_mut(),
+            };
+            let ok = unsafe { ShellExecuteExW(&mut exec_info) };
+            if ok == 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(ERROR_CANCELLED) {
+                    bail!("permission.cancelled: Windows UAC confirmation was cancelled.");
                 }
-                Some(ERROR_ELEVATION_REQUIRED) => {
-                    bail!("服务执行组件要求提升权限，已按策略拒绝自动提权。");
-                }
-                _ => bail!("无法启动服务执行组件：{err}"),
+                bail!("Elevated Broker failed to start: {err}");
             }
+            if exec_info.process.is_null() {
+                bail!("Elevated Broker failed to return a process handle.");
+            }
+            let pid = unsafe { GetProcessId(exec_info.process) };
+            (KernelHandle(exec_info.process), pid)
         }
-        let _thread = KernelHandle(info.thread);
-        if info.process.is_null() {
-            bail!("服务执行组件未返回有效进程句柄。");
-        }
-        (KernelHandle(info.process), info.process_id)
     };
 
     if let (Some(pipe), Some(secret)) = (pipe_guard, password) {
@@ -887,7 +972,7 @@ pub fn launch_elevated_broker_and_wait(
 
     loop {
         if cancel.is_cancelled() {
-            bail!("permission.cancelled: 操作已取消。");
+            bail!("permission.cancelled: Windows UAC confirmation was cancelled.");
         }
         let waited = unsafe { WaitForSingleObject(process_handle.0, 100) };
         if waited == WAIT_OBJECT_0 {
@@ -1051,19 +1136,21 @@ fn send_protected_password(
         }
     }
 
-    let mut client_pid = 0u32;
-    if unsafe { GetNamedPipeClientProcessId(pipe.0, &mut client_pid) } == 0 {
-        let err = io::Error::last_os_error();
-        unsafe {
-            DisconnectNamedPipe(pipe.0);
+    if expected_process_id != 0 {
+        let mut client_pid = 0u32;
+        if unsafe { GetNamedPipeClientProcessId(pipe.0, &mut client_pid) } == 0 {
+            let err = io::Error::last_os_error();
+            unsafe {
+                DisconnectNamedPipe(pipe.0);
+            }
+            bail!("无法校验受保护密码管道对端进程：{err}");
         }
-        bail!("无法校验受保护密码管道对端进程：{err}");
-    }
-    if !is_matching_pipe_client_pid(expected_process_id, client_pid) {
-        unsafe {
-            DisconnectNamedPipe(pipe.0);
+        if !is_matching_pipe_client_pid(expected_process_id, client_pid) {
+            unsafe {
+                DisconnectNamedPipe(pipe.0);
+            }
+            bail!("受保护密码管道连接的进程与已启动的 mpt-broker.exe 不匹配。");
         }
-        bail!("受保护密码管道连接的进程与已启动的 mpt-broker.exe 不匹配。");
     }
 
     let raw = secret.as_bytes();

@@ -38,8 +38,244 @@ pub trait Notifier: Send + Sync {
     ) -> BoxFuture<'_, Result<()>>;
 }
 
-/// No standalone host notification bridge is wired into the headless Rust tool crate yet.
-/// Reports unavailable honestly instead of spawning a shell or printing fake success.
+/// Real platform desktop notification publisher.
+/// - Windows: publishes a WinRT Toast notification (falling back to a NotifyIcon balloon tip)
+///   via a hidden PowerShell process (`CREATE_NO_WINDOW`) with title/body passed through env vars.
+/// - macOS: publishes via `/usr/bin/osascript` (`display notification`).
+/// - Other Unix: uses `notify-send` if present in `PATH`.
+pub struct PlatformNotifier;
+
+impl Notifier for PlatformNotifier {
+    fn is_available(&self) -> bool {
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            true
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            find_notify_send().is_some()
+        }
+    }
+
+    fn publish(
+        &self,
+        title: String,
+        body: String,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            if cancel.is_cancelled() {
+                return Err(anyhow!(
+                    "[MPT_COMMAND_CANCELLED] Desktop notification was cancelled."
+                ));
+            }
+            publish_platform_notification(&title, &body, &cancel).await
+        })
+    }
+}
+
+#[cfg(windows)]
+async fn publish_platform_notification(
+    title: &str,
+    body: &str,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const PS_TOAST_SCRIPT: &str = r#"
+$ErrorActionPreference = 'Stop'
+$title = [string]$env:MPT_NOTIFY_TITLE
+$body = [string]$env:MPT_NOTIFY_BODY
+try {
+    [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
+    [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null
+    $escTitle = [System.Security.SecurityElement]::Escape($title)
+    $escBody = [System.Security.SecurityElement]::Escape($body)
+    $xml = New-Object Windows.Data.Xml.Dom.XmlDocument
+    $xml.LoadXml("<toast><visual><binding template='ToastGeneric'><text>$escTitle</text><text>$escBody</text></binding></visual></toast>")
+    $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
+    $appId = 'MyPowerTools.Desktop'
+    try {
+        [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($appId).Show($toast)
+    } catch {
+        $fallbackId = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe'
+        [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($fallbackId).Show($toast)
+    }
+} catch {
+    Add-Type -AssemblyName System.Windows.Forms
+    Add-Type -AssemblyName System.Drawing
+    $icon = New-Object System.Windows.Forms.NotifyIcon
+    $icon.Icon = [System.Drawing.SystemIcons]::Information
+    $icon.Visible = $true
+    $icon.ShowBalloonTip(3000, $title, $body, [System.Windows.Forms.ToolTipIcon]::Info)
+    Start-Sleep -Milliseconds 300
+    $icon.Dispose()
+}
+"#;
+    let ps_exe = std::env::var_os("SystemRoot")
+        .map(|root| {
+            PathBuf::from(root)
+                .join("System32")
+                .join("WindowsPowerShell")
+                .join("v1.0")
+                .join("powershell.exe")
+        })
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from("powershell.exe"));
+
+    let mut cmd = tokio::process::Command::new(ps_exe);
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-Command",
+        PS_TOAST_SCRIPT,
+    ])
+    .env("MPT_NOTIFY_TITLE", title)
+    .env("MPT_NOTIFY_BODY", body)
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::piped())
+    .kill_on_drop(true)
+    .creation_flags(CREATE_NO_WINDOW);
+
+    let child = cmd
+        .spawn()
+        .map_err(|e| anyhow!("Failed to launch Windows notification publisher: {e}"))?;
+    let output = tokio::select! {
+        biased;
+        () = cancel.cancelled() => {
+            return Err(anyhow!("[MPT_COMMAND_CANCELLED] Desktop notification was cancelled."));
+        }
+        res = tokio::time::timeout(Duration::from_secs(10), child.wait_with_output()) => {
+            match res {
+                Ok(Ok(out)) => out,
+                Ok(Err(e)) => return Err(anyhow!("Windows notification publisher failed: {e}")),
+                Err(_) => return Err(anyhow!("[MPT_COMMAND_TIMEOUT] Desktop notification timed out.")),
+            }
+        }
+    };
+    if output.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        Err(anyhow!(
+            "Windows notification publisher exited with {}: {}",
+            output.status,
+            redact(stderr.trim())
+        ))
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn publish_platform_notification(
+    title: &str,
+    body: &str,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    let mut cmd = tokio::process::Command::new("/usr/bin/osascript");
+    cmd.args([
+        "-e",
+        "on run argv",
+        "-e",
+        "display notification (item 2 of argv) with title (item 1 of argv)",
+        "-e",
+        "end run",
+        "--",
+        title,
+        body,
+    ])
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::piped())
+    .kill_on_drop(true);
+
+    let child = cmd
+        .spawn()
+        .map_err(|e| anyhow!("Failed to launch macOS notification publisher: {e}"))?;
+    let output = tokio::select! {
+        biased;
+        () = cancel.cancelled() => {
+            return Err(anyhow!("[MPT_COMMAND_CANCELLED] Desktop notification was cancelled."));
+        }
+        res = tokio::time::timeout(Duration::from_secs(10), child.wait_with_output()) => {
+            match res {
+                Ok(Ok(out)) => out,
+                Ok(Err(e)) => return Err(anyhow!("macOS notification publisher failed: {e}")),
+                Err(_) => return Err(anyhow!("[MPT_COMMAND_TIMEOUT] Desktop notification timed out.")),
+            }
+        }
+    };
+    if output.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        Err(anyhow!(
+            "macOS notification publisher exited with {}: {}",
+            output.status,
+            redact(stderr.trim())
+        ))
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn find_notify_send() -> Option<PathBuf> {
+    let path_env = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_env) {
+        let candidate = dir.join("notify-send");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+async fn publish_platform_notification(
+    title: &str,
+    body: &str,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    let Some(bin) = find_notify_send() else {
+        return Err(anyhow!(
+            "[MPT_RUNTIME_UNAVAILABLE] The desktop notification capability is unavailable."
+        ));
+    };
+    let mut cmd = tokio::process::Command::new(bin);
+    cmd.args(["--", title, body])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let child = cmd
+        .spawn()
+        .map_err(|e| anyhow!("Failed to launch notify-send: {e}"))?;
+    let output = tokio::select! {
+        biased;
+        () = cancel.cancelled() => {
+            return Err(anyhow!("[MPT_COMMAND_CANCELLED] Desktop notification was cancelled."));
+        }
+        res = tokio::time::timeout(Duration::from_secs(10), child.wait_with_output()) => {
+            match res {
+                Ok(Ok(out)) => out,
+                Ok(Err(e)) => return Err(anyhow!("notify-send failed: {e}")),
+                Err(_) => return Err(anyhow!("[MPT_COMMAND_TIMEOUT] Desktop notification timed out.")),
+            }
+        }
+    };
+    if output.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        Err(anyhow!(
+            "notify-send exited with {}: {}",
+            output.status,
+            redact(stderr.trim())
+        ))
+    }
+}
+
+/// Unavailable notifier stub retained for explicit offline/disabled unit tests.
 pub struct UnavailableNotifier;
 
 impl Notifier for UnavailableNotifier {
@@ -74,7 +310,7 @@ impl Services {
             clipboard: Arc::new(PlatformClipboardProvider),
             ssh: Arc::new(SystemSshTransport),
             shortcuts: Arc::new(PlatformShortcutSender),
-            notifier: Arc::new(UnavailableNotifier),
+            notifier: Arc::new(PlatformNotifier),
         }
     }
 }
@@ -1461,6 +1697,9 @@ mod tests {
             .await
             .unwrap_err();
         assert!(notif_err.to_string().contains("MPT_RUNTIME_UNAVAILABLE"));
+
+        #[cfg(any(windows, target_os = "macos"))]
+        assert!(Services::real().notifier.is_available());
     }
 
     #[tokio::test]

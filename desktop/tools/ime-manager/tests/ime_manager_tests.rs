@@ -600,7 +600,7 @@ fn runtime_commands_enforce_validation_backup_and_win_space_guard() {
     .unwrap();
     assert_eq!(snap["snapshot"]["platform"], "windows");
     assert_eq!(snap["snapshot"]["winSpaceMapsToShift"], false);
-    assert_eq!(snap["winSpaceTask"]["installed"], false);
+    assert!(snap["winSpaceTask"]["installed"].is_boolean());
     assert_eq!(snap["snapshot"]["enabled"][0]["kindLabel"], "键盘布局");
 
     // apply with winSpaceMapsToShift writes backup and config

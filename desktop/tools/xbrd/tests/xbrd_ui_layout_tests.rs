@@ -166,12 +166,12 @@ fn offscreen_layout_has_no_overlaps_or_overflows_across_viewports() {
         assert!(!joined.contains(leaked), "leaked secret '{leaked}' in rendered UI");
     }
     assert!(joined.contains("<redacted>"));
-    assert!(joined.contains("MEM · 物理已用 12.0G"));
-    assert!(joined.contains("CDX · 5h 88%"));
-    assert!(joined.contains("退避等待：连续失败 2 次"));
-    assert!(joined.contains("触发待处理"));
-    assert!(joined.contains("producer: 127.0.0.1 · reqwest"));
-    assert!(joined.contains("声明密钥：routerToken"));
+    assert!(joined.contains("内存使用 · 已用 12.0G"));
+    assert!(joined.contains("Codex 配额 · 5 小时剩余 88%"));
+    assert!(joined.contains("暂时连接失败：已重试 2 次"));
+    assert!(joined.contains("等待同步"));
+    assert!(joined.contains("上报来源：127.0.0.1 · reqwest"));
+    assert!(joined.contains("连接密钥：未配置"));
 }
 
 #[test]
@@ -181,7 +181,7 @@ fn offscreen_empty_and_legacy_no_capabilities_states() {
     assert!(empty_report.overlaps.is_empty());
     assert!(empty_report.overflows.is_empty());
     let empty_text = empty_report.texts.join("\n");
-    assert!(empty_text.contains("尚未读取（无后台轮询）"));
+    assert!(empty_text.contains("尚未读取，点击上方「读取本机配额」查看"));
     assert!(empty_text.contains("暂无来源数据"));
 
     let legacy = json!({
@@ -201,7 +201,7 @@ fn offscreen_empty_and_legacy_no_capabilities_states() {
         }
     });
     let legacy_report = layout_tree(&state.build(&legacy), 800.0);
-    assert!(legacy_report.texts.iter().any(|t| t.contains("旧发布器")));
+    assert!(legacy_report.texts.iter().any(|t| t.contains("当前面板服务为旧版本")));
     // Router control buttons must be hidden when no capabilities are declared.
     assert!(
         !legacy_report

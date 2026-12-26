@@ -98,11 +98,11 @@ impl CommandSpec {
     pub fn plain_mode_label(&self) -> &'static str {
         let lower = self.execution.to_ascii_lowercase();
         if self.is_dynamic() {
-            "动态操作（先核对预览）"
+            "工具快捷操作"
         } else if self.requires_dry_run() {
-            "先预览再确认"
+            "先检查再执行"
         } else if self.requires_elevation || lower.contains("broker") || lower.contains("elevat") {
-            "受控变更（需先确认）"
+            "重要操作（需确认）"
         } else if self.danger || lower.contains("confirm") || lower.contains("danger") {
             "执行前需确认"
         } else if lower.is_empty() || lower == "direct" || lower == "open" {
@@ -114,7 +114,7 @@ impl CommandSpec {
         } else if lower.contains("http") || lower.contains("runtime") {
             "工具操作"
         } else {
-            "按预览参数执行"
+            "按参数执行"
         }
     }
 
@@ -139,27 +139,27 @@ impl CommandSpec {
         }
         if self.requires_elevation || self.execution.to_ascii_lowercase().contains("broker") {
             return format!(
-                "将按上方参数预览对“{target}”执行受控变更。请先核对目标与参数，勾选下方确认项后才会提交；如需改用常规方式，可返回对应工具页面查看。"
+                "将按上方设置执行重要操作“{target}”。请核对无误后勾选下方确认项再继续。"
             );
         }
         if self.danger {
             return format!(
-                "将按上方参数预览执行“{target}”，此操作可能修改或删除重要数据。请先核对目标与参数，确认无误后再勾选下方确认项。"
+                "将执行“{target}”，此操作可能修改或删除数据。请核对无误后勾选下方确认项。"
             );
         }
         if self.requires_dry_run() {
             return format!(
-                "将先预演检查“{target}”的参数。请点击“校验参数”并核对预览内容，确认无误后即可执行。"
+                "请先点击“检查参数”确认填写无误，然后再执行“{target}”。"
             );
         }
         if self.is_dynamic() {
             return format!(
-                "“{target}”为当前工具提供的动态操作。请核对上方目标与参数预览，确认无误后再点击执行。"
+                "将执行当前工具提供的“{target}”操作，核对无误后点击确认执行。"
             );
         }
         if !self.parameters.is_empty() {
             return format!(
-                "将按上方参数预览执行“{target}”（共 {} 项参数）。确认参数无误后点击“确认执行”。",
+                "将按上方填写的 {} 项参数执行“{target}”，核对后点击“确认执行”。",
                 self.parameters.len()
             );
         }
@@ -172,16 +172,16 @@ impl CommandSpec {
         if !self.danger_reason.is_empty() {
             let reason = plain_danger_reason(&self.danger_reason);
             format!(
-                "“{target}”执行前需要您确认（{reason}）。请先核对上方操作预览与参数，确认无误后再勾选下方确认项。"
+                "执行“{target}”前需要你确认（{reason}）。请核对上方内容后勾选确认项。"
             )
         } else if self.requires_elevation || self.execution.to_ascii_lowercase().contains("broker")
         {
             format!(
-                "“{target}”涉及受控变更，执行前需要您明确确认。请先核对上方操作预览与参数，确认无误后再勾选下方确认项；如需改用常规方式，可返回对应工具页面查看。"
+                "“{target}”属于重要操作，执行前需要你确认。请核对上方内容后勾选确认项。"
             )
         } else {
             format!(
-                "“{target}”可能修改或删除重要数据，执行前需要您明确确认。请先核对上方操作预览与参数，确认无误后再勾选下方确认项。"
+                "“{target}”可能修改或删除重要数据，执行前需要你确认。请核对上方内容后勾选确认项。"
             )
         }
     }
@@ -277,10 +277,10 @@ impl ShortcutSpec {
 
     pub fn scope_label(&self) -> String {
         match self.scope.to_ascii_lowercase().as_str() {
-            "system" => "系统 · 后台全局".to_owned(),
-            "tool" if self.context.is_empty() => "工具 · 当前工作区".to_owned(),
+            "system" => "全局快捷键".to_owned(),
+            "tool" if self.context.is_empty() => "当前工具".to_owned(),
             "tool" => format!("工具 · {}", self.context),
-            _ => "应用 · 窗口聚焦".to_owned(),
+            _ => "软件内快捷键".to_owned(),
         }
     }
 
@@ -535,25 +535,25 @@ pub fn build_shortcut_rows(data: &SnapshotData) -> Vec<ShortcutRow> {
             .collect();
 
         let state_label = if unregister_failed {
-            "注销失败 · 旧快捷键可能仍生效".to_owned()
+            "移除旧快捷键失败，原有按键可能仍生效".to_owned()
         } else if !spec.available {
             "暂不可用 · 可重绑或清理".to_owned()
         } else if disabled {
             "已禁用".to_owned()
         } else if !invalid_bindings.is_empty() && configured_gestures.is_empty() {
-            "绑定无效 · 请修正".to_owned()
+            "快捷键格式有误，请修改".to_owned()
         } else if is_unbound {
             "未绑定".to_owned()
         } else if reg_conflict {
-            "系统注册冲突".to_owned()
+            "与系统快捷键冲突".to_owned()
         } else if let Some(winner) = &overridden_by {
             format!("已被“{winner}”覆盖")
         } else if !overrides.is_empty() {
-            "冲突 · 当前优先覆盖".to_owned()
+            "存在冲突 · 当前优先生效".to_owned()
         } else if spec.scope.eq_ignore_ascii_case("system") {
             let states: Vec<&str> = regs.iter().map(|r| r.state.as_str()).collect();
             if states.is_empty() {
-                "系统级 · 等待注册".to_owned()
+                "全局快捷键 · 等待生效".to_owned()
             } else {
                 states.join(" / ")
             }
@@ -564,7 +564,7 @@ pub fn build_shortcut_rows(data: &SnapshotData) -> Vec<ShortcutRow> {
         rows.push(ShortcutRow {
             bindings_display: spec.display_bindings(platform),
             effective_gestures: configured_gestures,
-            source_label: if is_modified { "用户覆盖" } else { "默认" },
+            source_label: if is_modified { "自定义" } else { "默认" },
             state_label,
             is_conflict: !conflicts.is_empty() || reg_conflict || unregister_failed,
             conflicts,
@@ -1377,7 +1377,7 @@ pub fn plain_item_summary(raw: &str, requires_confirmation: bool) -> String {
     }
     if contains_restricted_jargon(trimmed) {
         return if requires_confirmation {
-            "受控变更 · 点击查看预览并确认".to_owned()
+            "重要操作 · 点击查看并确认".to_owned()
         } else {
             "点击查看操作预览与下一步".to_owned()
         };

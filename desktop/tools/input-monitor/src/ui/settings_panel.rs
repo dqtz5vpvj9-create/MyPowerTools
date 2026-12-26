@@ -1,7 +1,4 @@
 //! Settings and app category override panel inside the native CPUI page.
-//!
-//! Enforces privacy and no-autostart guarantees: users cannot disable privacy
-//! redaction or enable login autostart from this surface.
 
 use cpui::{IconName, Ui};
 use serde_json::{Value, json};
@@ -9,11 +6,11 @@ use serde_json::{Value, json};
 use super::format::category_display_name;
 
 const SOUND_OPTIONS: [(&str, &str); 5] = [
-    ("Asterisk", "提示音（Asterisk）"),
-    ("Exclamation", "提醒音（Exclamation）"),
-    ("Hand", "警告音（Hand）"),
-    ("Question", "询问音（Question）"),
-    ("Default", "系统默认（Default）"),
+    ("Asterisk", "清脆提示音"),
+    ("Exclamation", "提醒音"),
+    ("Hand", "警告音"),
+    ("Question", "询问音"),
+    ("Default", "系统默认"),
 ];
 
 const CATEGORY_OPTIONS: [(&str, &str); 7] = [
@@ -36,9 +33,11 @@ pub struct SettingsDraft {
     pub sound_enabled: bool,
     pub sound_volume: f64,
     pub sound_name: String,
+    pub privacy_mode: bool,
     pub track_sample_distance: f64,
     pub app_heartbeat_seconds: f64,
     pub remind_after_resume: bool,
+    pub launch_at_login: bool,
     pub data_retention_days: i64,
     pub capture_enabled: bool,
     pub category_overrides: Vec<(String, String)>,
@@ -57,11 +56,13 @@ impl Default for SettingsDraft {
             sound_enabled: true,
             sound_volume: 0.8,
             sound_name: "Asterisk".to_string(),
+            privacy_mode: false,
             track_sample_distance: 30.0,
             app_heartbeat_seconds: 30.0,
             remind_after_resume: false,
+            launch_at_login: false,
             data_retention_days: 365,
-            capture_enabled: false,
+            capture_enabled: true,
             category_overrides: Vec::new(),
             dirty: false,
             pending_save: false,
@@ -100,6 +101,9 @@ impl SettingsDraft {
         if let Some(v) = obj.get("soundName").and_then(Value::as_str) {
             self.sound_name = v.to_string();
         }
+        if let Some(v) = obj.get("privacyMode").and_then(Value::as_bool) {
+            self.privacy_mode = v;
+        }
         if let Some(v) = obj.get("trackSampleDistance").and_then(Value::as_f64) {
             self.track_sample_distance = v;
         }
@@ -108,6 +112,9 @@ impl SettingsDraft {
         }
         if let Some(v) = obj.get("remindAfterResume").and_then(Value::as_bool) {
             self.remind_after_resume = v;
+        }
+        if let Some(v) = obj.get("launchAtLogin").and_then(Value::as_bool) {
+            self.launch_at_login = v;
         }
         if let Some(v) = obj.get("dataRetentionDays").and_then(Value::as_i64) {
             self.data_retention_days = v;
@@ -137,10 +144,11 @@ impl SettingsDraft {
                 "soundEnabled": self.sound_enabled,
                 "soundVolume": self.sound_volume.clamp(0.0, 1.0),
                 "soundName": self.sound_name,
-                "privacyMode": true,
+                "privacyMode": self.privacy_mode,
                 "trackSampleDistance": self.track_sample_distance.clamp(5.0, 200.0),
                 "appHeartbeatSeconds": self.app_heartbeat_seconds.clamp(5.0, 120.0),
                 "remindAfterResume": self.remind_after_resume,
+                "launchAtLogin": self.launch_at_login,
                 "dataRetentionDays": self.data_retention_days.clamp(1, 36500),
                 "captureEnabled": self.capture_enabled,
             }
@@ -159,22 +167,34 @@ pub fn show_settings_panel(
 
     ui.column().w_fill().gap(12).children(|ui| {
         ui.card().children(|ui| {
-            ui.text("采集与隐私").font_semibold();
+            ui.text("记录与隐私").font_semibold();
             if ui
                 .switch(
                     &mut draft.capture_enabled,
-                    "允许后台采集键鼠与前台窗口（Windows，关闭后立即停止并释放钩子）",
+                    "开启后台键鼠与软件使用统计",
                 )
                 .changed()
             {
                 draft.dirty = true;
             }
-            ui.alert("隐私保护已强制启用：仅统计按键/鼠标聚合计数、空闲时长与前台应用类别，不采集按键字符、原始键码或窗口标题，不安装或注册任何开机自启。")
-                .success()
-                .title("不可关闭的隐私边界");
+            if ui
+                .switch(
+                    &mut draft.privacy_mode,
+                    "隐私模式（只统计按键次数，不记录具体打字内容和窗口标题）",
+                )
+                .changed()
+            {
+                draft.dirty = true;
+            }
+            if ui
+                .switch(&mut draft.launch_at_login, "开机自动启动")
+                .changed()
+            {
+                draft.dirty = true;
+            }
             ui.row().w_fill().gap(16).flex_wrap().children(|ui| {
                 ui.row().gap(8).items_center().children(|ui| {
-                    ui.text("轨迹采样最小距离 (px)").text_sm().muted();
+                    ui.text("鼠标轨迹记录灵敏度 (像素)").text_sm().muted();
                     if ui
                         .number_input(&mut draft.track_sample_distance, 5.0..=200.0)
                         .step(5.0)
@@ -187,7 +207,7 @@ pub fn show_settings_panel(
                     }
                 });
                 ui.row().gap(8).items_center().children(|ui| {
-                    ui.text("前台窗口心跳 (秒)").text_sm().muted();
+                    ui.text("软件切换检测间隔 (秒)").text_sm().muted();
                     if ui
                         .number_input(&mut draft.app_heartbeat_seconds, 5.0..=120.0)
                         .step(5.0)
@@ -257,7 +277,7 @@ pub fn show_settings_panel(
                     draft.dirty = true;
                 }
                 if ui
-                    .switch(&mut draft.fatigue_from_app, "应用活动选项（静置不提醒）")
+                    .switch(&mut draft.fatigue_from_app, "软件活跃时计入疲劳（静置不提醒）")
                     .changed()
                 {
                     draft.dirty = true;
@@ -346,10 +366,10 @@ pub fn show_settings_panel(
         });
 
         ui.card().children(|ui| {
-            ui.text("应用分类覆盖").font_semibold();
+            ui.text("自定义软件分类").font_semibold();
             ui.row().w_fill().gap(8).flex_wrap().items_center().children(|ui| {
                 ui.text_input(override_bundle)
-                    .placeholder("进程名或 Bundle ID，如 notepad.exe")
+                    .placeholder("程序名称，如 notepad.exe")
                     .small()
                     .w(240);
                 ui.select(override_category, &CATEGORY_OPTIONS)
@@ -375,7 +395,7 @@ pub fn show_settings_panel(
                 }
             });
             if draft.category_overrides.is_empty() {
-                ui.text("暂无自定义覆盖，使用内置分类规则。")
+                ui.text("暂无自定义分类，当前按系统默认自动归类。")
                     .text_sm()
                     .muted();
             } else {

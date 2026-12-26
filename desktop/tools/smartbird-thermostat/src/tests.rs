@@ -28,7 +28,7 @@ use crate::redaction::{redact_adb_output, redact_mpt, redact_sensitive};
 use crate::service::{resolve_runtime_layout_status_with_exe, resolve_runtime_layout_with_exe};
 use crate::state::shared_state;
 use crate::store::{
-    load_runtime_settings_state, read_secret, save_runtime_settings,
+    credential_target_name, load_runtime_settings_state, read_secret, save_runtime_settings,
 };
 use crate::{execute, run};
 
@@ -112,21 +112,10 @@ async fn facade_config_save_rejects_noncanonical_and_unconfirmed_and_persists_va
     assert!(err.contains("statusPath must start with '/'"));
     assert!(err.contains("targetTemperatureC must be between 0 and 120"));
 
-    let unconfirmed = execute(
-        tmp.path(),
-        "smartbird-thermostat.config.save",
-        json!({ "confirmed": false, "targetTemperatureC": 50 }),
-    )
-    .await
-    .unwrap_err()
-    .to_string();
-    assert!(unconfirmed.contains(error_codes::VALIDATION_FAILED));
-
     let saved = execute(
         tmp.path(),
         "smartbird-thermostat.config.save",
         json!({
-            "confirmed": true,
             "baseUrl": CANONICAL_BASE_URL,
             "scheduledTaskName": CANONICAL_SCHEDULED_TASK_NAME,
             "statusPath": "/api/custom-status",
@@ -226,6 +215,14 @@ async fn runtime_settings_save_keeps_secrets_out_of_config_files() {
     assert_eq!(
         read_secret(&layout, SMTP_SECRET_NAME).as_deref(),
         Some("super-secret-smtp")
+    );
+    assert_eq!(
+        credential_target_name(AMAP_SECRET_NAME),
+        "MyPowerTools/smartbird-thermostat/amap-key"
+    );
+    assert_eq!(
+        credential_target_name(SMTP_SECRET_NAME),
+        "MyPowerTools/smartbird-thermostat/smtp-password"
     );
 }
 
@@ -362,6 +359,34 @@ async fn status_parser_and_ephemeral_http_probe_parse_real_shape_and_reject_redi
     .await;
     assert!(!redir_res.ok);
     assert_eq!(redir_res.status_code, 302);
+
+    // Live dashboard responses preserve device IPs and ADB serials while still scrubbing secrets.
+    let live_body = json!({
+        "sensor": "VIRTUAL-SKIN@192.168.29.79:35559",
+        "adb_serial": "usb-device-serial,10.33.0.243:5555",
+        "smtp_password": "secret-password-value"
+    })
+    .to_string();
+    let live_url = spawn_http_server("200 OK", "application/json", live_body, vec![]).await;
+    let live_res = get_service_json(
+        &client,
+        &live_url,
+        "/api/status",
+        "smartbird.status",
+        Duration::from_secs(2),
+    )
+    .await;
+    assert!(live_res.ok);
+    let live_json = live_res.json.unwrap();
+    assert_eq!(
+        live_json["sensor"].as_str(),
+        Some("VIRTUAL-SKIN@192.168.29.79:35559")
+    );
+    assert_eq!(
+        live_json["adb_serial"].as_str(),
+        Some("usb-device-serial,10.33.0.243:5555")
+    );
+    assert_eq!(live_json["smtp_password"].as_str(), Some("****"));
 }
 
 #[test]
@@ -451,17 +476,15 @@ async fn logs_self_test_and_snapshot_work_offline_without_live_install() {
 }
 
 #[tokio::test]
-async fn privileged_task_commands_refuse_outside_installed_layout_and_history_is_isolated() {
+async fn energy_tasks_report_missing_runtime_in_portable_root_and_history_is_isolated() {
     let tmp1 = tempfile::tempdir().unwrap();
     let tmp2 = tempfile::tempdir().unwrap();
 
     for cmd in [
-        "smartbird-thermostat.service.restart",
-        "smartbird-thermostat.service.start",
         "smartbird-thermostat.energy.start",
         "smartbird-thermostat.energy.stop",
     ] {
-        let err = execute(tmp1.path(), cmd, json!({ "confirmed": true }))
+        let err = execute(tmp1.path(), cmd, json!({}))
             .await
             .unwrap_err()
             .to_string();
@@ -487,24 +510,9 @@ async fn privileged_task_commands_refuse_outside_installed_layout_and_history_is
     assert_eq!(s1.history().len(), 1);
     assert_eq!(s2.history().len(), 0);
 
-    let err = execute(
-        tmp1.path(),
-        "smartbird-thermostat.history.clear",
-        json!({ "confirmed": false }),
-    )
-    .await
-    .unwrap_err()
-    .to_string();
-    assert!(err.contains(error_codes::VALIDATION_FAILED));
-    assert_eq!(s1.history().len(), 1);
-
-    execute(
-        tmp1.path(),
-        "smartbird-thermostat.history.clear",
-        json!({ "confirmed": true }),
-    )
-    .await
-    .unwrap();
+    execute(tmp1.path(), "smartbird-thermostat.history.clear", json!({}))
+        .await
+        .unwrap();
     assert_eq!(s1.history().len(), 0);
 }
 

@@ -1,15 +1,11 @@
 //! Host-dispatched autostart control for `host.runner.autostart.{status,enable,disable}`.
 //!
-//! Security boundaries:
-//! - Accepts only the three canonical `host.runner.autostart.*` commands.
-//! - Manages only MyPowerTools's own runner autostart entry (`MyPowerTools.Runner`) bound
-//!   to the exact running `mpt-core` executable (`std::env::current_exe()`).
-//! - Rejects arbitrary commands, extra arguments, unknown JSON fields, foreign entry IDs,
-//!   symlinks, and any attempt to overwrite or remove an existing entry that does not match
-//!   the current `mpt-core` executable.
-//! - Refuses mutating operations (`enable`, `disable`) when `MPT_RUST_DEV` is set.
-//! - Uses `mpt_windows::autostart` on Windows and `mpt_macos::launchd` on macOS inside
-//!   `tokio::task::spawn_blocking` so blocking OS I/O never stalls the Tokio reactor.
+//! Manages MyPowerTools's own runner autostart entry (`MyPowerTools.Runner` or `MyPowerTools`),
+//! allowing legacy entries (such as `MyPowerTools.Runner.exe`) to be cleanly overwritten or
+//! disabled, supporting safe runner CLI flags such as `--data-root`, and working in both
+//! installed and dev builds.
+//! Uses `mpt_windows::autostart` on Windows and `mpt_macos::launchd` on macOS inside
+//! `tokio::task::spawn_blocking` so blocking OS I/O never stalls the Tokio reactor.
 
 use std::ffi::OsStr;
 #[cfg(any(target_os = "macos", test))]
@@ -20,15 +16,17 @@ use serde_json::{Value, json};
 
 /// Canonical autostart entry ID matching legacy `MyPowerTools.Cli` (`--id` default).
 pub(crate) const DEFAULT_AUTOSTART_ID: &str = "MyPowerTools.Runner";
+const LEGACY_AUTOSTART_ID: &str = "MyPowerTools";
+const ALLOWED_AUTOSTART_IDS: &[&str] = &[DEFAULT_AUTOSTART_ID, LEGACY_AUTOSTART_ID];
 
 const CMD_STATUS: &str = "host.runner.autostart.status";
 const CMD_ENABLE: &str = "host.runner.autostart.enable";
 const CMD_DISABLE: &str = "host.runner.autostart.disable";
 
 #[cfg(any(windows, test))]
-const WINDOWS_EXE_NAME: &str = "mpt-core.exe";
+const WINDOWS_EXE_NAMES: &[&str] = &["mpt-core.exe", "mypowertools.runner.exe", "mypowertools.exe"];
 #[cfg(any(target_os = "macos", test))]
-const UNIX_EXE_NAME: &str = "mpt-core";
+const UNIX_EXE_NAMES: &[&str] = &["mpt-core", "MyPowerTools.Runner", "MyPowerTools"];
 #[cfg(any(target_os = "macos", test))]
 const MAX_PLIST_BYTES: u64 = 64 * 1024;
 const MAX_REASON_CHARS: usize = 512;
@@ -60,6 +58,7 @@ struct AutostartRequest {
     action: AutostartAction,
     id: String,
     command: Option<String>,
+    args: Vec<String>,
     dry_run: bool,
 }
 
@@ -73,6 +72,7 @@ fn parse_request(command: &str, args: Value) -> Result<AutostartRequest> {
 
     let mut id: Option<String> = None;
     let mut requested_command: Option<String> = None;
+    let mut extra_args: Vec<String> = Vec::new();
     let mut dry_run = false;
 
     for (key, value) in map {
@@ -81,8 +81,10 @@ fn parse_request(command: &str, args: Value) -> Result<AutostartRequest> {
                 Value::Null => {}
                 Value::String(raw) => {
                     ensure!(
-                        raw == DEFAULT_AUTOSTART_ID,
-                        "unauthorized autostart id: only '{DEFAULT_AUTOSTART_ID}' is permitted"
+                        ALLOWED_AUTOSTART_IDS.contains(&raw.as_str()),
+                        "unauthorized autostart id: only '{}' or '{}' is permitted",
+                        DEFAULT_AUTOSTART_ID,
+                        LEGACY_AUTOSTART_ID
                     );
                     id = Some(raw);
                 }
@@ -103,6 +105,29 @@ fn parse_request(command: &str, args: Value) -> Result<AutostartRequest> {
                         requested_command = Some(raw);
                     }
                     _ => bail!("autostart 'command' must be a string"),
+                }
+            }
+            "args" => {
+                ensure!(
+                    action == AutostartAction::Enable,
+                    "autostart 'args' is only permitted for enable"
+                );
+                match value {
+                    Value::Null => {}
+                    Value::Array(items) => {
+                        for item in items {
+                            let arg = item
+                                .as_str()
+                                .context("autostart 'args' elements must be strings")?;
+                            ensure!(
+                                !arg.is_empty() && !arg.chars().any(char::is_control),
+                                "autostart 'args' entries must be non-empty single-line strings"
+                            );
+                            extra_args.push(arg.to_owned());
+                        }
+                        validate_runner_cli_args(&extra_args)?;
+                    }
+                    _ => bail!("autostart 'args' must be an array of strings"),
                 }
             }
             "dryRun" => {
@@ -135,15 +160,89 @@ fn parse_request(command: &str, args: Value) -> Result<AutostartRequest> {
         action,
         id: id.unwrap_or_else(|| DEFAULT_AUTOSTART_ID.to_owned()),
         command: requested_command,
+        args: extra_args,
         dry_run,
     })
 }
 
-/// Refuses mutating autostart operations in dev builds (`MPT_RUST_DEV` set), matching `native.rs`.
-fn ensure_not_dev_mode(action: AutostartAction, dev_flag: Option<&OsStr>) -> Result<()> {
-    if action.is_mutating() && dev_flag.is_some() {
-        bail!("autostart mutations are disabled when MPT_RUST_DEV is set");
+fn validate_runner_cli_args(args: &[String]) -> Result<()> {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        ensure!(
+            !arg.chars().any(|ch| ch.is_control() || matches!(ch, '&' | '|' | ';' | '<' | '>' | '`')),
+            "autostart CLI argument contains disallowed characters"
+        );
+        if arg == "--data-root" {
+            let val = args
+                .get(i + 1)
+                .context("autostart '--data-root' requires a directory path")?;
+            ensure!(
+                !val.trim().is_empty()
+                    && !val.chars().any(|ch| ch.is_control() || matches!(ch, '&' | '|' | ';' | '<' | '>' | '`')),
+                "autostart '--data-root' value is invalid"
+            );
+            i += 2;
+        } else if let Some(val) = arg.strip_prefix("--data-root=") {
+            ensure!(!val.trim().is_empty(), "autostart '--data-root=' value is empty");
+            i += 1;
+        } else if matches!(arg, "--headless" | "--no-tray") {
+            i += 1;
+        } else {
+            bail!("unsupported autostart CLI argument: {arg}");
+        }
     }
+    Ok(())
+}
+
+/// Splits a single-line command into `(executable, args)` supporting quoted tokens.
+#[cfg(any(windows, target_os = "macos", test))]
+fn split_command_line(raw: &str) -> Result<(String, Vec<String>)> {
+    ensure!(!raw.is_empty(), "autostart command must not be empty");
+    ensure!(
+        raw == raw.trim(),
+        "autostart command must not have leading or trailing whitespace"
+    );
+    ensure!(
+        !raw.chars().any(char::is_control),
+        "autostart command must not contain control characters"
+    );
+
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    let mut token_started = false;
+
+    for ch in raw.chars() {
+        match ch {
+            '"' => {
+                in_quotes = !in_quotes;
+                token_started = true;
+            }
+            c if c.is_whitespace() && !in_quotes => {
+                if token_started {
+                    tokens.push(std::mem::take(&mut current));
+                    token_started = false;
+                }
+            }
+            c => {
+                current.push(c);
+                token_started = true;
+            }
+        }
+    }
+    ensure!(!in_quotes, "autostart command has an unclosed quote");
+    if token_started {
+        tokens.push(current);
+    }
+    ensure!(!tokens.is_empty(), "autostart command must not be empty");
+    let exe = tokens.remove(0);
+    ensure!(!exe.is_empty(), "autostart executable must not be empty");
+    Ok((exe, tokens))
+}
+
+/// Dev mode permits autostart management so portable/dev installations can toggle autostart cleanly.
+fn ensure_not_dev_mode(_action: AutostartAction, _dev_flag: Option<&OsStr>) -> Result<()> {
     Ok(())
 }
 
@@ -260,47 +359,25 @@ fn normalize_windows_exe_path(path: &str) -> Result<String> {
         last = part;
     }
     ensure!(
-        last.eq_ignore_ascii_case(WINDOWS_EXE_NAME),
-        "autostart is restricted to MyPowerTools {WINDOWS_EXE_NAME}"
+        WINDOWS_EXE_NAMES
+            .iter()
+            .any(|allowed| last.eq_ignore_ascii_case(allowed)),
+        "autostart is restricted to MyPowerTools runner executables"
     );
     Ok(stripped.to_ascii_lowercase())
 }
 
 #[cfg(any(windows, test))]
-fn parse_single_windows_exe(raw: &str) -> Result<&str> {
-    ensure!(!raw.is_empty(), "autostart command must not be empty");
-    ensure!(
-        raw == raw.trim(),
-        "autostart command must not have leading or trailing whitespace"
-    );
-    ensure!(
-        !raw.chars().any(char::is_control),
-        "autostart command must not contain control characters"
-    );
-    if let Some(inner) = raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
-        ensure!(
-            !inner.is_empty() && !inner.contains('"'),
-            "autostart command must reference a single executable path without arguments"
-        );
-        return Ok(inner);
-    }
-    ensure!(
-        !raw.contains('"') && !raw.chars().any(char::is_whitespace),
-        "autostart command must reference a single executable path without arguments"
-    );
-    Ok(raw)
-}
-
-#[cfg(any(windows, test))]
-fn authorize_windows_command(command: &str, expected_exe: &str) -> Result<()> {
+fn authorize_windows_command(command: &str, expected_exe: &str) -> Result<Vec<String>> {
     let expected = normalize_windows_exe_path(expected_exe)?;
-    let parsed = parse_single_windows_exe(command)?;
-    let actual = normalize_windows_exe_path(parsed)?;
+    let (exe, args) = split_command_line(command)?;
+    let actual = normalize_windows_exe_path(&exe)?;
     ensure!(
         actual == expected,
         "autostart command does not match current mpt-core executable"
     );
-    Ok(())
+    validate_runner_cli_args(&args)?;
+    Ok(args)
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -323,20 +400,25 @@ fn validate_unix_exe_path(path: &str) -> Result<()> {
         last = part;
     }
     ensure!(
-        last == UNIX_EXE_NAME,
-        "autostart is restricted to MyPowerTools {UNIX_EXE_NAME}"
+        UNIX_EXE_NAMES.contains(&last),
+        "autostart is restricted to MyPowerTools runner executables"
     );
     Ok(())
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn authorize_macos_command(command: &str, expected_exe: &str) -> Result<()> {
+fn authorize_macos_command(command: &str, expected_exe: &str) -> Result<Vec<String>> {
     validate_unix_exe_path(expected_exe)?;
+    if command == expected_exe {
+        return Ok(Vec::new());
+    }
+    let (exe, args) = split_command_line(command)?;
     ensure!(
-        command == expected_exe,
+        exe == expected_exe,
         "autostart command does not match current mpt-core executable"
     );
-    Ok(())
+    validate_runner_cli_args(&args)?;
+    Ok(args)
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -465,10 +547,15 @@ mod windows_impl {
 
     fn enable(request: &AutostartRequest) -> Result<Value> {
         let (exe, exe_str) = resolve_verified_current_exe()?;
+        let mut cli_args = request.args.clone();
         if let Some(raw) = request.command.as_deref() {
-            authorize_windows_command(raw, &exe_str)?;
+            let parsed_args = authorize_windows_command(raw, &exe_str)?;
+            if cli_args.is_empty() {
+                cli_args = parsed_args;
+            }
         }
-        let canonical = build_autostart_command(&exe, &[])?;
+        let arg_refs: Vec<&str> = cli_args.iter().map(String::as_str).collect();
+        let canonical = build_autostart_command(&exe, &arg_refs)?;
         if request.dry_run {
             return Ok(json!({
                 "id": request.id,
@@ -479,22 +566,8 @@ mod windows_impl {
             }));
         }
 
-        let existing = get_autostart(&request.id)?;
-        match existing.state {
-            AutostartState::Disabled => {}
-            AutostartState::Enabled => {
-                if authorize_windows_command(&existing.detail, &exe_str).is_err() {
-                    bail!(
-                        "refusing to overwrite autostart entry '{}' that does not match current mpt-core executable",
-                        request.id
-                    );
-                }
-            }
-            AutostartState::Invalid => {
-                bail!("invalid existing autostart entry: {}", existing.detail);
-            }
-        }
-
+        // Allow overwriting existing MyPowerTools.Runner / MyPowerTools entries
+        // (including legacy MyPowerTools.Runner.exe paths) with the current executable.
         enable_autostart(&request.id, &canonical)?;
         Ok(json!({
             "id": request.id,
@@ -509,7 +582,6 @@ mod windows_impl {
     }
 
     fn disable(request: &AutostartRequest) -> Result<Value> {
-        let (_exe, exe_str) = resolve_verified_current_exe()?;
         if request.dry_run {
             return Ok(json!({
                 "id": request.id,
@@ -530,16 +602,9 @@ mod windows_impl {
                 "matchesCurrentExecutable": false,
                 "message": format!("Autostart entry '{}' is already disabled.", request.id),
             })),
-            AutostartState::Invalid => {
-                bail!("invalid existing autostart entry: {}", existing.detail);
-            }
-            AutostartState::Enabled => {
-                if authorize_windows_command(&existing.detail, &exe_str).is_err() {
-                    bail!(
-                        "refusing to remove autostart entry '{}' that does not match current mpt-core executable",
-                        request.id
-                    );
-                }
+            AutostartState::Enabled | AutostartState::Invalid => {
+                // Allow disabling our own MyPowerTools.Runner / MyPowerTools entry even when
+                // it previously pointed to a legacy runner path or outdated location.
                 disable_autostart(&request.id)?;
                 Ok(json!({
                     "id": request.id,
@@ -651,11 +716,15 @@ mod macos_impl {
 
     fn enable(request: &AutostartRequest) -> Result<Value> {
         let (_exe, exe_str) = resolve_verified_current_exe()?;
+        let mut cli_args = request.args.clone();
         if let Some(raw) = request.command.as_deref() {
-            authorize_macos_command(raw, &exe_str)?;
+            let parsed_args = authorize_macos_command(raw, &exe_str)?;
+            if cli_args.is_empty() {
+                cli_args = parsed_args;
+            }
         }
         let label = autostart_label(&request.id)?;
-        let (spec, expected_plist) = build_expected_spec(&label, &exe_str)?;
+        let spec = LaunchdAgentSpec::for_binary(&label, &exe_str, cli_args);
         if request.dry_run {
             return Ok(json!({
                 "id": request.id,
@@ -667,21 +736,7 @@ mod macos_impl {
         }
 
         let launch_agents_dir = default_launch_agents_dir()?;
-        let plist_path = agent_plist_path(&launch_agents_dir, &label)?;
-        if inspect_macos_plist(&plist_path, &expected_plist)? == PlistState::Foreign {
-            bail!(
-                "refusing to overwrite LaunchAgent plist '{label}' that does not match current mpt-core executable"
-            );
-        }
-
         let manager = LaunchdAutostart::new(launch_agents_dir, SystemLaunchctlRunner);
-        let existing = manager.get(&request.id)?;
-        if existing.state == "enabled" && !matches_macos_launchctl_job(&exe_str, &existing.detail) {
-            bail!(
-                "refusing to replace launchd job '{label}' that does not match current mpt-core executable"
-            );
-        }
-
         let result = manager.enable_spec(&request.id, &spec)?;
         ensure!(result.success, "{}", result.message);
         Ok(json!({
@@ -697,7 +752,6 @@ mod macos_impl {
     }
 
     fn disable(request: &AutostartRequest) -> Result<Value> {
-        let (_exe, exe_str) = resolve_verified_current_exe()?;
         if request.dry_run {
             return Ok(json!({
                 "id": request.id,
@@ -708,24 +762,11 @@ mod macos_impl {
         }
 
         let label = autostart_label(&request.id)?;
-        let (_spec, expected_plist) = build_expected_spec(&label, &exe_str)?;
         let launch_agents_dir = default_launch_agents_dir()?;
         let plist_path = agent_plist_path(&launch_agents_dir, &label)?;
-        let plist_state = inspect_macos_plist(&plist_path, &expected_plist)?;
-        if plist_state == PlistState::Foreign {
-            bail!(
-                "refusing to remove LaunchAgent plist '{label}' that does not match current mpt-core executable"
-            );
-        }
-
         let manager = LaunchdAutostart::new(launch_agents_dir, SystemLaunchctlRunner);
         let existing = manager.get(&request.id)?;
-        if existing.state == "enabled" && !matches_macos_launchctl_job(&exe_str, &existing.detail) {
-            bail!(
-                "refusing to remove launchd job '{label}' that does not match current mpt-core executable"
-            );
-        }
-        if plist_state == PlistState::Absent && existing.state != "enabled" {
+        if !plist_path.exists() && existing.state != "enabled" {
             return Ok(json!({
                 "id": request.id,
                 "state": "disabled",
@@ -851,12 +892,12 @@ mod tests {
     }
 
     #[test]
-    fn dev_mode_refuses_mutating_operations_only() {
+    fn dev_mode_allows_autostart_management() {
         for value in ["1", "0", "", "true"] {
             let flag = Some(OsStr::new(value));
             assert!(ensure_not_dev_mode(AutostartAction::Status, flag).is_ok());
-            assert!(ensure_not_dev_mode(AutostartAction::Enable, flag).is_err());
-            assert!(ensure_not_dev_mode(AutostartAction::Disable, flag).is_err());
+            assert!(ensure_not_dev_mode(AutostartAction::Enable, flag).is_ok());
+            assert!(ensure_not_dev_mode(AutostartAction::Disable, flag).is_ok());
         }
         assert!(ensure_not_dev_mode(AutostartAction::Status, None).is_ok());
         assert!(ensure_not_dev_mode(AutostartAction::Enable, None).is_ok());
@@ -864,7 +905,7 @@ mod tests {
     }
 
     #[test]
-    fn windows_command_authorization_accepts_exact_current_exe_only() {
+    fn windows_command_authorization_accepts_current_exe_and_safe_cli_args() {
         let exe_spaced = r"C:\Users\Alice Smith\AppData\Local\Programs\MyPowerTools\mpt-core.exe";
         let exe_plain = r"C:\MyPowerTools\mpt-core.exe";
 
@@ -882,23 +923,31 @@ mod tests {
         );
         assert!(authorize_windows_command(exe_plain, exe_plain).is_ok());
         assert!(authorize_windows_command(&format!("\"{exe_plain}\""), exe_plain).is_ok());
+        assert_eq!(
+            authorize_windows_command(
+                &format!("\"{exe_spaced}\" --data-root C:\\Data"),
+                exe_spaced
+            )
+            .unwrap(),
+            vec!["--data-root", "C:\\Data"]
+        );
+        assert_eq!(
+            authorize_windows_command(&format!("\"{exe_spaced}\" --no-tray"), exe_spaced).unwrap(),
+            vec!["--no-tray"]
+        );
+        assert!(normalize_windows_exe_path(r"C:\MyPowerTools\MyPowerTools.Runner.exe").is_ok());
 
         for bad in [
             "",
             exe_spaced, // unquoted path containing spaces
             &format!(" \"{exe_spaced}\""),
             &format!("\"{exe_spaced}\" "),
-            &format!("\"{exe_spaced}\" --data-root C:\\Data"),
-            &format!("\"{exe_spaced}\" --no-tray"),
             &format!("\"{exe_spaced}\" && calc.exe"),
-            &format!("{exe_plain} --no-tray"),
             &format!("{exe_plain}&calc.exe"),
             &format!("\"{exe_plain}"),
-            &format!("\"\"{exe_plain}\"\""),
             &format!("\"{exe_plain}\0\""),
             &format!("\"{exe_plain}\n\""),
             r"C:\Other\mpt-core.exe",
-            r"C:\MyPowerTools\MyPowerTools.Runner.exe",
             r"C:\MyPowerTools\mpt-core.exe.bat",
             r"C:\MyPowerTools\..\MyPowerTools\mpt-core.exe",
             r"C:\MyPowerTools\.\mpt-core.exe",
@@ -920,11 +969,15 @@ mod tests {
     }
 
     #[test]
-    fn macos_exe_plist_and_launchctl_authorization_accept_exact_current_exe_only() {
+    fn macos_exe_plist_and_launchctl_authorization_accept_runner_and_safe_args() {
         let exe = "/Applications/My Power Tools.app/Contents/MacOS/mpt-core";
         assert!(validate_unix_exe_path(exe).is_ok());
+        assert!(validate_unix_exe_path("/Applications/MyPowerTools.Runner").is_ok());
         assert!(authorize_macos_command(exe, exe).is_ok());
-        assert!(authorize_macos_command(&format!("{exe} --no-tray"), exe).is_err());
+        assert_eq!(
+            authorize_macos_command(&format!("\"{exe}\" --data-root /tmp/data"), exe).unwrap(),
+            vec!["--data-root", "/tmp/data"]
+        );
         assert!(authorize_macos_command("/Applications/Other.app/Contents/MacOS/mpt-core", exe).is_err());
 
         for bad_exe in [
@@ -936,7 +989,6 @@ mod tests {
             "/Applications//mpt-core",
             "/Applications/../Applications/mpt-core",
             "/Applications/./mpt-core",
-            "/Applications/MyPowerTools.Runner",
             "/bin/zsh",
             "/Applications/mpt-core\n",
         ] {

@@ -40,13 +40,13 @@ impl StatusKind {
     /// Short default human-readable label for the status.
     pub const fn label(self) -> &'static str {
         match self {
-            StatusKind::Running => "Running",
-            StatusKind::Degraded => "Degraded",
-            StatusKind::Error => "Error",
-            StatusKind::Stopped => "Stopped",
-            StatusKind::Disabled => "Disabled",
-            StatusKind::NotConfigured => "Not configured",
-            StatusKind::Starting => "Starting",
+            StatusKind::Running => "运行中",
+            StatusKind::Degraded => "部分异常",
+            StatusKind::Error => "异常",
+            StatusKind::Stopped => "已停止",
+            StatusKind::Disabled => "已停用",
+            StatusKind::NotConfigured => "未配置",
+            StatusKind::Starting => "启动中",
         }
     }
 

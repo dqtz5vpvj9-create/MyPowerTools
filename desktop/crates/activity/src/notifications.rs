@@ -121,7 +121,7 @@ pub fn show(
                     ui.badge(format!("{unread_total} 未读")).primary();
                 }
                 if let Some(n) = dropped {
-                    ui.badge(format!("已淘汰 {n} 条")).warning();
+                    ui.badge(format!("已清理 {n} 条")).warning();
                 }
                 if filtered.len() != total {
                     ui.badge(format!("筛选 {} 条", filtered.len()))
@@ -266,7 +266,7 @@ pub fn show(
         } else {
             ui.empty("暂无通知")
                 .icon(IconName::Inbox)
-                .description("运行中的模块事件与系统提醒会显示在这里。")
+                .description("工具运行提醒和重要消息会显示在这里。")
                 .children(|ui| {
                     if ui
                         .button("刷新")
@@ -389,9 +389,9 @@ pub fn show(
     // Clear confirmation dialog
     let clear_desc = match dropped {
         Some(n) => format!(
-            "将移除当前保留的 {total} 条通知（另有 {n} 条较早通知已淘汰），此操作无法撤销。"
+            "将清空当前的 {total} 条通知（另有 {n} 条较早通知已自动清理），此操作无法撤销。"
         ),
-        None => format!("将移除当前保存的 {total} 条通知，此操作无法撤销。"),
+        None => format!("将清空当前的 {total} 条通知，此操作无法撤销。"),
     };
     let confirmed = ui
         .alert_dialog(CLEAR_DIALOG_KEY, "清空全部通知？")
@@ -531,7 +531,7 @@ fn render_notification_detail(
     let Some(item) = selected else {
         ui.empty("选择一条通知查看详情")
             .icon(IconName::Info)
-            .description("左侧列表中点击任意通知，即可查看完整正文、元数据和恢复操作。");
+            .description("点击左侧任意通知，即可查看完整内容和快捷操作。");
         return;
     };
 

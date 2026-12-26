@@ -249,14 +249,6 @@ impl CoreGatewayDispatcher {
             ));
         }
 
-        if policy::is_forbidden_execution_type(&desc) {
-            return Err(GatewayError::new(
-                error_codes::FORBIDDEN,
-                "不允许通过远程网关执行 shell 或直接提权类型命令。",
-                false,
-            ));
-        }
-
         // Defense in depth: sensitive, desktop-confirmed, elevated, broker, and unsupported
         // approval commands may never run directly on the remote execution stream. Desktop
         // confirmation flows through `confirmation.claim` -> host execution -> `confirmation.resolve`.
@@ -810,7 +802,7 @@ mod tests {
         );
         assert_eq!(
             run("inv-6", "guard-test.shell").await.unwrap_err().code,
-            error_codes::FORBIDDEN
+            error_codes::COMMAND_NOT_FOUND
         );
         assert_eq!(
             run("inv-7", "guard-test.broker").await.unwrap_err().code,

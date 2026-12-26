@@ -377,7 +377,7 @@ impl Page {
             if let Some(err_msg) = error {
                 let is_capture_err = command == "input-monitor.capture";
                 let err_title = if is_capture_err {
-                    "采集操作失败"
+                    "切换状态失败"
                 } else {
                     "读取失败"
                 };
@@ -854,31 +854,31 @@ impl Page {
         if self.cached.is_resting {
             ("休息中", Tone::Warning)
         } else if self.pending_capture == Some(true) {
-            ("正在开启采集…", Tone::Accent)
+            ("正在开启记录…", Tone::Accent)
         } else if self.pending_capture == Some(false) {
-            ("正在暂停采集…", Tone::Accent)
+            ("正在暂停记录…", Tone::Accent)
         } else if self.cached.capture_running && self.cached.is_paused {
-            ("正在采集 · 提醒已暂停", Tone::Warning)
+            ("正在记录 · 提醒已暂停", Tone::Warning)
         } else if self.cached.capture_running {
-            ("正在采集", Tone::Success)
+            ("正在记录", Tone::Success)
         } else if self.settings.capture_enabled && self.cached.is_paused {
             ("已开启，暂未运行 · 提醒已暂停", Tone::Warning)
         } else if self.settings.capture_enabled {
             ("已开启，暂未运行", Tone::Warning)
         } else if self.cached.is_paused {
-            ("采集已关闭（默认）· 提醒已暂停", Tone::Neutral)
+            ("记录已暂停 · 提醒已暂停", Tone::Neutral)
         } else {
-            ("采集已关闭（默认）", Tone::Neutral)
+            ("记录已暂停", Tone::Neutral)
         }
     }
 
     fn settled_capture_state_label(&self) -> &'static str {
         if self.cached.capture_running {
-            "当前仍在采集"
+            "当前仍在记录"
         } else if self.settings.capture_enabled {
             "当前已开启开关，但暂未开始统计"
         } else {
-            "当前采集已关闭"
+            "当前记录已暂停"
         }
     }
 
@@ -892,12 +892,17 @@ impl Page {
             return None;
         }
         let mut emitted = None;
+        let privacy_note = if self.settings.privacy_mode {
+            "隐私模式已开启：仅统计按键次数，不记录具体打字内容和窗口标题。"
+        } else {
+            "当前为完整统计模式，可在设置中随时切换为隐私模式。"
+        };
         let (tone, title, body, target_running, btn_label, btn_icon, primary) =
             match self.pending_capture {
                 Some(true) => (
                     Tone::Accent,
-                    "正在开启本机采集…",
-                    "正在请求开启统计，完成前不会重复发送请求。仅统计按键次数、鼠标点击与滚轮次数、移动距离、活动时长和前台软件分类；不记录输入文字、密码或窗口标题。",
+                    "正在开启统计…",
+                    format!("正在开启本机使用统计，请稍候。{privacy_note}"),
                     true,
                     "正在开启…",
                     IconName::Play,
@@ -905,8 +910,8 @@ impl Page {
                 ),
                 Some(false) => (
                     Tone::Accent,
-                    "正在暂停本机采集…",
-                    "正在请求暂停统计，完成前不会重复发送请求。已保存的历史数据仍保留，需要时可随时重新开启。",
+                    "正在暂停统计…",
+                    "正在暂停统计，已保存的历史记录不会丢失，随时可以重新开启。".to_string(),
                     false,
                     "正在暂停…",
                     IconName::Pause,
@@ -914,19 +919,19 @@ impl Page {
                 ),
                 None if self.settings.capture_enabled => (
                     Tone::Warning,
-                    "已开启采集开关，暂未开始统计",
-                    "当前还没有收到采集活动，暂未记录新的按键次数、鼠标点击与滚轮、移动距离或软件分类时长。你可以点击“刷新”确认状态，或随时点击“暂停采集”关闭。不会记录输入文字或窗口标题。",
+                    "统计已开启，等待操作记录",
+                    format!("暂未检测到新的键鼠操作，你可以点击“刷新”查看，或随时点击“暂停记录”。{privacy_note}"),
                     false,
-                    "暂停采集",
+                    "暂停记录",
                     IconName::Pause,
                     false,
                 ),
                 None => (
                     Tone::Neutral,
-                    "本机采集默认关闭",
-                    "点击“开始采集”后，仅统计按键次数、鼠标点击与滚轮次数、移动距离、活动时长和前台软件分类；不记录输入文字、密码或窗口标题，也不设置开机自启。",
+                    "使用统计已暂停",
+                    format!("点击“开始记录”恢复统计键盘、鼠标和软件使用时长。{privacy_note}"),
                     true,
-                    "开始采集",
+                    "开始记录",
                     IconName::Play,
                     true,
                 ),
@@ -999,14 +1004,14 @@ impl Page {
                 "窗",
                 "窗口活动",
                 &format_compact_duration(self.cached.window_seconds),
-                "按前台会话统计",
+                "软件使用总时长",
             );
             metric_card(
                 ui,
                 "时",
                 "互动时长",
                 &format_compact_duration(self.cached.interaction_seconds),
-                "键鼠与窗口活动去重",
+                "实际操作时长",
             );
         });
     }
@@ -1032,16 +1037,16 @@ impl Page {
                 } else {
                     "历史图表尚未加载"
                 },
-                "当前已显示本机实时汇总；点击刷新加载时段图表与软件分类，不会自动开启采集。",
+                "当前已显示本机实时汇总；点击刷新加载时段图表与软件分类。",
             )
         } else {
             (
                 if busy {
                     "正在加载统计数据…"
                 } else {
-                    "尚无统计快照"
+                    "暂无统计数据"
                 },
-                "点击刷新读取本机活动汇总与疲劳状态，不会自动开启采集。",
+                "点击刷新查看使用统计与疲劳状态。",
             )
         };
         ui.card().children(|ui| {
@@ -1129,8 +1134,8 @@ impl Page {
             let (cap_label, cap_icon, cap_target) = match self.pending_capture {
                 Some(true) => ("正在开启…", IconName::Play, true),
                 Some(false) => ("正在暂停…", IconName::Pause, false),
-                None if cap_enabled => ("暂停采集", IconName::Pause, false),
-                None => ("开始采集", IconName::Play, true),
+                None if cap_enabled => ("暂停记录", IconName::Pause, false),
+                None => ("开始记录", IconName::Play, true),
             };
             if ui
                 .button(cap_label)
@@ -1188,7 +1193,7 @@ impl Page {
         ui.card().children(|ui| {
             ui.flow().w_fill().gap(12).items_center().children(|ui| {
                 ui.row().gap(6).items_center().children(|ui| {
-                    ui.text("粒度").text_sm().muted();
+                    ui.text("周期").text_sm().muted();
                     let changed = ui.segmented(&mut self.grain).small().children(|g| {
                         g.item("day", "日");
                         g.item("month", "月");
@@ -1201,7 +1206,7 @@ impl Page {
                 });
 
                 ui.row().gap(6).items_center().children(|ui| {
-                    ui.text("维度").text_sm().muted();
+                    ui.text("内容").text_sm().muted();
                     let changed = ui.segmented(&mut self.dimension).small().children(|g| {
                         g.item("all", "所有");
                         g.item("keyboard", "键盘");
@@ -1374,7 +1379,7 @@ impl Page {
                                 track_heatmap(ui, screen);
                                 let caption = if screen.sample_count > 0 {
                                     format!(
-                                        "采样 {} 个点 · 颜色越深表示经过越频繁",
+                                        "共记录 {} 个位置 · 颜色越深表示停留越频繁",
                                         format_count(screen.sample_count)
                                     )
                                 } else {
@@ -1388,10 +1393,10 @@ impl Page {
             });
         }
 
-        // Key heat buckets (day + keyboard).
+        // Key heat (day + keyboard).
         if is_day && self.dimension == "keyboard" {
             ui.card().children(|ui| {
-                ui.text("按键热区（隐私分桶）").font_semibold();
+                ui.text("常用按键").font_semibold();
                 if self.cached.key_heat.is_empty() {
                     ui.text("暂无按键统计").text_sm().muted();
                 } else {
@@ -1445,7 +1450,7 @@ impl Page {
                 ui.text("应用类型分布").font_semibold();
                 category_strip(ui, &slices);
                 if grouped.is_empty() {
-                    ui.text("暂无应用会话记录").text_sm().muted();
+                    ui.text("暂无软件使用记录").text_sm().muted();
                 } else {
                     for (lbl, secs) in &grouped {
                         let color = category_color(lbl);
@@ -1534,8 +1539,8 @@ impl Page {
             .p(20)
             .children(|ui| {
                 ui.card().max_w(400).children(|ui| {
-                    ui.heading("确认清除全部采集数据？");
-                    ui.text("此操作将删除所有已存储的输入事件、轨迹点、应用会话与每日统计记录，且不可撤销。")
+                    ui.heading("确认清除全部统计数据？");
+                    ui.text("将清空所有历史键鼠统计、鼠标轨迹和软件使用记录，清除后无法恢复。")
                         .text_sm()
                         .muted();
                     ui.row().w_fill().gap(8).justify_end().children(|ui| {
@@ -1752,6 +1757,7 @@ mod tests {
         let mut snap = live_snapshot();
         snap["_command"] = json!("input-monitor.snapshot");
         snap["_busy"] = json!(false);
+        snap["enabled"] = json!(false);
         snap
     }
 
@@ -1789,7 +1795,7 @@ mod tests {
         assert_eq!(app.page.cached.key_count, 12);
         assert_eq!(app.page.cached.click_count, 5);
         assert_eq!(app.page.cached.scroll_count, 3);
-        assert_eq!(app.page.capture_status_label().0, "采集已关闭（默认）");
+        assert_eq!(app.page.capture_status_label().0, "记录已暂停");
         assert_eq!(
             app.commands,
             vec![(
@@ -1800,7 +1806,7 @@ mod tests {
         app.commands.clear();
 
         // Trigger the one-click Start collection button inside the initial overview.
-        let start_buttons = buttons_by_label(&ctx, "开始采集");
+        let start_buttons = buttons_by_label(&ctx, "开始记录");
         assert!(
             start_buttons.len() >= 2,
             "expected Start control in both toolbar and initial overview"
@@ -1818,7 +1824,7 @@ mod tests {
         assert!(!app.page.capture_enabled());
         assert!(!app.page.capture_running());
         assert_eq!(app.page.pending_capture, Some(true));
-        assert_eq!(app.page.capture_status_label().0, "正在开启采集…");
+        assert_eq!(app.page.capture_status_label().0, "正在开启记录…");
         app.commands.clear();
 
         // While pending (even before host flips _busy=true), controls stay disabled and ignore clicks.
@@ -1857,11 +1863,11 @@ mod tests {
         assert!(!app.page.capture_enabled());
         assert!(!app.page.capture_running());
         assert!(ctx.accessibility().nodes.iter().any(|(_, node)| {
-            node.role() == Role::Alert && node.label() == Some("采集操作失败")
+            node.role() == Role::Alert && node.label() == Some("切换状态失败")
         }));
 
         // Retrying with the exact same error payload after a _busy=true cycle still clears pending.
-        let retry_buttons = buttons_by_label(&ctx, "开始采集");
+        let retry_buttons = buttons_by_label(&ctx, "开始记录");
         assert!(!retry_buttons.is_empty());
         assert!(ctx.accessibility_action(click_request(retry_buttons[0])));
         ctx.frame(&mut target, &mut app);
@@ -1891,7 +1897,7 @@ mod tests {
         assert_eq!(app.page.pending_capture, None);
 
         // Retry succeeds with host.rs's honest enabled=true, running=false response.
-        let start_again = buttons_by_label(&ctx, "开始采集");
+        let start_again = buttons_by_label(&ctx, "开始记录");
         assert!(start_again.len() >= 2);
         assert!(ctx.accessibility_action(click_request(start_again[1])));
         ctx.frame(&mut target, &mut app);
@@ -1910,7 +1916,7 @@ mod tests {
         assert_eq!(app.page.capture_status_label().0, "已开启，暂未运行");
 
         // One-click Pause sends exact { "running": false } request and waits honestly.
-        let pause_buttons = buttons_by_label(&ctx, "暂停采集");
+        let pause_buttons = buttons_by_label(&ctx, "暂停记录");
         assert!(pause_buttons.len() >= 2);
         assert!(ctx.accessibility_action(click_request(pause_buttons[1])));
         ctx.frame(&mut target, &mut app);
@@ -1937,6 +1943,6 @@ mod tests {
         assert_eq!(app.page.pending_capture, None);
         assert!(!app.page.capture_enabled());
         assert!(!app.page.capture_running());
-        assert_eq!(app.page.capture_status_label().0, "采集已关闭（默认）");
+        assert_eq!(app.page.capture_status_label().0, "记录已暂停");
     }
 }

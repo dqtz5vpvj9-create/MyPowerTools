@@ -5,8 +5,9 @@
 //! - SDDL-based protected DACLs (admin-only & caller-only) and owner SID checks
 //! - Named Mutex & Named Semaphore synchronization guards
 //! - `BCryptGenRandom` CSPRNG
-//! - Same-token `std::process::Command` launcher for the prevalidated fixed Rust broker GUI PE
-//!   (verb-free, `CREATE_NO_WINDOW`, exact verified parent `current_dir`)
+//! - `ShellExecuteExW` (`runas`, `SW_HIDE`) elevation launcher with UAC cancel detection
+//!   when not already elevated, and direct `std::process::Command` (`CREATE_NO_WINDOW`)
+//!   fast-path when already elevated
 //! - `SeDebugPrivilege` scoped guard + `NtQuerySystemInformation(64)` PID 4 handle sampling
 //! - SCM service restart with `TermService` dependent service ordering & recovery
 //! - DPAPI-protected named-pipe secret transport
@@ -18,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, DuplicateHandle, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND,
+    CloseHandle, DuplicateHandle, ERROR_ACCESS_DENIED, ERROR_CANCELLED, ERROR_FILE_NOT_FOUND,
     ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_LEVEL, ERROR_MORE_DATA, ERROR_NOT_ALL_ASSIGNED,
     ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_NOT_ACTIVE,
     GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, LUID,
@@ -86,13 +87,16 @@ use windows_sys::Win32::System::Services::{
 };
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, CreateMutexW, CreateSemaphoreW, GetCurrentProcess, OpenProcess, OpenProcessToken,
-    PROCESS_DUP_HANDLE, ReleaseMutex, ReleaseSemaphore, WaitForSingleObject,
+    CreateEventW, CreateMutexW, CreateSemaphoreW, GetCurrentProcess, GetExitCodeProcess,
+    OpenProcess, OpenProcessToken, PROCESS_DUP_HANDLE, ReleaseMutex, ReleaseSemaphore,
+    TerminateProcess, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::Shell::{
     CommandLineToArgvW, FOLDERID_LocalAppData, FOLDERID_ProgramData, FOLDERID_ProgramFiles,
-    FOLDERID_ProgramFilesX86, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
+    FOLDERID_ProgramFilesX86, KF_FLAG_DEFAULT, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+    SHGetKnownFolderPath, ShellExecuteExW,
 };
+use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
 use crate::file_handles::{
     HandleObservation, HandleProbeError, HandleProbeOutput, aggregate_observations,
@@ -127,9 +131,12 @@ const SYSTEM_EXTENDED_HANDLE_INFO: u32 = 64;
 const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004u32 as i32;
 const STATUS_ACCESS_DENIED: i32 = 0xC000_0022u32 as i32;
 const DUPLICATE_SAME_ACCESS: u32 = 0x0000_0002;
+const STILL_ACTIVE: u32 = 259;
 const ERROR_IO_PENDING_CODE: u32 = 997;
 const ERROR_PIPE_CONNECTED_CODE: u32 = 535;
 const WAIT_TIMEOUT_CODE: u32 = 258;
+const SEE_MASK_NOASYNC_FLAG: u32 = 0x0000_0100;
+const SEE_MASK_FLAG_NO_UI_FLAG: u32 = 0x0000_0400;
 const CREATE_NO_WINDOW_FLAG: u32 = 0x0800_0000;
 const MAX_BROKER_PARAMS_UTF16: usize = 4096;
 
@@ -286,12 +293,19 @@ pub fn is_reparse_point(path: &Path) -> bool {
 pub fn move_file_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
     let f = path_to_wide(from);
     let t = path_to_wide(to);
-    let ok = unsafe { MoveFileExW(f.as_ptr(), t.as_ptr(), MOVEFILE_WRITE_THROUGH) };
-    if ok != 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
+    for attempt in 0..8u32 {
+        let ok = unsafe { MoveFileExW(f.as_ptr(), t.as_ptr(), MOVEFILE_WRITE_THROUGH) };
+        if ok != 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if matches!(err.raw_os_error(), Some(32) | Some(5)) && attempt < 7 && from.exists() {
+            std::thread::sleep(Duration::from_millis(1 + u64::from(attempt)));
+            continue;
+        }
+        return Err(err);
     }
+    Err(std::io::Error::last_os_error())
 }
 
 pub fn move_file_replace(from: &Path, to: &Path) -> std::io::Result<()> {
@@ -311,7 +325,72 @@ pub fn move_file_replace(from: &Path, to: &Path) -> std::io::Result<()> {
     }
 }
 
+fn verify_no_untrusted_write_aces(path: &Path) -> Result<(), String> {
+    let wide = path_to_wide(path);
+    let mut dacl = std::ptr::null_mut();
+    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    let err = unsafe {
+        GetNamedSecurityInfoW(
+            wide.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut dacl,
+            std::ptr::null_mut(),
+            &mut sd,
+        )
+    };
+    if err != 0 || sd.is_null() {
+        return Err(format!(
+            "The elevated Broker ACL protection could not be verified at {} (Win32 {err}).",
+            path.display()
+        ));
+    }
+    let _sd_guard = OwnedLocalMem(sd);
+    if dacl.is_null() {
+        return Err(format!(
+            "The elevated Broker ACL chain has a null DACL at {}.",
+            path.display()
+        ));
+    }
+    let untrusted_sids = [
+        string_to_sid(BUILTIN_USERS_SID)?,
+        string_to_sid(EVERYONE_SID)?,
+        string_to_sid(AUTHENTICATED_USERS_SID)?,
+        string_to_sid(INTERACTIVE_SID)?,
+    ];
+    let ace_count = unsafe { (*dacl).AceCount };
+    for index in 0..ace_count {
+        let mut ace_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+        if unsafe { GetAce(dacl, u32::from(index), &mut ace_ptr) } == 0 || ace_ptr.is_null() {
+            continue;
+        }
+        let header = unsafe { &*(ace_ptr.cast::<ACE_HEADER>()) };
+        if header.AceType != 0 {
+            continue;
+        }
+        let ace = unsafe { &*(ace_ptr.cast::<ACCESS_ALLOWED_ACE>()) };
+        let ace_sid =
+            (&ace.SidStart as *const u32).cast::<std::ffi::c_void>() as *mut std::ffi::c_void;
+        if (ace.Mask & DANGEROUS_USER_RIGHTS) != 0
+            && untrusted_sids
+                .iter()
+                .any(|sid| unsafe { EqualSid(ace_sid, sid.0) } != 0)
+        {
+            return Err(format!(
+                "The elevated Broker ACL chain grants write access to standard users at {}.",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn verify_file_not_writable(path: &Path) -> Result<(), String> {
+    if is_current_process_elevated() {
+        return verify_no_untrusted_write_aces(path);
+    }
     let wide = path_to_wide(path);
     let handle = unsafe {
         CreateFileW(
@@ -342,6 +421,9 @@ pub fn verify_file_not_writable(path: &Path) -> Result<(), String> {
 }
 
 pub fn verify_dir_rejects_write_probe(dir: &Path) -> Result<(), String> {
+    if is_current_process_elevated() {
+        return verify_no_untrusted_write_aces(dir);
+    }
     let nonce = crate::time_util::random_hex_token(16).unwrap_or_else(|_| "probe".to_owned());
     let probe = dir.join(format!(".mpt-write-probe-{nonce}.tmp"));
     let wide = path_to_wide(&probe);
@@ -846,9 +928,10 @@ pub(crate) fn build_same_token_broker_command(
     cmd
 }
 
-/// Launches the prevalidated fixed Rust `mpt-broker.exe` GUI executable with the current
-/// process token using verb-free `std::process::Command`, `CREATE_NO_WINDOW`, and
-/// `current_dir` set to its exact verified parent directory.
+/// Launches the prevalidated fixed Rust `mpt-broker.exe` GUI executable:
+/// - When the current process is already elevated, spawns directly via `std::process::Command`
+///   (`CREATE_NO_WINDOW`) without a redundant UAC prompt.
+/// - Otherwise requests Windows UAC elevation via `ShellExecuteExW` (`Verb = "runas"`, `SW_HIDE`).
 pub(crate) fn shell_execute_runas_wait_typed(
     executable: &Path,
     args: &[String],
@@ -865,39 +948,119 @@ pub(crate) fn shell_execute_runas_wait_typed(
         return Err(RunasError::TimedOut);
     }
 
-    let mut cmd = build_same_token_broker_command(&normalized_exe, args, &verified_parent);
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| RunasError::Failed(format!("Failed to launch Broker process: {e}")))?;
+    if is_current_process_elevated() {
+        let mut cmd = build_same_token_broker_command(&normalized_exe, args, &verified_parent);
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| RunasError::Failed(format!("Failed to launch Broker process: {e}")))?;
 
-    let deadline = Instant::now() + timeout;
-    loop {
-        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(RunasError::Cancelled);
-        }
-        match child.try_wait() {
-            Ok(Some(status)) => return Ok(status.code().unwrap_or(-1)),
-            Ok(None) => {
-                let now = Instant::now();
-                if now >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(RunasError::TimedOut);
-                }
-                let slice = (deadline - now).min(Duration::from_millis(25));
-                std::thread::sleep(slice);
-            }
-            Err(e) => {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(RunasError::Failed(format!(
-                    "Failed while waiting for Broker process: {e}"
-                )));
+                return Err(RunasError::Cancelled);
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => return Ok(status.code().unwrap_or(-1)),
+                Ok(None) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(RunasError::TimedOut);
+                    }
+                    let slice = (deadline - now).min(Duration::from_millis(25));
+                    std::thread::sleep(slice);
+                }
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(RunasError::Failed(format!(
+                        "Failed while waiting for Broker process: {e}"
+                    )));
+                }
             }
         }
     }
+
+    let verb = to_wide("runas");
+    let file = path_to_wide(&normalized_exe);
+    let params_joined = args
+        .iter()
+        .map(|a| quote_windows_argument(a))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let params = to_wide(&params_joined);
+    if params.len() > MAX_BROKER_PARAMS_UTF16 {
+        return Err(RunasError::Failed(
+            "Elevated Broker command line exceeded safety limit.".to_owned(),
+        ));
+    }
+    let dir_wide = path_to_wide(&verified_parent);
+
+    let mut sei: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+    sei.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+    sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC_FLAG | SEE_MASK_FLAG_NO_UI_FLAG;
+    sei.lpVerb = verb.as_ptr();
+    sei.lpFile = file.as_ptr();
+    sei.lpParameters = params.as_ptr();
+    sei.lpDirectory = dir_wide.as_ptr();
+    sei.nShow = SW_HIDE;
+
+    let ok = unsafe { ShellExecuteExW(&mut sei) };
+    if ok == 0 {
+        let err = unsafe { GetLastError() };
+        if err == ERROR_CANCELLED {
+            return Err(RunasError::UacCancelled);
+        }
+        return Err(RunasError::Failed(format!(
+            "ShellExecuteExW failed with Win32 error {err}."
+        )));
+    }
+    if sei.hProcess.is_null() {
+        return Err(RunasError::Failed(
+            "Elevated Broker process handle was unavailable.".to_owned(),
+        ));
+    }
+    let process = OwnedHandle(sei.hProcess);
+    let deadline = Instant::now() + timeout;
+    loop {
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+            unsafe {
+                let _ = TerminateProcess(process.0, 1);
+            }
+            return Err(RunasError::Cancelled);
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            unsafe {
+                let _ = TerminateProcess(process.0, 1);
+            }
+            return Err(RunasError::TimedOut);
+        }
+        let slice = (deadline - now).min(Duration::from_millis(100));
+        let wait_ms = slice.as_millis().max(1).min(u32::MAX as u128) as u32;
+        let waited = unsafe { WaitForSingleObject(process.0, wait_ms) };
+        if waited == WAIT_OBJECT_0 {
+            break;
+        }
+        if waited != WAIT_TIMEOUT_CODE {
+            unsafe {
+                let _ = TerminateProcess(process.0, 1);
+            }
+            return Err(RunasError::Failed(format!(
+                "WaitForSingleObject failed with status {waited}."
+            )));
+        }
+    }
+    let mut exit_code = STILL_ACTIVE;
+    if unsafe { GetExitCodeProcess(process.0, &mut exit_code) } == 0 {
+        return Err(RunasError::Failed(
+            "Failed to query elevated Broker exit code.".to_owned(),
+        ));
+    }
+    Ok(exit_code as i32)
 }
 
 pub fn shell_execute_runas_wait_cancellable(

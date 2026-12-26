@@ -9,7 +9,6 @@ const MAX_LOGIN_STDOUT_BYTES: usize = 128 * 1024;
 const MAX_CREDENTIAL_BYTES: usize = 32 * 1024;
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(1200);
 const LOGIN_EXIT_WAIT: Duration = Duration::from_secs(5);
-const SMARTBIRD_ORIGIN: &str = "http://127.0.0.1:19002";
 
 struct ZeroizeBytes(Vec<u8>);
 impl Drop for ZeroizeBytes {
@@ -105,7 +104,6 @@ fn build_web_args(tool: &str, url: &Url, args: &Value, parent_pid: u32) -> Resul
     validate_web_url(url)?;
     ensure!(parent_pid > 0, "无效的父进程编号");
     let origin = url.origin().ascii_serialization();
-    if tool == "smartbird-thermostat" { ensure!(origin == SMARTBIRD_ORIGIN, "SmartBird 网页地址不受信任"); }
     let mut argv = vec!["--tool".into(), tool.into(), "--source".into(), url.as_str().into(),
         "--parent-pid".into(), parent_pid.to_string(), "--allowed-origin".into(), origin,
         "--idle-suspend-secs".into(), "60".into()];
@@ -116,16 +114,19 @@ fn build_web_args(tool: &str, url: &Url, args: &Value, parent_pid: u32) -> Resul
 pub async fn run(tool: &str, command: &str, args: &Value) -> Result<Value> {
     match command {
         "web.open" => {
-            ensure!(matches!(tool, "xbrd" | "smartbird-thermostat") || is_valid_custom_tool(tool), "此工具没有网页入口");
             let url = mpt_catalog::web_url(args["url"].as_str().context("没有可用的网页地址")?)?;
             validate_web_url(&url)?;
-            if tool == "xbrd" { open_external(url.as_str())?; } else {
+            let use_embedded = (tool == "smartbird-thermostat" || is_valid_custom_tool(tool))
+                && args["external"].as_bool() != Some(true);
+            if use_embedded {
                 let argv = build_web_args(tool, &url, args, std::process::id())?;
                 let mut cmd = tokio::process::Command::from(sibling("mpt-web")?);
                 // Keep stdin open so mpt-web does not exit on EOF; dropping it closes cleanly.
                 let mut child = cmd.args(argv).stdin(Stdio::piped()).spawn()?;
                 let stdin = child.stdin.take();
                 tokio::spawn(async move { let _stdin = stdin; let _ = child.wait().await; });
+            } else {
+                open_external(url.as_str())?;
             }
             Ok(json!({"opened": true}))
         }
@@ -288,6 +289,13 @@ mod tests {
         let sb = Url::parse("http://127.0.0.1:19002/ui?range=24h").unwrap();
         assert_eq!(build_web_args("smartbird-thermostat", &sb, &json!({"pinned":true}), 4242).unwrap(),
             ["--tool","smartbird-thermostat","--source","http://127.0.0.1:19002/ui?range=24h","--parent-pid","4242","--allowed-origin","http://127.0.0.1:19002","--idle-suspend-secs","60","--pinned"]);
+        // Custom SmartBird servicePort and hostnames are allowed for valid http(s) URLs.
+        for ok_sb_url in ["http://127.0.0.1:18988/", "http://localhost:29002/ui", "https://smartbird.example.test/"] {
+            let parsed = Url::parse(ok_sb_url).unwrap();
+            let argv = build_web_args("smartbird-thermostat", &parsed, &json!({}), 99).unwrap();
+            assert_eq!(argv[3], parsed.as_str());
+            assert_eq!(argv[7], parsed.origin().ascii_serialization());
+        }
         let custom = Url::parse("https://panel.example.test:8443/app").unwrap();
         assert_eq!(build_web_args("custom.my-panel", &custom, &json!({}), 99).unwrap(),
             ["--tool","custom.my-panel","--source","https://panel.example.test:8443/app","--parent-pid","99","--allowed-origin","https://panel.example.test:8443","--idle-suspend-secs","60","--quick-panel"]);
@@ -295,11 +303,9 @@ mod tests {
         for bad_tool in ["xbrd", "custom.", "custom.a..b", "custom.bad.", "other", long.as_str()] {
             assert!(build_web_args(bad_tool, &custom, &json!({}), 99).is_err(), "{bad_tool}");
         }
-        for bad_url in ["http://127.0.0.1:18988/", "http://localhost:19002/", "https://example.test/"] {
-            assert!(build_web_args("smartbird-thermostat", &Url::parse(bad_url).unwrap(), &json!({}), 99).is_err(), "{bad_url}");
-        }
         for bad_url in ["file:///tmp/index.html", "ftp://example.test/", "https://user:pw@example.test/"] {
             assert!(build_web_args("custom.ok", &Url::parse(bad_url).unwrap(), &json!({}), 99).is_err(), "{bad_url}");
+            assert!(validate_web_url(&Url::parse(bad_url).unwrap()).is_err(), "{bad_url}");
         }
         assert!(build_web_args("custom.ok", &custom, &json!({}), 0).is_err());
     }

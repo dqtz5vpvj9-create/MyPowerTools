@@ -215,16 +215,6 @@ impl RemoteCommandsSettings {
         hosts
     }
 
-    pub fn is_configured_host(&self, host: &str, commands: &[RemoteCommandDefinition]) -> bool {
-        if !is_valid_host(host) {
-            return false;
-        }
-        let target = host.trim();
-        self.host_options(commands)
-            .iter()
-            .any(|candidate| candidate.eq_ignore_ascii_case(target))
-    }
-
     /// Serializes using legacy PascalCase keys matching `RemoteCommandsStore.cs`.
     pub fn to_file_json(&self) -> Value {
         let normalized = self.normalized();

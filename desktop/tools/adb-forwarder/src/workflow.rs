@@ -11,7 +11,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::broker::{
     ACTION_ENSURE, ACTION_ID_APPLY, ACTION_ID_REMOVE, ACTION_REMOVE, BrokerExecutionOutcome,
-    BrokerLaunchResolver, BrokerLauncher, DisabledBrokerLauncher, InstalledBrokerLaunchResolver,
+    BrokerLaunchResolver, BrokerLauncher, InstalledBrokerLaunchResolver, SystemBrokerLauncher,
     approve_broker_request,
 };
 use crate::config::{
@@ -25,7 +25,8 @@ use crate::model::{
 };
 use crate::process::{
     Clock, LongRunningRequest, OwnedProcess, ProcessRequest, ProcessResult, ProcessRunner,
-    TcpProber, read_portproxy_readonly, resolve_ssh_path,
+    TcpProber, is_ssh_tunnel_executable, read_portproxy_readonly, resolve_ssh_executable,
+    resolve_ssh_path,
 };
 use crate::redact::{display_device_id, display_text, redact_sensitive};
 
@@ -373,7 +374,7 @@ pub struct BrokerRuntime<'a> {
 impl BrokerRuntime<'static> {
     pub fn default_readonly() -> Self {
         static RESOLVER: InstalledBrokerLaunchResolver = InstalledBrokerLaunchResolver;
-        static LAUNCHER: DisabledBrokerLauncher = DisabledBrokerLauncher;
+        static LAUNCHER: SystemBrokerLauncher = SystemBrokerLauncher;
         Self {
             launch_resolver: &RESOLVER,
             launcher: &LAUNCHER,
@@ -781,8 +782,8 @@ pub async fn preflight(
     let mut ssh_forward_available = false;
     let mut ssh_reachable = false;
     if request.include_ssh {
-        let tunnel_program = env.ssh_forward_path;
-        let check_exists = std::path::Path::new(tunnel_program).exists();
+        let resolved_tunnel = resolve_ssh_executable(env.ssh_forward_path, env.is_windows);
+        let check_exists = resolved_tunnel.is_some();
         ssh_forward_available = check_exists;
         checks.push(PreflightCheck::new(
             "ssh-forward",
@@ -792,10 +793,10 @@ pub async fn preflight(
             } else {
                 PreflightState::Failed
             },
-            if check_exists {
-                tunnel_program.to_string()
+            if let Some(resolved_path) = resolved_tunnel {
+                resolved_path.to_string_lossy().into_owned()
             } else {
-                format!("找不到 SSH 隧道客户端：{tunnel_program}")
+                format!("找不到 SSH 隧道客户端：{}", env.ssh_forward_path)
             },
         ));
 
@@ -1411,7 +1412,7 @@ async fn run_forward_inner(
             .runner
             .start_long_running(
                 LongRunningRequest {
-                    program: env.ssh_forward_path.to_string(),
+                    program: resolve_ssh_path(env.ssh_forward_path, env.is_windows),
                     args: vec![
                         "-CNg".to_string(),
                         "-o".to_string(),
@@ -2065,12 +2066,15 @@ async fn stop_verified_owned_tunnels(
         }
         let actual = runner.get_process_identity(expected.process_id, cancel).await;
         if let Some(actual) = actual {
+            let exe_matches = actual
+                .executable_path
+                .eq_ignore_ascii_case(&expected.executable_path)
+                || (is_ssh_tunnel_executable(&actual.executable_path)
+                    && is_ssh_tunnel_executable(&expected.executable_path));
             if actual.start_time_unix_ms == expected.start_time_unix_ms
                 && (actual.ownership_token.is_empty() || actual.ownership_token == expected.ownership_token)
                 && !expected.executable_path.is_empty()
-                && actual
-                    .executable_path
-                    .eq_ignore_ascii_case(&expected.executable_path)
+                && exe_matches
             {
                 verified.push(expected.clone());
                 continue;

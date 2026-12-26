@@ -524,7 +524,7 @@ fn search_matcher_handles_case_separators_terms_and_ranking() {
     assert_eq!(search_score("PASTE", paste), Some(80));
     assert_eq!(search_score("markdown 本地", paste), Some(20));
     assert_eq!(search_score("paste nonexistent", paste), None);
-    assert_eq!(search_score("输入法 降级", ime), Some(20));
+    assert_eq!(search_score("输入法 部分异常", ime), Some(20));
 }
 
 #[test]
@@ -604,7 +604,7 @@ fn offscreen_empty_snapshot_shows_honest_empty_states_and_hides_core_memory() {
     assert!(has_text(&ctx, "暂无可用工具"));
     assert!(has_text(&ctx, "暂无最近动态"));
     assert!(has_text(&ctx, "状态未知"));
-    assert!(!has_text(&ctx, "核心内存"));
+    assert!(!has_text(&ctx, "后台内存"));
     assert!(!has_text(&ctx, "—"));
     assert!(!has_text(&ctx, "剪贴板图片"));
 }
@@ -617,12 +617,12 @@ fn offscreen_hides_core_memory_when_zero_and_shows_when_positive() {
     for zero_val in [json!(0), json!(0.0), Value::Null] {
         let mut app = Harness::new("home", json!({ "coreMiB": zero_val }));
         ctx.frame(&mut target, &mut app);
-        assert!(!has_text(&ctx, "核心内存"));
+        assert!(!has_text(&ctx, "后台内存"));
     }
 
     let mut app = Harness::new("home", json!({ "coreMiB": 128.4 }));
     ctx.frame(&mut target, &mut app);
-    assert!(has_text(&ctx, "核心内存"));
+    assert!(has_text(&ctx, "后台内存"));
     assert!(has_text(&ctx, "128 MiB"));
 }
 
@@ -822,7 +822,7 @@ fn offscreen_home_actions_emit_expected_events() {
         Some(("navigate".to_string(), json!({ "id": "paste-image" })))
     );
 
-    let palette_btn = find_node(&ctx, Role::Button, "打开命令面板");
+    let palette_btn = find_node(&ctx, Role::Button, "打开快捷搜索");
     click_node(&mut ctx, &mut target, &mut app, palette_btn);
     assert_eq!(app.events.pop(), Some(("palette".to_string(), json!({}))));
 }
@@ -835,7 +835,7 @@ fn offscreen_keyboard_tab_traversal_and_enter_space_activation_on_home() {
     ctx.frame(&mut target, &mut app);
 
     // Tab to command palette trigger and activate with Enter.
-    tab_until(&mut ctx, &mut target, &mut app, Role::Button, "打开命令面板", 20);
+    tab_until(&mut ctx, &mut target, &mut app, Role::Button, "打开快捷搜索", 20);
     press_key(&mut ctx, &mut target, &mut app, Key::Enter);
     assert_eq!(app.events.pop(), Some(("palette".to_string(), json!({}))));
 
@@ -1373,7 +1373,7 @@ fn builtin_group_destinations_match_snapshot_titles_and_gate_ddns_to_windows() {
         }
         assert_eq!(
             group_tooltip(NavGroup::Notifications, is_windows),
-            "活动记录、运行日志、诊断"
+            "活动记录、运行日志、系统检测"
         );
         assert_eq!(
             active_group_destination(NavGroup::Notifications, "notifications", is_windows),
@@ -1444,13 +1444,13 @@ fn offscreen_notifications_dropdown_navigates_and_marks_active_subroute() {
     let trigger = find_node_exact(&ctx, Role::Button, "通知与记录");
     assert_eq!(
         node_of(&ctx, trigger).unwrap().description(),
-        Some("活动记录、运行日志、诊断")
+        Some("活动记录、运行日志、系统检测")
     );
 
     for (id, label) in [
         ("activity", "活动记录"),
         ("logs", "运行日志"),
-        ("diagnostics", "诊断"),
+        ("diagnostics", "系统检测"),
     ] {
         let trigger = find_node_exact(&ctx, Role::Button, "通知与记录");
         click_node(&mut ctx, &mut target, &mut app, trigger);
@@ -1504,9 +1504,9 @@ fn offscreen_system_dropdown_navigates_and_gates_ddns_by_platform() {
 
     let mut expected: Vec<(&str, &str)> = vec![
         ("services", "后台服务"),
-        ("modules", "模块管理"),
-        ("permissions", "权限"),
-        ("packages", "工具包"),
+        ("modules", "功能组件"),
+        ("permissions", "权限记录"),
+        ("packages", "更新与安装包"),
         ("settings", "设置"),
         ("shortcuts", "快捷键"),
     ];
@@ -1618,7 +1618,7 @@ fn offscreen_compact_collapsed_dropdowns_fit_narrow_and_short_windows() {
         assert!(has_role_label(&ctx, Role::Link, "远程通知"));
 
         for (group_label, target_label, target_id) in [
-            ("通知与记录", "诊断", "diagnostics"),
+            ("通知与记录", "系统检测", "diagnostics"),
             ("系统管理", "快捷键", "shortcuts"),
         ] {
             let trigger = find_node_exact(&ctx, Role::Button, group_label);

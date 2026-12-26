@@ -37,7 +37,7 @@ pub(super) fn show(page: &mut Page, ui: &mut Ui<'_>) {
         }
         SheetKind::ForwardConfirm => "确认转发",
         SheetKind::Receive => "接收文件",
-        SheetKind::Diagnostics => "连接诊断",
+        SheetKind::Diagnostics => "连接检查",
         SheetKind::Storage => "空间管理",
         SheetKind::WebDrop => "浏览器直下链接",
         SheetKind::CloudAccounts => "我的网盘",
@@ -99,14 +99,8 @@ pub(super) fn show(page: &mut Page, ui: &mut Ui<'_>) {
     if ui.dialog_dismissed(SHEET_ID) {
         page.sheet = SheetKind::None;
         page.clear_sheet_feedback();
-        page.forms.pair_code_input.clear();
-        page.forms.link_code_input.clear();
         page.forms.forward_item = None;
         page.forms.confirm_remove_peer = false;
-        page.state.legacy.last_pair_code = None;
-        page.state.legacy.last_link_code = None;
-        page.state.legacy.last_pair_preview = None;
-        page.state.legacy.last_link_preview = None;
     }
 }
 
@@ -118,8 +112,8 @@ fn draw_setup(page: &mut Page, ui: &mut Ui<'_>) {
         (IconName::Link, "连接我的设备", "用连接码把另一台设备加入私人共享会话", SetupNav::Link),
         (IconName::Download, "接收文件", "开关自动接收、修改保存目录", SetupNav::Receive),
         (IconName::Send, "设备私聊", "查看附近/已配对设备", SetupNav::DevicePicker),
-        (IconName::Link, "浏览器直下链接", "为本机文件生成限时直下 URL", SetupNav::WebDrop),
-        (IconName::ShieldCheck, "连接诊断", "检查中转服务、接收与发现状态", SetupNav::Diagnostics),
+        (IconName::Link, "浏览器直下链接", "生成限时下载链接，对方用浏览器即可下载", SetupNav::WebDrop),
+        (IconName::ShieldCheck, "连接检查", "检查中转服务、接收和设备连接状态", SetupNav::Diagnostics),
     ];
 
     let muted = ui.theme().muted;
@@ -244,7 +238,7 @@ fn draw_pair(page: &mut Page, ui: &mut Ui<'_>) {
                 page.forms.pair_code_input = clip.trim().to_owned();
             }
             if ui
-                .button("校验预览")
+                .button("查看设备信息")
                 .outline()
                 .small()
                 .disabled(!can_preview)
@@ -284,6 +278,11 @@ fn draw_pair(page: &mut Page, ui: &mut Ui<'_>) {
             if ui.button("重新生成").outline().small().clicked() {
                 page.emit(commands::PAIRING, json!({}));
             }
+            if ui.button("清空").ghost().small().clicked() {
+                page.state.legacy.last_pair_code = None;
+                page.state.legacy.last_pair_preview = None;
+                page.forms.pair_code_input.clear();
+            }
         });
     } else if ui
         .button("显示我的文件互传码")
@@ -320,6 +319,11 @@ fn draw_link(page: &mut Page, ui: &mut Ui<'_>) {
             }
             if ui.button("刷新连接码").icon(IconName::Refresh).outline().small().clicked() {
                 page.emit(commands::ASSISTANT_LINK_EXPORT, json!({}));
+            }
+            if ui.button("清空").ghost().small().clicked() {
+                page.state.legacy.last_link_code = None;
+                page.state.legacy.last_link_preview = None;
+                page.forms.link_code_input.clear();
             }
         });
     } else if ui
@@ -491,7 +495,7 @@ fn draw_device_card(page: &mut Page, ui: &mut Ui<'_>) {
             page.forms.confirm_remove_peer = true;
         }
     } else {
-        ui.alert("移除后将删除本机保存的该设备配对密钥，不影响已有聊天记录。")
+        ui.alert("移除后需要重新配对才能互传，已有聊天记录会保留。")
             .warning();
         ui.row().gap(8).children(|ui| {
             if ui.button("确认移除").danger().small().clicked() {
@@ -643,14 +647,14 @@ fn draw_forward_confirm(page: &mut Page, ui: &mut Ui<'_>) {
 fn draw_receive(page: &mut Page, ui: &mut Ui<'_>) {
     let receiving = page.is_receiving();
     let tailnet_listener = page.is_tailnet_listener_running();
-    ui.text("无需先配置服务器即可在本机开启接收。开启后自动接收消息和不超过 15 MB 的附件；更大的文件需点按下载。")
+    ui.text("开启后会自动接收消息和 15 MB 以内的文件；更大的文件点击后再下载。")
         .text_sm()
         .muted();
     ui.card().children(|ui| {
         spacer_line_label(ui, "接收状态", if receiving { "已开启" } else { "已暂停" });
         spacer_line_label(
             ui,
-            "局域网监听",
+            "局域网直连",
             if tailnet_listener {
                 "运行中"
             } else if receiving {
@@ -712,12 +716,12 @@ fn draw_diagnostics(page: &mut Page, ui: &mut Ui<'_>) {
         page.state.assistant.discovery_message.as_str()
     } else {
         match page.state.assistant.discovery {
-            AssistantDiscoveryState::Searching => "正在扫描局域网设备…",
-            AssistantDiscoveryState::Completed => "局域网扫描完成",
-            AssistantDiscoveryState::Partial => "局域网部分扫描完成",
-            AssistantDiscoveryState::Unsupported => "当前设备不支持局域网自动扫描",
-            AssistantDiscoveryState::Failed => "局域网扫描未完成",
-            AssistantDiscoveryState::Idle => "尚未触发局域网扫描",
+            AssistantDiscoveryState::Searching => "正在查找附近设备…",
+            AssistantDiscoveryState::Completed => "附近设备查找完成",
+            AssistantDiscoveryState::Partial => "已找到部分附近设备",
+            AssistantDiscoveryState::Unsupported => "当前设备不支持自动查找附近设备",
+            AssistantDiscoveryState::Failed => "查找附近设备未完成",
+            AssistantDiscoveryState::Idle => "尚未查找附近设备",
         }
     };
 
@@ -730,24 +734,22 @@ fn draw_diagnostics(page: &mut Page, ui: &mut Ui<'_>) {
             "自动接收",
             if page.state.assistant.receiving { "已开启" } else { "已暂停" },
         );
-        spacer_line_label(ui, "设备发现", discovery_text);
+        spacer_line_label(ui, "附近设备", discovery_text);
         if !page.state.meta.route.is_empty() {
-            spacer_line_label(ui, "当前路由", &page.state.meta.route);
+            spacer_line_label(ui, "当前页面", &page.state.meta.route);
         }
     });
 
     if !page.state.assistant.relay_message.is_empty() {
-        let safe_relay =
-            commands::sanitize_error(commands::ASSISTANT_SYNC, &page.state.assistant.relay_message);
-        ui.alert(format!("中转详情：{safe_relay}")).warning();
+        ui.alert(format!("中转详情：{}", page.state.assistant.relay_message))
+            .warning();
     }
     if !identity.authorization_error.is_empty() {
-        let safe_auth =
-            commands::sanitize_error(commands::ASSISTANT_PUBLIC_JOIN, &identity.authorization_error);
-        ui.alert(format!("授权异常：{safe_auth}")).warning();
+        ui.alert(format!("授权异常：{}", identity.authorization_error))
+            .warning();
     }
     ui.row().gap(8).children(|ui| {
-        if ui.button("立即同步检测").icon(IconName::Sync).primary().small().clicked() {
+        if ui.button("立即检查连接").icon(IconName::Sync).primary().small().clicked() {
             page.emit(commands::ASSISTANT_SYNC, json!({}));
         }
         if ui.button("查找设备").icon(IconName::Search).outline().small().clicked() {
@@ -766,7 +768,7 @@ fn draw_storage(page: &mut Page, ui: &mut Ui<'_>) {
             format_storage_size(total_bytes)
         ))
         .font_semibold();
-        ui.text("清理仅移除助手内的下载副本，保留聊天记录。另存到系统下载目录的文件不受影响。")
+        ui.text("清理只会删除软件里的临时副本，聊天记录和已保存到本地的文件都不会受影响。")
             .text_size(11)
             .muted();
     });
@@ -828,7 +830,7 @@ fn draw_storage(page: &mut Page, ui: &mut Ui<'_>) {
 }
 
 fn draw_webdrop(page: &mut Page, ui: &mut Ui<'_>) {
-    ui.text("为本机文件生成限时浏览器直下链接，无需对方安装 App。")
+    ui.text("生成限时下载链接，对方用浏览器就能直接下载，无需安装软件。")
         .text_sm()
         .muted();
 

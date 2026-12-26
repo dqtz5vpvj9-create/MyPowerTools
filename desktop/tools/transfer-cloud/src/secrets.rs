@@ -6,9 +6,9 @@
 //! - Linux: `secret-tool` (libsecret) via stdin/stdout (never passing secrets on argv).
 //! - Tests: [`MemorySecretStore`] guarantees zero access to real OS credentials or home data.
 
-use std::collections::HashMap;
-use std::path::Path;
-use std::sync::{Arc, RwLock};
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
 
 use anyhow::{Result, bail};
 
@@ -59,36 +59,153 @@ impl SecretStore for MemorySecretStore {
 }
 
 /// OS-backed credential store scoped to a specific `MPT_DATA_ROOT`.
+///
+/// When reading, checks the scoped target `MyPowerTools/{module}/{scope}/{key}` first and
+/// falls back to the legacy unscoped target `MyPowerTools/{module}/{key}` (matching legacy
+/// `WindowsPlatformPack.cs`) so upgrades never lose existing credentials. On headless Linux
+/// where `secret-tool`/libsecret is unavailable, gracefully falls back to a `0600` local file.
 pub struct OsSecretStore {
     scope: String,
+    fallback_path: PathBuf,
+    fallback_gate: Mutex<()>,
 }
 
 impl OsSecretStore {
     pub fn for_root(root: &Path) -> Self {
         let normalized = root.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
         let scope = fnv1a_64_hex(normalized.trim_end_matches('/'));
-        Self { scope }
+        Self {
+            scope,
+            fallback_path: root.join("secrets.json"),
+            fallback_gate: Mutex::new(()),
+        }
     }
 
-    fn target_name(&self, module: &str, key: &str) -> String {
+    pub fn target_name(&self, module: &str, key: &str) -> String {
         format!("MyPowerTools/{module}/{}/{key}", self.scope)
     }
+
+    pub fn legacy_target_name(module: &str, key: &str) -> String {
+        format!("MyPowerTools/{module}/{key}")
+    }
+
+    fn fallback_entry_key(module: &str, key: &str) -> String {
+        format!("{module}/{key}")
+    }
+
+    fn read_fallback(&self, module: &str, key: &str) -> Result<Option<String>> {
+        let _guard = self.fallback_gate.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.fallback_path.exists() {
+            return Ok(None);
+        }
+        let raw = std::fs::read_to_string(&self.fallback_path)?;
+        let map: BTreeMap<String, String> = serde_json::from_str(&raw)?;
+        Ok(map
+            .get(&Self::fallback_entry_key(module, key))
+            .or_else(|| map.get(key))
+            .cloned())
+    }
+
+    fn save_fallback(&self, module: &str, key: &str, value: &str) -> Result<()> {
+        let _guard = self.fallback_gate.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(parent) = self.fallback_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut map = if self.fallback_path.exists() {
+            let raw = std::fs::read_to_string(&self.fallback_path)?;
+            serde_json::from_str::<BTreeMap<String, String>>(&raw).unwrap_or_default()
+        } else {
+            BTreeMap::new()
+        };
+        map.insert(Self::fallback_entry_key(module, key), value.to_string());
+        let bytes = serde_json::to_vec_pretty(&map)?;
+        let tmp = self.fallback_path.with_extension("json.tmp");
+        std::fs::write(&tmp, &bytes)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(meta) = std::fs::metadata(&tmp) {
+                let mut perms = meta.permissions();
+                perms.set_mode(0o600);
+                let _ = std::fs::set_permissions(&tmp, perms);
+            }
+        }
+        std::fs::rename(&tmp, &self.fallback_path)?;
+        Ok(())
+    }
+
+    fn delete_fallback(&self, module: &str, key: &str) -> Result<()> {
+        let _guard = self.fallback_gate.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.fallback_path.exists() {
+            return Ok(());
+        }
+        let raw = std::fs::read_to_string(&self.fallback_path)?;
+        let mut map: BTreeMap<String, String> =
+            serde_json::from_str(&raw).unwrap_or_default();
+        let removed_scoped = map.remove(&Self::fallback_entry_key(module, key)).is_some();
+        let removed_plain = map.remove(key).is_some();
+        if !removed_scoped && !removed_plain {
+            return Ok(());
+        }
+        let bytes = serde_json::to_vec_pretty(&map)?;
+        let tmp = self.fallback_path.with_extension("json.tmp");
+        std::fs::write(&tmp, &bytes)?;
+        std::fs::rename(&tmp, &self.fallback_path)?;
+        Ok(())
+    }
+}
+
+fn read_scoped_or_legacy<F>(scoped: &str, legacy: &str, mut reader: F) -> Result<Option<String>>
+where
+    F: FnMut(&str) -> Result<Option<String>>,
+{
+    if let Some(val) = reader(scoped)? {
+        return Ok(Some(val));
+    }
+    reader(legacy)
 }
 
 impl SecretStore for OsSecretStore {
     fn read(&self, module: &str, key: &str) -> Result<Option<String>> {
         let target = self.target_name(module, key);
-        platform::read_secret(&target)
+        let legacy = Self::legacy_target_name(module, key);
+        match read_scoped_or_legacy(&target, &legacy, platform::read_secret) {
+            Ok(Some(value)) => Ok(Some(value)),
+            Ok(None) => {
+                if cfg!(not(any(windows, target_os = "macos"))) && self.fallback_path.exists() {
+                    self.read_fallback(module, key)
+                } else {
+                    Ok(None)
+                }
+            }
+            Err(_err) if cfg!(not(any(windows, target_os = "macos"))) => {
+                self.read_fallback(module, key)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     fn save(&self, module: &str, key: &str, value: &str) -> Result<()> {
         let target = self.target_name(module, key);
-        platform::save_secret(&target, value)
+        match platform::save_secret(&target, value) {
+            Ok(()) => Ok(()),
+            Err(_err) if cfg!(not(any(windows, target_os = "macos"))) => {
+                self.save_fallback(module, key, value)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     fn delete(&self, module: &str, key: &str) -> Result<()> {
         let target = self.target_name(module, key);
-        platform::delete_secret(&target)
+        let legacy = Self::legacy_target_name(module, key);
+        let primary = platform::delete_secret(&target);
+        let _ = platform::delete_secret(&legacy);
+        if cfg!(not(any(windows, target_os = "macos"))) {
+            let _ = self.delete_fallback(module, key);
+            return Ok(());
+        }
+        primary
     }
 }
 
@@ -544,5 +661,55 @@ pub fn require_secret(store: &dyn SecretStore, key: &str, missing_message: &str)
     match store.read(MODULE_ID, key)? {
         Some(value) if !value.is_empty() => Ok(value),
         _ => bail!("{missing_message}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scoped_target_falls_back_to_legacy_target_name() {
+        let store = OsSecretStore::for_root(Path::new("C:/Users/demo/AppData/Local/MyPowerTools"));
+        let scoped = store.target_name(MODULE_ID, "receiver-token");
+        let legacy = OsSecretStore::legacy_target_name(MODULE_ID, "receiver-token");
+        assert_eq!(legacy, "MyPowerTools/file-transfer/receiver-token");
+        assert_ne!(scoped, legacy);
+
+        let mut backing = HashMap::new();
+        backing.insert(legacy.clone(), "legacy-secret-value".to_string());
+
+        let found = read_scoped_or_legacy(&scoped, &legacy, |t| Ok(backing.get(t).cloned()))
+            .unwrap();
+        assert_eq!(found.as_deref(), Some("legacy-secret-value"));
+
+        backing.insert(scoped.clone(), "scoped-secret-value".to_string());
+        let preferred = read_scoped_or_legacy(&scoped, &legacy, |t| Ok(backing.get(t).cloned()))
+            .unwrap();
+        assert_eq!(preferred.as_deref(), Some("scoped-secret-value"));
+    }
+
+    #[test]
+    fn local_fallback_file_roundtrip_works() {
+        let dir = std::env::temp_dir().join(format!(
+            "mpt-secret-fallback-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = OsSecretStore::for_root(&dir);
+        assert_eq!(store.read_fallback(MODULE_ID, "conversation-key").unwrap(), None);
+        store
+            .save_fallback(MODULE_ID, "conversation-key", "abc123")
+            .unwrap();
+        assert_eq!(
+            store
+                .read_fallback(MODULE_ID, "conversation-key")
+                .unwrap()
+                .as_deref(),
+            Some("abc123")
+        );
+        store.delete_fallback(MODULE_ID, "conversation-key").unwrap();
+        assert_eq!(store.read_fallback(MODULE_ID, "conversation-key").unwrap(), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

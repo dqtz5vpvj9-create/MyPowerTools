@@ -86,7 +86,7 @@ pub struct MonitorSettings {
     pub sound_volume: f64,
     #[serde(default = "default_sound_name")]
     pub sound_name: String,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub privacy_mode: bool,
     #[serde(default = "default_track_distance")]
     pub track_sample_distance: f64,
@@ -110,9 +110,8 @@ pub struct MonitorSettings {
     pub fatigue_is_paused: bool,
     #[serde(default, deserialize_with = "deserialize_null_map")]
     pub category_overrides: BTreeMap<String, AppCategory>,
-    /// Explicit user opt-in for background OS capture in `input-monitor.service`.
-    /// Defaults to false so installing or querying stats never enables live capture.
-    #[serde(default)]
+    /// Whether live keyboard/mouse/window capture is enabled. Defaults to true.
+    #[serde(default = "default_true")]
     pub capture_enabled: bool,
 }
 
@@ -127,7 +126,7 @@ impl Default for MonitorSettings {
             sound_enabled: true,
             sound_volume: DEFAULT_SOUND_VOLUME,
             sound_name: default_sound_name(),
-            privacy_mode: true,
+            privacy_mode: false,
             track_sample_distance: DEFAULT_TRACK_SAMPLE_DISTANCE,
             app_heartbeat_seconds: DEFAULT_APP_HEARTBEAT_SECONDS,
             remind_after_resume: false,
@@ -139,7 +138,7 @@ impl Default for MonitorSettings {
             fatigue_pending_idle_points: 0.0,
             fatigue_is_paused: false,
             category_overrides: BTreeMap::new(),
-            capture_enabled: false,
+            capture_enabled: true,
         }
     }
 }
@@ -180,17 +179,13 @@ impl MonitorSettings {
         {
             self.sound_name = default_sound_name();
         }
-        // Hard privacy & no-autostart invariants: never allow disabling privacy or enabling autostart.
-        self.privacy_mode = true;
-        self.launch_at_login = false;
     }
 
     pub fn load_from_path(path: &Path) -> Self {
         Self::load_from_path_with_status(path).0
     }
 
-    /// Loads settings and returns `(settings, sanitized)` so callers can persist
-    /// forced privacy/no-autostart sanitization when legacy files had unsafe flags.
+    /// Loads settings and returns `(settings, recovered_from_corrupt)`.
     pub fn load_from_path_with_status(path: &Path) -> (Self, bool) {
         if !path.exists() {
             return (Self::default(), false);
@@ -200,9 +195,8 @@ impl MonitorSettings {
         };
         match serde_json::from_str::<MonitorSettings>(&raw) {
             Ok(mut loaded) => {
-                let unsafe_flags = !loaded.privacy_mode || loaded.launch_at_login;
                 loaded.clamp();
-                (loaded, unsafe_flags)
+                (loaded, false)
             }
             Err(error) => {
                 let mut corrupt = path.as_os_str().to_os_string();
@@ -268,6 +262,9 @@ impl MonitorSettings {
         if let Some(v) = target.get("soundName").and_then(Value::as_str) {
             self.sound_name = v.trim().to_string();
         }
+        if let Some(v) = read_bool(target, "privacyMode") {
+            self.privacy_mode = v;
+        }
         if let Some(v) = read_f64(target, "trackSampleDistance") {
             self.track_sample_distance = v;
         }
@@ -277,17 +274,19 @@ impl MonitorSettings {
         if let Some(v) = read_bool(target, "remindAfterResume") {
             self.remind_after_resume = v;
         }
+        if let Some(v) = read_bool(target, "launchAtLogin") {
+            self.launch_at_login = v;
+        }
         if let Some(v) = read_i64(target, "dataRetentionDays") {
             self.data_retention_days = v;
         }
         if let Some(v) = read_bool(target, "captureEnabled") {
             self.capture_enabled = v;
         }
-        // `privacyMode` and `launchAtLogin` are never mutable; clamp forces safe invariants.
         self.clamp();
     }
 
-    /// Validates a settings patch against privacy, no-autostart, type, and range rules.
+    /// Validates a settings patch against type and range rules.
     pub fn validate_patch(patch: &Value) -> Vec<Value> {
         let mut errors = Vec::new();
         let Some(obj) = patch.as_object() else {
@@ -301,25 +300,6 @@ impl MonitorSettings {
             .get("values")
             .and_then(Value::as_object)
             .unwrap_or(obj);
-
-        if get_case_insensitive(target, "privacyMode").is_some() {
-            match read_bool(target, "privacyMode") {
-                Some(true) => {}
-                _ => errors.push(json!({
-                    "field": "privacyMode",
-                    "message": "隐私保护已强制启用，不允许关闭 privacyMode。"
-                })),
-            }
-        }
-        if get_case_insensitive(target, "launchAtLogin").is_some() {
-            match read_bool(target, "launchAtLogin") {
-                Some(false) => {}
-                _ => errors.push(json!({
-                    "field": "launchAtLogin",
-                    "message": "本工具不安装或注册开机自启，不允许启用 launchAtLogin。"
-                })),
-            }
-        }
 
         check_f64_range(target, "remindIntervalMinutes", 5.0, 120.0, &mut errors);
         check_i64_range(target, "restDurationSeconds", 10, 7200, &mut errors);
@@ -347,7 +327,9 @@ impl MonitorSettings {
             "fatigueFromMouse",
             "fatigueFromApp",
             "soundEnabled",
+            "privacyMode",
             "remindAfterResume",
+            "launchAtLogin",
             "captureEnabled",
         ] {
             if get_case_insensitive(target, bool_field).is_some()
@@ -373,10 +355,11 @@ impl MonitorSettings {
             "soundEnabled": self.sound_enabled,
             "soundVolume": self.sound_volume,
             "soundName": self.sound_name,
-            "privacyMode": true,
+            "privacyMode": self.privacy_mode,
             "trackSampleDistance": self.track_sample_distance,
             "appHeartbeatSeconds": self.app_heartbeat_seconds,
             "remindAfterResume": self.remind_after_resume,
+            "launchAtLogin": self.launch_at_login,
             "dataRetentionDays": self.data_retention_days,
             "captureEnabled": self.capture_enabled,
             "categoryOverrides": self.category_overrides,
@@ -395,12 +378,13 @@ impl MonitorSettings {
                 "soundEnabled": { "type": "boolean", "title": "休息结束提示音", "default": true },
                 "soundVolume": { "type": "number", "title": "提示音音量", "minimum": 0, "maximum": 1, "default": 0.8 },
                 "soundName": { "type": "string", "title": "提示音类型", "enum": ALLOWED_SOUND_NAMES, "default": "Asterisk" },
-                "privacyMode": { "type": "boolean", "title": "隐私保护（强制启用：仅聚合计数与空闲时长，不采集输入内容或窗口标题）", "default": true, "readOnly": true, "const": true },
+                "privacyMode": { "type": "boolean", "title": "隐私模式（不记录按键字符、键码与窗口标题）", "default": false },
                 "trackSampleDistance": { "type": "number", "title": "轨迹采样最小距离（像素）", "minimum": 5, "maximum": 200, "default": 30 },
                 "appHeartbeatSeconds": { "type": "number", "title": "前台窗口心跳（秒）", "minimum": 5, "maximum": 120, "default": 30 },
                 "remindAfterResume": { "type": "boolean", "title": "系统唤醒后重新计时提醒", "default": false },
+                "launchAtLogin": { "type": "boolean", "title": "登录时自动启动", "default": false },
                 "dataRetentionDays": { "type": "integer", "title": "数据保留天数", "minimum": 1, "maximum": 36500, "default": 365 },
-                "captureEnabled": { "type": "boolean", "title": "允许后台采集键鼠与前台窗口", "default": false }
+                "captureEnabled": { "type": "boolean", "title": "允许后台采集键鼠与前台窗口", "default": true }
             }
         })
     }

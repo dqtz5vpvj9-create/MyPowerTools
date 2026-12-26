@@ -2,7 +2,9 @@ use crate::models::{
     InputMethodPlan, InputMethodReadOptions, InputMethodSnapshot, RemapActionAuditEntry,
     RemapActionStatus, RuntimeError, SwitchHotkey, SwitchHotkeys, format_rfc3339_utc,
 };
-use crate::planner::{InputMethodCatalog, InputMethodPlatform, InputMethodPlanner};
+use crate::planner::{
+    InputMethodCatalog, InputMethodPlatform, InputMethodPlanner, merge_managed_tip_strings,
+};
 use crate::remap::{self, ActionHostLayout, ActionPolicy};
 use crate::store;
 use crate::tip::{MAX_ENABLED_COUNT, ParsedTipString};
@@ -23,6 +25,7 @@ pub const COMMAND_REMAP_UNINSTALL: &str = "ime-manager.remap.uninstall";
 const SNAPSHOT_ALLOWED: &[&str] = &["includeAllKeyboardLayouts"];
 const APPLY_ALLOWED: &[&str] = &[
     "enabledTipStrings",
+    "managedTipStrings",
     "expectedPlan",
     "expectedWinSpaceMapsToShift",
     "defaultTipString",
@@ -31,6 +34,7 @@ const APPLY_ALLOWED: &[&str] = &[
     "winSpaceMapsToShift",
     "includeAllKeyboardLayouts",
 ];
+const MAX_MANAGED_COUNT: usize = 128;
 const BACKUPS_ALLOWED: &[&str] = &["limit"];
 const ROLLBACK_ALLOWED: &[&str] = &[
     "backupPath",
@@ -74,14 +78,6 @@ pub async fn execute(root: &Path, command: &str, args: Value) -> anyhow::Result<
     #[cfg(windows)]
     {
         let platform = crate::platform::windows::WindowsInputMethodPlatform;
-        let map = parse_args_object(args)?;
-        validate_arguments(command, &map)?;
-        if matches!(
-            command,
-            COMMAND_REMAP_INSTALL | COMMAND_REMAP_MIGRATE | COMMAND_REMAP_UNINSTALL
-        ) {
-            return reject_production_remap_action(root, command, &map, &platform);
-        }
         let hosts = remap::discover_installed_action_hosts();
         let policy = ActionPolicy::default();
         let launcher = remap::WindowsShellExecuteBrokerLauncher;
@@ -92,14 +88,7 @@ pub async fn execute(root: &Path, command: &str, args: Value) -> anyhow::Result<
             launcher: &launcher,
             identity: &identity,
         };
-        execute_with_platform_and_actions(
-            root,
-            command,
-            Value::Object(map),
-            &platform,
-            true,
-            Some(&actions),
-        )
+        execute_with_platform_and_actions(root, command, args, &platform, true, Some(&actions))
     }
     #[cfg(not(windows))]
     {
@@ -188,10 +177,19 @@ pub fn execute_with_platform_and_actions<P: InputMethodPlatform>(
                 store::read_win_space_maps_to_shift(root).unwrap_or(false);
             let conflicts =
                 InputMethodPlanner::detect_conflicts(&snapshot, Some(task.installed));
+            let stored_managed = store::read_managed_tips(root);
+            let catalog_set = InputMethodPlanner::catalog_set(&snapshot);
+            let managed_tips = merge_managed_tip_strings(
+                stored_managed.iter().map(String::as_str),
+                std::iter::empty(),
+                snapshot.enabled.iter().map(|i| i.tip_string.as_str()),
+                &catalog_set,
+            );
             let last_backup = store::read_latest_backup(root);
             let mut out = serde_json::json!({
                 "snapshot": snapshot,
                 "conflicts": conflicts,
+                "managedTipStrings": managed_tips,
                 "winSpaceTask": task,
                 "remapActions": remap_actions,
             });
@@ -528,6 +526,7 @@ fn execute_plan_mutation<P: InputMethodPlatform>(
 
     let win_space_changed = Some(win_space_maps_to_shift) != previous_mapping;
     let backup_path = std::cell::RefCell::new(None::<String>);
+    let previous_enabled_tips = std::cell::RefCell::new(Vec::<String>::new());
     let backup_written = std::cell::Cell::new(false);
     let prev_ws = previous_mapping.unwrap_or(false);
 
@@ -535,6 +534,7 @@ fn execute_plan_mutation<P: InputMethodPlatform>(
         if !backup_written.get() {
             let mut snap_copy = snapshot.clone();
             snap_copy.win_space_maps_to_shift = prev_ws;
+            *previous_enabled_tips.borrow_mut() = current_plan.enabled_tip_strings.clone();
             let record = store::write_backup(root, &snap_copy, current_plan, prev_ws)?;
             *backup_path.borrow_mut() = Some(record.relative_path);
             backup_written.set(true);
@@ -563,11 +563,40 @@ fn execute_plan_mutation<P: InputMethodPlatform>(
         .map_err(|e| RuntimeError::new("plan.rejected", e.to_string()))?;
     result.snapshot.win_space_maps_to_shift = win_space_maps_to_shift;
 
+    let stored_managed = store::read_managed_tips(root);
+    let requested_managed: Option<Vec<String>> = args
+        .get("managedTipStrings")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .filter_map(|s| ParsedTipString::try_parse(s).map(|p| p.canonical))
+                .collect()
+        });
+    let prev_enabled = previous_enabled_tips.into_inner();
+    let catalog_set = InputMethodPlanner::catalog_set(&result.snapshot);
+    let managed_tips = match requested_managed.as_deref() {
+        Some(requested) => merge_managed_tip_strings(
+            requested.iter().map(String::as_str),
+            std::iter::empty(),
+            result.snapshot.enabled.iter().map(|i| i.tip_string.as_str()),
+            &catalog_set,
+        ),
+        None => merge_managed_tip_strings(
+            stored_managed.iter().map(String::as_str),
+            prev_enabled.iter().map(String::as_str),
+            result.snapshot.enabled.iter().map(|i| i.tip_string.as_str()),
+            &catalog_set,
+        ),
+    };
+    let _ = store::write_managed_tips(root, &managed_tips);
+
     let remap_actions = actions.remap_status(root);
     let task = remap::read_task_status_with_action_status(root, &remap_actions);
     let conflicts = InputMethodPlanner::detect_conflicts(&result.snapshot, Some(task.installed));
     let mut payload = serde_json::to_value(&result)?;
     payload["conflicts"] = serde_json::to_value(conflicts)?;
+    payload["managedTipStrings"] = serde_json::to_value(managed_tips)?;
     payload["winSpaceTask"] = serde_json::to_value(task)?;
     payload["remapActions"] = serde_json::to_value(remap_actions)?;
     if let Some(path) = backup_path.into_inner() {
@@ -724,6 +753,41 @@ fn validate_arguments(command: &str, args: &Map<String, Value>) -> anyhow::Resul
         }
     }
 
+    if let Some(managed) = args.get("managedTipStrings")
+        && !managed.is_null()
+    {
+        let Some(arr) = managed.as_array() else {
+            return Err(RuntimeError::new(
+                "validation.failed",
+                "managedTipStrings 必须为输入法标识数组。",
+            )
+            .into());
+        };
+        if arr.len() > MAX_MANAGED_COUNT {
+            return Err(RuntimeError::new(
+                "validation.failed",
+                format!("managedTipStrings 最多包含 {MAX_MANAGED_COUNT} 项。"),
+            )
+            .into());
+        }
+        for item in arr {
+            let Some(tip) = item.as_str() else {
+                return Err(RuntimeError::new(
+                    "validation.failed",
+                    "managedTipStrings 只能包含有效的输入法标识。",
+                )
+                .into());
+            };
+            if ParsedTipString::try_parse(tip).is_none() {
+                return Err(RuntimeError::new(
+                    "validation.failed",
+                    "managedTipStrings 只能包含有效的输入法标识。",
+                )
+                .into());
+            }
+        }
+    }
+
     let default_tip = args
         .get("defaultTipString")
         .and_then(Value::as_str)
@@ -804,47 +868,6 @@ fn parse_hotkey_value(value: &Value, name: &str) -> anyhow::Result<SwitchHotkey>
         )
         .into()),
     }
-}
-
-#[cfg(any(windows, test))]
-fn reject_production_remap_action<P: InputMethodPlatform>(
-    root: &Path,
-    command: &str,
-    args: &Map<String, Value>,
-    platform: &P,
-) -> anyhow::Result<Value> {
-    if !platform.is_supported() {
-        return Err(RuntimeError::new("plan.rejected", "输入法管理器仅支持 Windows。").into());
-    }
-    let confirmed = args
-        .get("confirmed")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    if !confirmed {
-        return Err(RuntimeError::new(
-            "permission.required",
-            "执行受保护任务注册、迁移或卸载前需要用户明确确认。",
-        )
-        .into());
-    }
-    let msg = format!(
-        "Win+Space 辅助按键由核心程序在当前用户会话维护（{}），已停用生产环境提权任务操作与 runas；请使用 winSpaceMapsToShift 设置开关。",
-        remap::MANAGED_BY_CORE_CODE
-    );
-    if root.is_absolute() && remap::reject_device_or_ads_path(root).is_ok() {
-        store::append_action_audit(
-            root,
-            &RemapActionAuditEntry {
-                timestamp: format_rfc3339_utc(SystemTime::now()),
-                action: command.to_owned(),
-                source_file_name: String::new(),
-                broker_file_name: String::new(),
-                result: "rejected".to_owned(),
-                detail: msg.clone(),
-            },
-        );
-    }
-    Err(RuntimeError::new("plan.rejected", msg).into())
 }
 
 fn read_options(args: &Map<String, Value>) -> InputMethodReadOptions {
@@ -1149,10 +1172,15 @@ mod tests {
             );
             assert!(err.to_string().contains(remap::MANAGED_BY_CORE_CODE));
 
-            let args_unconfirmed = parse_args_object(json!({ "confirmed": false })).unwrap();
-            let consent_err =
-                reject_production_remap_action(&data_root, command, &args_unconfirmed, &platform)
-                    .expect_err("consent check must remain enforced");
+            let consent_err = execute_with_platform_and_actions(
+                &data_root,
+                command,
+                json!({ "confirmed": false }),
+                &platform,
+                false,
+                Some(&ctx),
+            )
+            .expect_err("consent check must remain enforced");
             assert_eq!(
                 consent_err
                     .downcast_ref::<RuntimeError>()
@@ -1160,19 +1188,6 @@ mod tests {
                     .code,
                 "permission.required"
             );
-
-            let args_confirmed = parse_args_object(json!({ "confirmed": true })).unwrap();
-            let prod_err =
-                reject_production_remap_action(&data_root, command, &args_confirmed, &platform)
-                    .expect_err("production remap action must never request elevation");
-            assert_eq!(
-                prod_err
-                    .downcast_ref::<RuntimeError>()
-                    .expect("runtime error")
-                    .code,
-                "plan.rejected"
-            );
-            assert!(prod_err.to_string().contains(remap::MANAGED_BY_CORE_CODE));
         }
 
         // Direct remap action API also refuses to invoke any broker when enrolled.
@@ -1221,27 +1236,35 @@ mod tests {
         );
         assert_eq!(launcher.calls(), 0);
 
-        // Production launcher and legacy task wrappers never trigger ShellExecute runas or schtasks.
-        let spec = BrokerLaunchSpec {
-            executable: dir.0.join(remap::RUST_BROKER_FILE_NAME),
-            args: vec!["input-remap".to_owned(), "uninstall".to_owned()],
-            working_dir: dir.0.clone(),
-            timeout: Duration::from_secs(5),
-        };
-        assert!(matches!(
-            remap::WindowsShellExecuteBrokerLauncher.launch_elevated_gui(&spec, None),
-            Err(BrokerLaunchError::Failed(_))
-        ));
-        assert!(remap::windows::enable_task().is_err());
-        assert!(remap::windows::disable_task().is_err());
-        assert!(remap::windows::run_task().is_err());
-        assert!(
-            remap::windows::install_task(&data_root, &hosts.remap_executable.clone().unwrap())
-                .is_err()
-        );
-        assert!(remap::windows::uninstall_task(&data_root).is_err());
-        #[cfg(windows)]
-        assert!(remap::windows::run_schtasks(&["/Query"]).is_err());
+        // Unchecked managed tips persist across apply and snapshot reads.
+        let apply_res = execute_with_platform_and_actions(
+            &data_root,
+            COMMAND_APPLY,
+            json!({
+                "enabledTipStrings": [ZH_CN_KB],
+                "managedTipStrings": [ZH_CN_KB, EN_US],
+                "defaultTipString": ZH_CN_KB,
+                "languageHotkey": "left-alt-shift",
+                "layoutHotkey": "ctrl-shift",
+                "winSpaceMapsToShift": false
+            }),
+            &platform,
+            false,
+            Some(&ctx),
+        )
+        .expect("apply with managed tips");
+        assert_eq!(apply_res["managedTipStrings"], json!([ZH_CN_KB, EN_US]));
+        assert_eq!(store::read_managed_tips(&data_root), vec![ZH_CN_KB, EN_US]);
+        let snap_after = execute_with_platform_and_actions(
+            &data_root,
+            COMMAND_SNAPSHOT,
+            json!({}),
+            &platform,
+            false,
+            Some(&ctx),
+        )
+        .expect("snapshot after apply");
+        assert_eq!(snap_after["managedTipStrings"], json!([ZH_CN_KB, EN_US]));
     }
 
     #[test]

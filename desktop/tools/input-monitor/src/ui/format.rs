@@ -68,21 +68,54 @@ pub fn format_mm_ss(seconds: i64) -> String {
     format!("{:02}:{:02}", s / 60, s % 60)
 }
 
-/// Returns only coarse key-bucket labels so malformed or legacy snapshots can never
-/// surface raw typed characters or virtual-key codes in the UI.
+/// Formats a key-heat label for display, supporting both per-key labels / VK codes
+/// and coarse privacy-mode bucket labels.
 pub fn key_display_label(raw: &str) -> String {
-    match raw.trim() {
-        "字母" => "字母",
-        "数字" => "数字",
-        "符号" => "符号",
-        "空格与换行" => "空格与换行",
-        "编辑键" => "编辑键",
-        "导航键" => "导航键",
-        "修饰键" => "修饰键",
-        "功能键" => "功能键",
-        _ => "其他按键",
+    match raw {
+        " " => return "空格".to_string(),
+        "\t" => return "Tab".to_string(),
+        "\r" | "\n" | "\r\n" => return "回车".to_string(),
+        _ => {}
     }
-    .to_string()
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "其他按键".to_string();
+    }
+    if let Some(code_str) = trimmed.strip_prefix("key:")
+        && let Ok(code) = code_str.parse::<i64>()
+    {
+        return vk_display_name(code);
+    }
+    trimmed.to_string()
+}
+
+fn vk_display_name(code: i64) -> String {
+    match code {
+        0x08 => "退格".to_string(),
+        0x09 => "Tab".to_string(),
+        0x0D => "回车".to_string(),
+        0x10 | 0xA0 | 0xA1 => "Shift".to_string(),
+        0x11 | 0xA2 | 0xA3 => "Ctrl".to_string(),
+        0x12 | 0xA4 | 0xA5 => "Alt".to_string(),
+        0x14 => "CapsLock".to_string(),
+        0x1B => "Esc".to_string(),
+        0x20 => "空格".to_string(),
+        0x21 => "PgUp".to_string(),
+        0x22 => "PgDn".to_string(),
+        0x23 => "End".to_string(),
+        0x24 => "Home".to_string(),
+        0x25 => "←".to_string(),
+        0x26 => "↑".to_string(),
+        0x27 => "→".to_string(),
+        0x28 => "↓".to_string(),
+        0x2D => "Insert".to_string(),
+        0x2E => "Delete".to_string(),
+        0x30..=0x39 | 0x41..=0x5A => ((code as u8) as char).to_string(),
+        0x5B | 0x5C => "Win".to_string(),
+        0x60..=0x69 => format!("Num {}", code - 0x60),
+        0x70..=0x87 => format!("F{}", code - 0x6F),
+        _ => format!("Key {code}"),
+    }
 }
 
 pub fn category_display_name(raw: &str) -> &'static str {

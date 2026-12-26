@@ -108,8 +108,22 @@ impl RemoteCommandsStore {
         self.data_dir.join("remote-command-history.jsonl")
     }
 
-    /// Reads the workspace catalog without creating or modifying files on disk.
-    /// If `commands.yaml` is missing, parses `DEFAULT_COMMANDS_YAML` in memory.
+    /// Ensures `<data_dir>` exists and seeds `DEFAULT_COMMANDS_YAML` into `commands.yaml`
+    /// on fresh install (matching `RemoteCommandsStore.EnsureInitialized()`).
+    pub async fn ensure_initialized(&self) -> Result<bool> {
+        tokio::fs::create_dir_all(&self.data_dir)
+            .await
+            .context("Failed to create Remote Commands data directory")?;
+        let local = self.commands_path();
+        if !local.is_file() {
+            write_atomic(&local, yaml::DEFAULT_COMMANDS_YAML).await?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Reads the workspace catalog, seeding `DEFAULT_COMMANDS_YAML` into `commands.yaml`
+    /// on fresh install (matching `RemoteCommandsStore.EnsureInitialized()`).
     pub async fn load_workspace_catalog(&self, configured_path: Option<&str>) -> CatalogSnapshot {
         if let Some(explicit) = configured_path {
             let path = PathBuf::from(explicit);
@@ -119,6 +133,9 @@ impl RemoteCommandsStore {
         }
 
         let local = self.commands_path();
+        if !local.is_file() {
+            let _ = self.ensure_initialized().await;
+        }
         if local.is_file() {
             return self.read_catalog_from_path(&local, "mpt-shared-data").await;
         }
@@ -489,14 +506,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn workspace_load_does_not_write_files_on_fresh_root() {
-        let dir = temp_dir("nowrite");
+    async fn workspace_load_seeds_default_commands_yaml_on_fresh_root() {
+        let dir = temp_dir("seed");
         let store = RemoteCommandsStore::new(&dir);
         let catalog = store.load_workspace_catalog(None).await;
         assert_eq!(catalog.commands.len(), 11);
-        assert_eq!(catalog.source, "default-template");
-        assert!(!catalog.file_exists);
-        assert!(!dir.exists());
+        assert_eq!(catalog.source, "mpt-shared-data");
+        assert!(catalog.file_exists);
+        assert!(store.commands_path().is_file());
+        assert_eq!(
+            tokio::fs::read_to_string(store.commands_path()).await.unwrap(),
+            yaml::DEFAULT_COMMANDS_YAML
+        );
+        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
     #[tokio::test]

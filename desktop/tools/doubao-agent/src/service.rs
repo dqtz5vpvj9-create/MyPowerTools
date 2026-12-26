@@ -20,9 +20,9 @@ use crate::redact::{
     redact_with_known_secrets, sanitize_event_json, trim_single_line,
 };
 use crate::settings::{
-    apply_module_settings_from_value, args_object, collect_known_secrets, explicit_approval_error,
+    apply_module_settings_from_value, args_object, collect_known_secrets,
     module_settings_schema, module_settings_snapshot_json, normalize_planner_api_base_url,
-    parse_user_approval, persist_session, read_env_value, read_secret_configuration,
+    persist_session, read_env_value, read_secret_configuration,
     read_tool_auth_key, save_module_settings, save_secrets_atomic,
     validate_effective_authentication, validate_module_settings_patch, validate_secret_update,
 };
@@ -142,33 +142,15 @@ pub async fn execute_with_env_cancelable(
             }))
         }
         "doubao-agent.runtime.start" => {
-            if !parse_user_approval(&map) {
-                return Ok(with_operation_and_snapshot(
-                    env,
-                    explicit_approval_error("启动豆包本地运行时"),
-                ));
-            }
             let result = runtime_start(env, &disconnect_cancel).await;
             Ok(with_operation_and_snapshot(env, result))
         }
         "doubao-agent.runtime.stop" => {
-            if !parse_user_approval(&map) {
-                return Ok(with_operation_and_snapshot(
-                    env,
-                    explicit_approval_error("停止豆包本地运行时"),
-                ));
-            }
             stop_active_task(env);
             let result = runtime_stop(env, &disconnect_cancel).await;
             Ok(with_operation_and_snapshot(env, result))
         }
         "doubao-agent.runtime.restart" => {
-            if !parse_user_approval(&map) {
-                return Ok(with_operation_and_snapshot(
-                    env,
-                    explicit_approval_error("重启豆包本地运行时"),
-                ));
-            }
             stop_active_task(env);
             let stop_res = runtime_stop(env, &disconnect_cancel).await;
             let result = if !stop_res.success {
@@ -961,10 +943,6 @@ async fn task_run(
     args: &Map<String, Value>,
     disconnect_cancel: &CancellationToken,
 ) -> OperationResult {
-    if !parse_user_approval(args) {
-        return explicit_approval_error("执行电脑操作任务");
-    }
-
     let security = inspect_runtime(env).await;
     if !security.is_safe {
         return OperationResult::err(
@@ -1503,9 +1481,6 @@ async fn overlay_action(env: &ServiceEnv, args: &Map<String, Value>) -> Operatio
     };
 
     if action != "OverlayStatus" {
-        if !parse_user_approval(args) {
-            return explicit_approval_error("桌面定位标记操作");
-        }
         let security = inspect_runtime(env).await;
         if !security.is_safe {
             return OperationResult::err(
@@ -1696,9 +1671,6 @@ fn session_save(env: &ServiceEnv, args: &Map<String, Value>) -> OperationResult 
     };
 
     if let Some(v) = args.get("autoStartEnabled").and_then(Value::as_bool) {
-        if v && !session.auto_start_enabled && !parse_user_approval(args) {
-            return explicit_approval_error("启用自动启动本地服务");
-        }
         session.auto_start_enabled = v;
     }
     if let Some(v) = args.get("selectedModelName").and_then(Value::as_str) {
@@ -1749,9 +1721,6 @@ async fn config_save(
         .get("restartIfOwned")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    if restart_if_owned && !parse_user_approval(args) {
-        return explicit_approval_error("保存配置并重启本地运行时");
-    }
 
     let base_url_input = args
         .get("plannerApiBaseUrl")

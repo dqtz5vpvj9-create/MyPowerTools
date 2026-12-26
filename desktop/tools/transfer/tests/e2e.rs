@@ -496,13 +496,13 @@ async fn unified_vault_direct_transfer_webdrop_and_no_plaintext_secrets_file() {
     )
     .unwrap();
 
-    // Cold offline inspect performs no network calls and writes no plaintext secrets.json.
+    // Cold inspect initializes runtime, auto-starts receive by default, and writes no plaintext secrets.json.
     let inspect_a = execute(dir_a.path(), "file-transfer.inspect", json!({}))
         .await
         .unwrap();
     let id_a = inspect_a["localDeviceId"].as_str().unwrap().to_string();
-    assert_eq!(inspect_a["receiving"], false);
-    assert_eq!(inspect_a["tailnetListener"], false);
+    assert_eq!(inspect_a["receiving"], true);
+    assert_eq!(inspect_a["tailnetListener"], true);
     assert!(!data_dir_a.join("secrets.json").exists());
 
     // Starting overrides on an already-active root fails explicitly.

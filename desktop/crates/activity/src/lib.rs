@@ -25,7 +25,7 @@ const NAV_ROUTES: [(&str, &str, IconName); 4] = [
     ("notifications", "通知", IconName::Bell),
     ("logs", "日志", IconName::FileText),
     ("activity", "活动", IconName::History),
-    ("diagnostics", "诊断", IconName::Cpu),
+    ("diagnostics", "系统检测", IconName::Cpu),
 ];
 
 /// Stateful UI page component for the `notifications`, `logs`, `activity`, and `diagnostics`
@@ -256,14 +256,14 @@ fn render_unknown_route(
     cmd: &mut Option<(String, Value)>,
 ) {
     let title = if raw_route.is_empty() {
-        "未指定页面路由"
+        "未选择页面"
     } else {
-        "未知页面路由"
+        "未找到该页面"
     };
     let description = if raw_route.is_empty() {
-        "请选择通知、日志、活动或诊断页面。"
+        "请选择通知、日志、活动或系统检测页面。"
     } else {
-        "当前路由不受支持，可切换到以下内置视图。"
+        "当前页面不存在，请切换到以下页面。"
     };
     ui.empty(title)
         .icon(IconName::Info)

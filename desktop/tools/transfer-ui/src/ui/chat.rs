@@ -27,7 +27,7 @@ pub(super) fn show(page: &mut Page, ui: &mut Ui<'_>, show_back: bool) {
     let busy = page.state.meta.busy;
 
     let (header_status, is_live) = if is_archive {
-        ("只读历史记录".to_owned(), false)
+        ("历史记录".to_owned(), false)
     } else if let Some(peer_id) = page.active_target_device_id.as_deref() {
         let online = page
             .state
@@ -190,7 +190,7 @@ pub(super) fn show(page: &mut Page, ui: &mut Ui<'_>, show_back: bool) {
                         .tooltip(if receiving {
                             "暂停本机接收"
                         } else {
-                            "开启本机接收，无需先配置服务器"
+                            "开启后可接收其他设备发来的文件"
                         })
                         .clicked()
                     {
@@ -327,13 +327,13 @@ pub(super) fn show(page: &mut Page, ui: &mut Ui<'_>, show_back: bool) {
                     let (title, desc) = if page.state.legacy.loaded {
                         if page.state.remembered_devices().is_empty() {
                             (
-                                "可先在本机收发准备",
-                                "无需先配置服务器即可开启接收或选择要发送的文件。送达其他设备前，需先添加对方设备。",
+                                "随时可以收发文件",
+                                "可以直接开启接收，或先选好要发送的文件；发送给其他设备前，先添加对方设备即可。",
                             )
                         } else {
                             (
-                                "可先在本机收发准备",
-                                "无需先配置服务器即可开启接收或选择要发送的文件。刷新会话可读取历史消息与同步状态。",
+                                "随时可以收发文件",
+                                "可以直接开启接收或选择文件；点击刷新可查看历史消息与同步状态。",
                             )
                         }
                     } else {
@@ -375,7 +375,7 @@ pub(super) fn show(page: &mut Page, ui: &mut Ui<'_>, show_back: bool) {
                 } else if is_shared && !linked {
                     ui.empty("内容保存在这台设备")
                         .icon(IconName::Link)
-                        .description("无需先配置服务器，可直接开启本机接收或先选择文件。尚未关联其他设备，内容暂存于本机，送达其他设备需先添加或连接设备。")
+                        .description("可以直接开启本机接收或先选择文件。尚未添加其他设备，内容会暂存于本机，添加设备后即可互传。")
                         .children(|ui| {
                             if ui.button("连接我的设备").primary().small().clicked() {
                                 deferred_sheet = Some(SheetKind::Link);
@@ -575,7 +575,7 @@ pub(super) fn show(page: &mut Page, ui: &mut Ui<'_>, show_back: bool) {
                     .ghost()
                     .small()
                     .disabled(busy)
-                    .tooltip("显式保存当前会话草稿")
+                    .tooltip("保存当前草稿")
                     .clicked()
                 {
                     trigger_save_draft = true;

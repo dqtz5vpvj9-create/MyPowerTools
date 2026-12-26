@@ -12,7 +12,7 @@ use crate::models::{CancelOnDisconnectPolicy, ControllerSnapshot, OperationResul
 use crate::platform::{NativeRuntimeController, RuntimeController};
 use crate::redact::redact_with_known_secrets;
 use crate::service::probe_tcp;
-use crate::settings::{ResolvedPaths, collect_known_secrets, explicit_approval_error};
+use crate::settings::{ResolvedPaths, collect_known_secrets};
 use crate::state::{RootState, shared_state, write_heartbeat};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
@@ -390,8 +390,47 @@ async fn probe_http_ok(client: &reqwest::Client, url: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn request_approved(request: &Value) -> bool {
-    request.get("userApproved").and_then(Value::as_bool) == Some(true)
+async fn query_live_state_json(
+    state: &Arc<RootState>,
+    paths: &ResolvedPaths,
+    security: crate::models::RuntimeSecurityState,
+) -> Value {
+    let probe_client = crate::service::create_loopback_client(Duration::from_secs(1)).ok();
+    let tool_url = format!("{CANONICAL_TOOL_BASE_URL}/config");
+    let planner_url = format!("{CANONICAL_PLANNER_BASE_URL}/health");
+    let (tool_online, planner_online, mcp_online) = if let Some(ref client) = probe_client {
+        tokio::join!(
+            probe_http_ok(client, &tool_url),
+            probe_http_ok(client, &planner_url),
+            probe_tcp("127.0.0.1", MCP_SERVER_PORT, Duration::from_secs(1))
+        )
+    } else {
+        (
+            false,
+            false,
+            probe_tcp("127.0.0.1", MCP_SERVER_PORT, Duration::from_secs(1)).await,
+        )
+    };
+    let now = chrono::Utc::now().to_rfc3339();
+    let snapshot = {
+        let mut inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let snap = ControllerSnapshot {
+            pid: std::process::id(),
+            security_safe: security.is_safe,
+            security_detail: security.detail,
+            listeners: security.listeners,
+            owned_processes: security.owned_processes,
+            tool_online,
+            planner_online,
+            mcp_online,
+            runtime_root: paths.runtime_root.to_string_lossy().into_owned(),
+            checked_at: now,
+            restart_exhausted: inner.restart_exhausted(),
+        };
+        inner.controller_snapshot = Some(snap.clone());
+        snap
+    };
+    serde_json::to_value(&snapshot).unwrap_or_else(|_| json!({}))
 }
 
 fn response_envelope(command: &str, data: Option<Value>) -> Value {
@@ -410,7 +449,6 @@ fn response_envelope(command: &str, data: Option<Value>) -> Value {
 }
 
 /// Dispatches a single controller IPC command (`ping`, `state`/`get_state`, `inspect`, `start`, `stop`, `restart`).
-/// Mutating lifecycle commands (`start`, `stop`, `restart`) require explicit `"userApproved": true`.
 pub async fn handle_controller_request(
     request: &Value,
     state: &Arc<RootState>,
@@ -423,14 +461,9 @@ pub async fn handle_controller_request(
     let data: Option<Value> = match command.as_str() {
         "ping" => Some(json!({ "pong": true })),
         "state" | "get_state" => {
-            let inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
-            Some(
-                inner
-                    .controller_snapshot
-                    .as_ref()
-                    .and_then(|snap| serde_json::to_value(snap).ok())
-                    .unwrap_or_else(|| json!({ "idle": true })),
-            )
+            let _gate = state.runtime_gate.lock().await;
+            let security = controller.inspect(&paths);
+            Some(query_live_state_json(state, &paths, security).await)
         }
         "inspect" => {
             let _gate = state.runtime_gate.lock().await;
@@ -444,12 +477,6 @@ pub async fn handle_controller_request(
             }))
         }
         "start" => {
-            if !request_approved(request) {
-                return response_envelope(
-                    &command,
-                    Some(operation_json(&explicit_approval_error("启动豆包本地运行时"))),
-                );
-            }
             let _gate = state.runtime_gate.lock().await;
             state
                 .inner
@@ -463,12 +490,6 @@ pub async fn handle_controller_request(
             Some(operation_json(&result))
         }
         "stop" => {
-            if !request_approved(request) {
-                return response_envelope(
-                    &command,
-                    Some(operation_json(&explicit_approval_error("停止豆包本地运行时"))),
-                );
-            }
             let _gate = state.runtime_gate.lock().await;
             state
                 .inner
@@ -482,12 +503,6 @@ pub async fn handle_controller_request(
             Some(operation_json(&result))
         }
         "restart" => {
-            if !request_approved(request) {
-                return response_envelope(
-                    &command,
-                    Some(operation_json(&explicit_approval_error("重启豆包本地运行时"))),
-                );
-            }
             let _gate = state.runtime_gate.lock().await;
             state
                 .inner
@@ -528,14 +543,9 @@ pub async fn handle_controller_request_arc(
     let data: Option<Value> = match command.as_str() {
         "ping" => Some(json!({ "pong": true })),
         "state" | "get_state" => {
-            let inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
-            Some(
-                inner
-                    .controller_snapshot
-                    .as_ref()
-                    .and_then(|snap| serde_json::to_value(snap).ok())
-                    .unwrap_or_else(|| json!({ "idle": true })),
-            )
+            let _gate = state.runtime_gate.lock().await;
+            let security = inspect_blocking(&controller, &paths).await;
+            Some(query_live_state_json(state, &paths, security).await)
         }
         "inspect" => {
             let _gate = state.runtime_gate.lock().await;
@@ -549,12 +559,6 @@ pub async fn handle_controller_request_arc(
             }))
         }
         "start" => {
-            if !request_approved(request) {
-                return response_envelope(
-                    &command,
-                    Some(operation_json(&explicit_approval_error("启动豆包本地运行时"))),
-                );
-            }
             let _gate = state.runtime_gate.lock().await;
             state
                 .inner
@@ -568,12 +572,6 @@ pub async fn handle_controller_request_arc(
             Some(operation_json(&result))
         }
         "stop" => {
-            if !request_approved(request) {
-                return response_envelope(
-                    &command,
-                    Some(operation_json(&explicit_approval_error("停止豆包本地运行时"))),
-                );
-            }
             let _gate = state.runtime_gate.lock().await;
             state
                 .inner
@@ -587,12 +585,6 @@ pub async fn handle_controller_request_arc(
             Some(operation_json(&result))
         }
         "restart" => {
-            if !request_approved(request) {
-                return response_envelope(
-                    &command,
-                    Some(operation_json(&explicit_approval_error("重启豆包本地运行时"))),
-                );
-            }
             let _gate = state.runtime_gate.lock().await;
             state
                 .inner

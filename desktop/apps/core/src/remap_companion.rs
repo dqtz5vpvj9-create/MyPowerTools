@@ -1,22 +1,16 @@
 //! Supervised companion runner for the unprivileged Windows `mpt-remap.exe` helper.
 //!
-//! Security and lifecycle boundaries:
-//! - Runs only on Windows when the current executable is strictly
-//!   `<LOCALAPPDATA>\Programs\MyPowerTools\mpt-core.exe` and `root` is strictly
-//!   `<LOCALAPPDATA>\MyPowerTools`, with no symlinks or reparse points along either path.
-//! - Launches only the verified regular sibling binary
-//!   `<LOCALAPPDATA>\Programs\MyPowerTools\mpt-remap.exe` via `tokio::process::Command`
-//!   as the ordinary current user with `--data-root <data_root>`, `CREATE_NO_WINDOW`,
-//!   null stdio, and no shell.
-//! - Starts the helper only when both:
-//!   1. The user has opted into `"enabled": true` in
-//!      `<data_root>\state\tools\ime-manager\win-space-shift.json` (matching
-//!      `desktop/apps/remap/src/config.rs` via `mpt_remap::is_win_space_shift_enabled_under`), and
-//!   2. Fixed machine enrollment artifacts exist as verified non-reparse regular files at
-//!      `<ProgramFiles>\MyPowerTools\Maintenance\mpt-maintenance.exe` and
-//!      `<ProgramFiles>\MyPowerTools\Maintenance\enrolled.json` with a valid successful
-//!      enrollment JSON object.
-//! - Never installs scheduled tasks, intercepts input, elevates, or modifies config files.
+//! Lifecycle boundaries:
+//! - Runs on Windows for any valid local installation directory containing `mpt-core.exe`
+//!   and sibling `mpt-remap.exe`, with any valid local `MPT_DATA_ROOT` (installed, portable,
+//!   or custom data root).
+//! - Launches only the verified regular sibling binary `<install_dir>\mpt-remap.exe` via
+//!   `tokio::process::Command` as the ordinary current user with `--data-root <data_root>`,
+//!   `CREATE_NO_WINDOW`, null stdio, and no shell.
+//! - Starts the helper whenever the user has opted into `"enabled": true` in
+//!   `<data_root>\state\tools\ime-manager\win-space-shift.json` (matching
+//!   `desktop/apps/remap/src/config.rs` via `mpt_remap::is_win_space_shift_enabled_under`).
+//! - Never installs scheduled tasks, elevates, or modifies config files.
 //! - Caches file mtime/size metadata so idle ticks perform no file content reads.
 
 use std::path::PathBuf;
@@ -40,32 +34,29 @@ pub(crate) async fn supervise(root: PathBuf, cancel: CancellationToken) {
 mod inner {
     use std::fs::{self, Metadata};
     use std::future::Future;
-    use std::io::{self, Read};
+    use std::io;
+    #[cfg(test)]
+    use std::io::Read;
     use std::path::{Component, Path, PathBuf};
     use std::pin::Pin;
     use std::time::{Duration, SystemTime};
 
+    #[cfg(test)]
     use serde_json::Value;
     use tokio::time::Instant;
     use tokio_util::sync::CancellationToken;
 
     pub(super) const CORE_EXE_NAME: &str = "mpt-core.exe";
     pub(super) const HELPER_EXE_NAME: &str = "mpt-remap.exe";
-    pub(super) const MAINTENANCE_EXE_NAME: &str = "mpt-maintenance.exe";
-    pub(super) const ENROLLED_JSON_NAME: &str = "enrolled.json";
-    pub(super) const PROGRAMS_DIR_NAME: &str = "Programs";
-    pub(super) const PRODUCT_DIR_NAME: &str = "MyPowerTools";
-    pub(super) const MAINTENANCE_DIR_NAME: &str = "Maintenance";
     pub(super) const CONFIG_REL_SEGMENTS: &[&str] =
         &["state", "tools", "ime-manager", "win-space-shift.json"];
     pub(super) const MAX_CONFIG_BYTES: u64 = 64 * 1024;
-    pub(super) const MAX_ENROLLED_BYTES: u64 = 64 * 1024;
 
     #[cfg(windows)]
     pub(super) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     #[cfg(windows)]
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
-    #[cfg(windows)]
+    #[cfg(all(windows, test))]
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
     pub(super) const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(1);
@@ -105,47 +96,28 @@ mod inner {
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub(super) struct CompanionLayout {
-        pub(super) local_app_data: PathBuf,
-        pub(super) program_files: PathBuf,
         pub(super) install_dir: PathBuf,
         pub(super) core_exe: PathBuf,
         pub(super) helper_exe: PathBuf,
         pub(super) data_root: PathBuf,
         pub(super) config_path: PathBuf,
-        pub(super) maintenance_dir: PathBuf,
-        pub(super) maintenance_exe: PathBuf,
-        pub(super) enrolled_json: PathBuf,
     }
 
     impl CompanionLayout {
-        pub(super) fn from_base_dirs(local_app_data: PathBuf, program_files: PathBuf) -> Self {
-            let install_dir = local_app_data
-                .join(PROGRAMS_DIR_NAME)
-                .join(PRODUCT_DIR_NAME);
+        pub(super) fn from_install_and_data(install_dir: PathBuf, data_root: PathBuf) -> Self {
             let core_exe = install_dir.join(CORE_EXE_NAME);
             let helper_exe = install_dir.join(HELPER_EXE_NAME);
-            let data_root = local_app_data.join(PRODUCT_DIR_NAME);
             let mut config_path = data_root.clone();
             for segment in CONFIG_REL_SEGMENTS {
                 config_path.push(segment);
             }
-            let maintenance_dir = program_files
-                .join(PRODUCT_DIR_NAME)
-                .join(MAINTENANCE_DIR_NAME);
-            let maintenance_exe = maintenance_dir.join(MAINTENANCE_EXE_NAME);
-            let enrolled_json = maintenance_dir.join(ENROLLED_JSON_NAME);
 
             Self {
-                local_app_data,
-                program_files,
                 install_dir,
                 core_exe,
                 helper_exe,
                 data_root,
                 config_path,
-                maintenance_dir,
-                maintenance_exe,
-                enrolled_json,
             }
         }
     }
@@ -153,7 +125,6 @@ mod inner {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub(super) enum StopReason {
         ToggleDisabled,
-        NotEnrolled,
         HelperUnavailable,
     }
 
@@ -233,7 +204,7 @@ mod inner {
             check_above_roots: bool,
             read_toggle: impl FnOnce(&Path, &Path) -> bool,
         ) -> bool {
-            if !is_valid_dir(&layout.local_app_data, &layout.data_root, check_above_roots) {
+            if !is_valid_dir(&layout.data_root, &layout.data_root, check_above_roots) {
                 self.clear();
                 return false;
             }
@@ -265,86 +236,13 @@ mod inner {
         }
     }
 
-    #[derive(Debug, Default)]
-    struct EnrollmentCache {
-        last_exe_stamp: Option<FileStamp>,
-        last_json_stamp: Option<FileStamp>,
-        last_valid: Option<bool>,
-    }
-
-    impl EnrollmentCache {
-        fn clear(&mut self) {
-            self.last_exe_stamp = None;
-            self.last_json_stamp = None;
-            self.last_valid = None;
-        }
-
-        fn is_enrolled(
-            &mut self,
-            layout: &CompanionLayout,
-            check_above_roots: bool,
-            read_enrolled: impl FnOnce(&Path) -> bool,
-        ) -> bool {
-            if !is_valid_dir(
-                &layout.program_files,
-                &layout.maintenance_dir,
-                check_above_roots,
-            ) {
-                self.clear();
-                return false;
-            }
-            let Some(exe_meta) = inspect_regular_file(
-                &layout.program_files,
-                &layout.maintenance_exe,
-                check_above_roots,
-                1,
-                u64::MAX,
-            ) else {
-                self.clear();
-                return false;
-            };
-            let Some(json_meta) = inspect_regular_file(
-                &layout.program_files,
-                &layout.enrolled_json,
-                check_above_roots,
-                1,
-                MAX_ENROLLED_BYTES,
-            ) else {
-                self.clear();
-                return false;
-            };
-            let exe_stamp = FileStamp::from_metadata(&exe_meta);
-            let json_stamp = FileStamp::from_metadata(&json_meta);
-            if exe_stamp.modified.is_some()
-                && json_stamp.modified.is_some()
-                && self.last_exe_stamp == Some(exe_stamp)
-                && self.last_json_stamp == Some(json_stamp)
-                && let Some(cached) = self.last_valid
-            {
-                return cached;
-            }
-            let valid = read_enrolled(&layout.enrolled_json);
-            if exe_stamp.modified.is_some() && json_stamp.modified.is_some() {
-                self.last_exe_stamp = Some(exe_stamp);
-                self.last_json_stamp = Some(json_stamp);
-                self.last_valid = Some(valid);
-            } else {
-                self.clear();
-            }
-            valid
-        }
-    }
-
     #[derive(Debug)]
     pub(super) struct CompanionEvaluator {
         layout: CompanionLayout,
         check_above_roots: bool,
         config_cache: ConfigCache,
-        enrollment_cache: EnrollmentCache,
         #[cfg(test)]
         pub(super) toggle_reads: u64,
-        #[cfg(test)]
-        pub(super) enrollment_reads: u64,
     }
 
     impl CompanionEvaluator {
@@ -353,24 +251,21 @@ mod inner {
                 layout,
                 check_above_roots,
                 config_cache: ConfigCache::default(),
-                enrollment_cache: EnrollmentCache::default(),
                 #[cfg(test)]
                 toggle_reads: 0,
-                #[cfg(test)]
-                enrollment_reads: 0,
             }
         }
 
         pub(super) fn verify_core_exe(&self) -> bool {
             if !is_valid_dir(
-                &self.layout.local_app_data,
+                &self.layout.install_dir,
                 &self.layout.install_dir,
                 self.check_above_roots,
             ) {
                 return false;
             }
             inspect_regular_file(
-                &self.layout.local_app_data,
+                &self.layout.install_dir,
                 &self.layout.core_exe,
                 self.check_above_roots,
                 1,
@@ -381,13 +276,12 @@ mod inner {
 
         #[cfg(windows)]
         pub(super) fn evaluate(&mut self) -> CompanionDecision {
-            self.evaluate_with(read_toggle_enabled_windows, read_enrollment_valid)
+            self.evaluate_with(read_toggle_enabled_windows)
         }
 
         pub(super) fn evaluate_with(
             &mut self,
             mut read_toggle: impl FnMut(&Path, &Path) -> bool,
-            mut read_enrolled: impl FnMut(&Path) -> bool,
         ) -> CompanionDecision {
             let toggle_enabled = self.config_cache.is_enabled(
                 &self.layout,
@@ -404,27 +298,12 @@ mod inner {
                 return CompanionDecision::Stop(StopReason::ToggleDisabled);
             }
 
-            let enrolled = self.enrollment_cache.is_enrolled(
-                &self.layout,
-                self.check_above_roots,
-                |enrolled_json| {
-                    #[cfg(test)]
-                    {
-                        self.enrollment_reads += 1;
-                    }
-                    read_enrolled(enrolled_json)
-                },
-            );
-            if !enrolled {
-                return CompanionDecision::Stop(StopReason::NotEnrolled);
-            }
-
             if !is_valid_dir(
-                &self.layout.local_app_data,
+                &self.layout.install_dir,
                 &self.layout.install_dir,
                 self.check_above_roots,
             ) || inspect_regular_file(
-                &self.layout.local_app_data,
+                &self.layout.install_dir,
                 &self.layout.helper_exe,
                 self.check_above_roots,
                 1,
@@ -442,36 +321,30 @@ mod inner {
         }
     }
 
-    /// Validates that `current_exe` is strictly `<LOCALAPPDATA>\Programs\MyPowerTools\mpt-core.exe`
-    /// and `requested_root` is strictly `<LOCALAPPDATA>\MyPowerTools`, rejecting UNC paths,
-    /// device paths, relative paths, traversal segments, trailing spaces/dots, and control chars.
+    /// Validates that `current_exe` is a local absolute path ending in `mpt-core.exe`
+    /// and `requested_root` is a valid local absolute directory, supporting standard,
+    /// portable, and custom `MPT_DATA_ROOT` installations while rejecting UNC paths,
+    /// device paths, relative paths, traversal segments, and control characters.
     pub(super) fn validate_windows_invocation(
-        local_app_data: &str,
-        program_files: &str,
         current_exe: &str,
         requested_root: &str,
     ) -> Option<CompanionLayout> {
-        let norm_local = normalize_windows_abs_path(local_app_data, true)?;
-        let norm_program_files = normalize_windows_abs_path(program_files, true)?;
         let norm_exe = normalize_windows_abs_path(current_exe, false)?;
         let norm_root = normalize_windows_abs_path(requested_root, true)?;
 
-        let expected_exe = join_windows_path(
-            &norm_local,
-            &[PROGRAMS_DIR_NAME, PRODUCT_DIR_NAME, CORE_EXE_NAME],
-        );
-        let expected_root = join_windows_path(&norm_local, &[PRODUCT_DIR_NAME]);
-
-        if !windows_paths_equal(&norm_exe, &expected_exe) {
+        let (install_dir, file_name) = norm_exe.rsplit_once('\\')?;
+        if !file_name.eq_ignore_ascii_case(CORE_EXE_NAME) || install_dir.len() < 2 {
             return None;
         }
-        if !windows_paths_equal(&norm_root, &expected_root) {
-            return None;
-        }
+        let install_dir = if install_dir.len() == 2 && install_dir.ends_with(':') {
+            format!("{install_dir}\\")
+        } else {
+            install_dir.to_owned()
+        };
 
-        Some(CompanionLayout::from_base_dirs(
-            PathBuf::from(norm_local),
-            PathBuf::from(norm_program_files),
+        Some(CompanionLayout::from_install_and_data(
+            PathBuf::from(install_dir),
+            PathBuf::from(norm_root),
         ))
     }
 
@@ -513,19 +386,6 @@ mod inner {
             }
         }
         Some(normalized)
-    }
-
-    fn join_windows_path(base: &str, segments: &[&str]) -> String {
-        let mut out = String::from(base);
-        for segment in segments {
-            out.push('\\');
-            out.push_str(segment);
-        }
-        out
-    }
-
-    fn windows_paths_equal(left: &str, right: &str) -> bool {
-        left.to_lowercase() == right.to_lowercase()
     }
 
     fn metadata_is_reparse_point(meta: &Metadata) -> bool {
@@ -699,54 +559,7 @@ mod inner {
         }
     }
 
-    pub(super) fn read_enrollment_valid(enrolled_json: &Path) -> bool {
-        let Some(raw) = read_bounded_regular_file(enrolled_json, MAX_ENROLLED_BYTES) else {
-            return false;
-        };
-        parse_enrollment_json(&raw)
-    }
-
-    pub(super) fn parse_enrollment_json(raw: &str) -> bool {
-        let trimmed = raw.strip_prefix('\u{feff}').unwrap_or(raw);
-        let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed) else {
-            return false;
-        };
-        if map.is_empty() {
-            return false;
-        }
-        for key in ["enrolled", "ok", "success"] {
-            if let Some(value) = map.get(key)
-                && !matches!(value, Value::Bool(true))
-            {
-                return false;
-            }
-        }
-        if let Some(status) = map.get("status") {
-            let Some(text) = status.as_str() else {
-                return false;
-            };
-            let normalized = text.trim().to_ascii_lowercase();
-            if !matches!(
-                normalized.as_str(),
-                "enrolled"
-                    | "ok"
-                    | "succeeded"
-                    | "success"
-                    | "complete"
-                    | "completed"
-                    | "installed"
-                    | "ready"
-                    | "active"
-                    | "enabled"
-                    | "verified"
-                    | "healthy"
-            ) {
-                return false;
-            }
-        }
-        true
-    }
-
+    #[cfg(test)]
     fn read_bounded_regular_file(path: &Path, max_bytes: u64) -> Option<String> {
         let meta = fs::symlink_metadata(path).ok()?;
         if !matches_leaf(&meta, ExpectedLeaf::File) || meta.len() == 0 || meta.len() > max_bytes {
@@ -1037,18 +850,6 @@ mod windows_entry {
         if cancel.is_cancelled() {
             return;
         }
-        let Some(local_app_data) =
-            std::env::var_os("LOCALAPPDATA").and_then(|v| v.into_string().ok())
-        else {
-            tracing::debug!("skipping mpt-remap companion: LOCALAPPDATA unavailable");
-            return;
-        };
-        let Some(program_files) =
-            std::env::var_os("ProgramFiles").and_then(|v| v.into_string().ok())
-        else {
-            tracing::debug!("skipping mpt-remap companion: ProgramFiles unavailable");
-            return;
-        };
         let Ok(current_exe) = std::env::current_exe() else {
             tracing::debug!("skipping mpt-remap companion: current_exe unavailable");
             return;
@@ -1061,16 +862,14 @@ mod windows_entry {
             tracing::debug!("skipping mpt-remap companion: data root is not UTF-8");
             return;
         };
-        let Some(layout) =
-            validate_windows_invocation(&local_app_data, &program_files, current_exe_str, root_str)
-        else {
+        let Some(layout) = validate_windows_invocation(current_exe_str, root_str) else {
             tracing::debug!(
-                "skipping mpt-remap companion: executable or data root does not match installed layout"
+                "skipping mpt-remap companion: executable or data root path is invalid"
             );
             return;
         };
 
-        let evaluator = CompanionEvaluator::new(layout, true);
+        let evaluator = CompanionEvaluator::new(layout, false);
         let verified =
             tokio::task::spawn_blocking(move || evaluator.verify_core_exe().then_some(evaluator))
                 .await;
@@ -1115,9 +914,8 @@ mod tests {
 
     use super::inner::{
         BoxFuture, CompanionDecision, CompanionEvaluator, CompanionLayout, HelperLauncher,
-        MAX_CONFIG_BYTES, MAX_ENROLLED_BYTES, ManagedChild, StopReason, SupervisorConfig,
-        parse_enabled_json, parse_enrollment_json, read_enabled_file_local, read_enrollment_valid,
-        supervise_with, validate_windows_invocation,
+        MAX_CONFIG_BYTES, ManagedChild, StopReason, SupervisorConfig, parse_enabled_json,
+        read_enabled_file_local, supervise_with, validate_windows_invocation,
     };
 
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1231,9 +1029,9 @@ mod tests {
 
     fn setup_mock_layout() -> (tempfile::TempDir, CompanionLayout) {
         let dir = tempfile::tempdir().expect("tempdir");
-        let local = dir.path().join("LocalAppData");
-        let pf = dir.path().join("ProgramFiles");
-        let layout = CompanionLayout::from_base_dirs(local, pf);
+        let install_dir = dir.path().join("PortableInstall");
+        let data_root = dir.path().join("CustomDataRoot");
+        let layout = CompanionLayout::from_install_and_data(install_dir, data_root);
         fs::create_dir_all(&layout.install_dir).expect("create install dir");
         fs::create_dir_all(&layout.data_root).expect("create data root");
         fs::write(&layout.core_exe, b"mock-core").expect("write core exe");
@@ -1245,12 +1043,6 @@ mod tests {
         fs::create_dir_all(layout.config_path.parent().expect("config parent"))
             .expect("create config parent");
         fs::write(&layout.config_path, body).expect("write toggle");
-    }
-
-    fn write_enrollment(layout: &CompanionLayout, enrolled_body: &str) {
-        fs::create_dir_all(&layout.maintenance_dir).expect("create maintenance dir");
-        fs::write(&layout.maintenance_exe, b"mock-maintenance").expect("write maintenance exe");
-        fs::write(&layout.enrolled_json, enrolled_body).expect("write enrolled json");
     }
 
     fn read_toggle_for_test(_data_root: &Path, config_path: &Path) -> bool {
@@ -1290,7 +1082,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn remap_requires_enabled_toggle_and_enrollment() {
+    async fn remap_requires_enabled_toggle_and_works_without_enrollment() {
         let (_tmp, layout) = setup_mock_layout();
         let evaluator = Arc::new(Mutex::new(CompanionEvaluator::new(layout.clone(), false)));
         let observed_toggle_off = Arc::new(Notify::new());
@@ -1319,7 +1111,7 @@ mod tests {
                     let decision = eval
                         .lock()
                         .expect("eval lock")
-                        .evaluate_with(read_toggle_for_test, read_enrollment_valid);
+                        .evaluate_with(read_toggle_for_test);
                     if matches!(
                         decision,
                         CompanionDecision::Stop(StopReason::ToggleDisabled)
@@ -1335,38 +1127,16 @@ mod tests {
             cancel.clone(),
         ));
 
-        // Missing config and missing enrollment -> never spawns.
+        // Missing config -> never spawns.
         assert_no_event(&mut events_rx, Duration::from_millis(40)).await;
 
-        // Enabled toggle without enrollment -> never spawns.
-        write_toggle(&layout, r#"{"enabled":true}"#);
-        assert_no_event(&mut events_rx, Duration::from_millis(40)).await;
-
-        // Only mpt-maintenance.exe (missing enrolled.json) -> never spawns.
-        fs::create_dir_all(&layout.maintenance_dir).expect("create maintenance dir");
-        fs::write(&layout.maintenance_exe, b"mock-maintenance").expect("write maintenance exe");
-        assert_no_event(&mut events_rx, Duration::from_millis(40)).await;
-
-        // Only enrolled.json (missing mpt-maintenance.exe) -> never spawns.
-        fs::remove_file(&layout.maintenance_exe).expect("remove maintenance exe");
-        fs::write(&layout.enrolled_json, r#"{"enrolled":true}"#).expect("write enrolled json");
-        assert_no_event(&mut events_rx, Duration::from_millis(40)).await;
-
-        // Both files present, but enrollment JSON reports failure -> never spawns.
-        fs::write(&layout.maintenance_exe, b"mock-maintenance").expect("restore maintenance exe");
-        fs::write(&layout.enrolled_json, r#"{"enrolled":false}"#).expect("write failed enrollment");
-        assert_no_event(&mut events_rx, Duration::from_millis(40)).await;
-        fs::write(&layout.enrolled_json, r#"{"status":"failed"}"#).expect("write status failed");
-        assert_no_event(&mut events_rx, Duration::from_millis(40)).await;
-
-        // Valid enrollment, but toggle disabled or wrong JSON type -> never spawns.
-        fs::write(&layout.enrolled_json, r#"{"enrolled":true}"#).expect("write valid enrollment");
+        // Toggle disabled or wrong JSON type -> never spawns.
         write_toggle(&layout, r#"{"enabled":false}"#);
         assert_no_event(&mut events_rx, Duration::from_millis(40)).await;
         write_toggle(&layout, r#"{"enabled":"true"}"#);
         assert_no_event(&mut events_rx, Duration::from_millis(40)).await;
 
-        // Both enabled toggle and valid enrollment -> spawns once with exact paths.
+        // Enabled toggle -> spawns once with exact portable/custom paths (no enrollment required).
         write_toggle(&layout, r#"{"enabled":true}"#);
         assert_eq!(
             next_event(&mut events_rx).await,
@@ -1378,35 +1148,13 @@ mod tests {
         );
         assert_no_event(&mut events_rx, Duration::from_millis(40)).await;
 
-        // Removing enrolled.json while running stops the helper via kill.
-        fs::remove_file(&layout.enrolled_json).expect("remove enrolled json");
-        assert_eq!(
-            next_event(&mut events_rx).await,
-            MockEvent::Killed { id: 1 }
-        );
-
-        // Restoring enrolled.json restarts the helper.
-        fs::write(
-            &layout.enrolled_json,
-            r#"{"enrolled":true,"schemaVersion":1}"#,
-        )
-        .expect("restore enrolled json");
-        assert_eq!(
-            next_event(&mut events_rx).await,
-            MockEvent::Spawned {
-                id: 2,
-                helper_exe: layout.helper_exe.clone(),
-                data_root: layout.data_root.clone(),
-            }
-        );
-
         // Disabling toggle stops gracefully when the child exits within grace_timeout.
         notify_arm.store(true, std::sync::atomic::Ordering::Release);
         write_toggle(&layout, r#"{"enabled":false}"#);
         tokio::time::timeout(Duration::from_secs(2), observed_toggle_off.notified())
             .await
             .expect("supervisor observed toggle disabled");
-        let _ = controls.lock().expect("controls lock")[1]
+        let _ = controls.lock().expect("controls lock")[0]
             .exit_tx
             .send(Some(Some(0)));
         assert_no_event(&mut events_rx, Duration::from_millis(50)).await;
@@ -1416,7 +1164,7 @@ mod tests {
         assert_eq!(
             next_event(&mut events_rx).await,
             MockEvent::Spawned {
-                id: 3,
+                id: 2,
                 helper_exe: layout.helper_exe.clone(),
                 data_root: layout.data_root.clone(),
             }
@@ -1426,7 +1174,7 @@ mod tests {
         cancel.cancel();
         assert_eq!(
             next_event(&mut events_rx).await,
-            MockEvent::Killed { id: 3 }
+            MockEvent::Killed { id: 2 }
         );
         tokio::time::timeout(Duration::from_secs(2), task)
             .await
@@ -1435,97 +1183,86 @@ mod tests {
     }
 
     #[test]
-    fn validates_windows_paths_and_rejects_unknown_or_traversal_paths() {
-        let local = r"C:\Users\Alice\AppData\Local";
-        let pf = r"C:\Program Files";
+    fn validates_windows_paths_for_installed_portable_and_custom_roots() {
         let core = r"C:\Users\Alice\AppData\Local\Programs\MyPowerTools\mpt-core.exe";
         let root = r"C:\Users\Alice\AppData\Local\MyPowerTools";
 
-        let layout =
-            validate_windows_invocation(local, pf, core, root).expect("exact installed layout");
+        let layout = validate_windows_invocation(core, root).expect("standard installed layout");
         assert_eq!(
             layout.helper_exe,
             PathBuf::from(r"C:\Users\Alice\AppData\Local\Programs\MyPowerTools\mpt-remap.exe")
         );
+        assert_eq!(layout.data_root, PathBuf::from(root));
+
+        // Accepts portable installs, dev builds, and custom MPT_DATA_ROOT directories.
+        let portable = validate_windows_invocation(
+            r"D:\Portable\MyPowerTools\mpt-core.exe",
+            r"D:\Portable\Data",
+        )
+        .expect("portable layout");
         assert_eq!(
-            layout.maintenance_exe,
-            PathBuf::from(r"C:\Program Files\MyPowerTools\Maintenance\mpt-maintenance.exe")
+            portable.helper_exe,
+            PathBuf::from(r"D:\Portable\MyPowerTools\mpt-remap.exe")
         );
+        assert_eq!(portable.data_root, PathBuf::from(r"D:\Portable\Data"));
+
+        let dev = validate_windows_invocation(
+            r"D:\mpt2\target\debug\mpt-core.exe",
+            r"C:\Users\Alice\AppData\Local\MyPowerTools-Dev",
+        )
+        .expect("dev layout");
         assert_eq!(
-            layout.enrolled_json,
-            PathBuf::from(r"C:\Program Files\MyPowerTools\Maintenance\enrolled.json")
+            dev.helper_exe,
+            PathBuf::from(r"D:\mpt2\target\debug\mpt-remap.exe")
         );
 
         // Accepts case folding, forward slashes, and extended-length \\?\ prefix.
         assert!(
             validate_windows_invocation(
-                r"c:/users/alice/appdata/local/",
-                r"c:/program files/",
                 r"\\?\C:\USERS\ALICE\APPDATA\LOCAL\PROGRAMS\MYPOWERTOOLS\MPT-CORE.EXE",
-                r"C:\users\alice\appdata\local\mypowertools\",
+                r"C:/users/alice/appdata/local/mypowertools/",
             )
             .is_some()
         );
 
-        // Rejects wrong executables, dev/temp paths, non-standard roots, UNC, traversal, etc.
+        // Rejects wrong executables, UNC, device paths, traversal, relative paths, control chars.
         let bad_cases = [
             (
-                local,
-                pf,
                 r"C:\Users\Alice\AppData\Local\Programs\MyPowerTools\MyPowerTools.Runner.exe",
                 root,
             ),
-            (local, pf, r"C:\Other\mpt-core.exe", root),
-            (local, pf, r"D:\mpt2\target\debug\mpt-core.exe", root),
+            (&format!(r"{core}\"), root),
             (
-                local,
-                pf,
-                core,
-                r"C:\Users\Alice\AppData\Local\MyPowerTools-Dev",
-            ),
-            (local, pf, core, r"D:\custom-data"),
-            (local, pf, &format!(r"{core}\"), root),
-            (
-                r"\\server\share\Local",
-                pf,
                 r"\\server\share\Local\Programs\MyPowerTools\mpt-core.exe",
                 r"\\server\share\Local\MyPowerTools",
             ),
-            (local, pf, r"\\?\UNC\server\share\mpt-core.exe", root),
-            (local, pf, r"\\.\C:\mpt-core.exe", root),
+            (r"\\?\UNC\server\share\mpt-core.exe", root),
+            (r"\\.\C:\mpt-core.exe", root),
             (
-                local,
-                pf,
                 r"C:\Users\Alice\AppData\Local\Programs\..\Programs\MyPowerTools\mpt-core.exe",
                 root,
             ),
             (
-                local,
-                pf,
                 r"C:\Users\Alice\AppData\Local\Programs\.\MyPowerTools\mpt-core.exe",
                 root,
             ),
             (
-                local,
-                pf,
                 r"C:\Users\Alice\AppData\Local\\Programs\MyPowerTools\mpt-core.exe",
                 root,
             ),
-            (local, pf, r"mpt-core.exe", root),
-            ("", pf, core, root),
-            (local, "", core, root),
-            (local, pf, &format!("{core}\0"), root),
+            (r"mpt-core.exe", root),
+            ("", root),
+            (core, ""),
+            (&format!("{core}\0"), root),
             (
-                local,
-                pf,
                 r"C:\Users\Alice\AppData\Local\Programs\MyPowerTools\mpt-core.exe.",
                 root,
             ),
         ];
-        for (l, p, e, r) in bad_cases {
+        for (e, r) in bad_cases {
             assert!(
-                validate_windows_invocation(l, p, e, r).is_none(),
-                "expected rejection for ({l:?}, {p:?}, {e:?}, {r:?})"
+                validate_windows_invocation(e, r).is_none(),
+                "expected rejection for ({e:?}, {r:?})"
             );
         }
     }
@@ -1534,14 +1271,13 @@ mod tests {
     fn mtime_cache_avoids_idle_content_reads_and_invalidates_on_change() {
         let (_tmp, layout) = setup_mock_layout();
         write_toggle(&layout, r#"{"enabled":true}"#);
-        write_enrollment(&layout, r#"{"enrolled":true}"#);
 
         let mut evaluator = CompanionEvaluator::new(layout.clone(), false);
         assert!(evaluator.verify_core_exe());
 
         for _ in 0..5 {
             assert_eq!(
-                evaluator.evaluate_with(read_toggle_for_test, read_enrollment_valid),
+                evaluator.evaluate_with(read_toggle_for_test),
                 CompanionDecision::Run {
                     helper_exe: layout.helper_exe.clone(),
                     data_root: layout.data_root.clone(),
@@ -1549,47 +1285,35 @@ mod tests {
             );
         }
         assert_eq!(evaluator.toggle_reads, 1);
-        assert_eq!(evaluator.enrollment_reads, 1);
 
-        // Changing toggle length/content invalidates only toggle cache.
+        // Changing toggle length/content invalidates toggle cache.
         write_toggle(&layout, r#"{"enabled":false}"#);
         assert_eq!(
-            evaluator.evaluate_with(read_toggle_for_test, read_enrollment_valid),
+            evaluator.evaluate_with(read_toggle_for_test),
             CompanionDecision::Stop(StopReason::ToggleDisabled)
         );
         assert_eq!(evaluator.toggle_reads, 2);
-        assert_eq!(evaluator.enrollment_reads, 1);
 
-        // Re-enabling re-reads toggle but keeps valid cached enrollment.
+        // Re-enabling re-reads toggle.
         write_toggle(&layout, r#"{"enabled":true}"#);
         assert_eq!(
-            evaluator.evaluate_with(read_toggle_for_test, read_enrollment_valid),
+            evaluator.evaluate_with(read_toggle_for_test),
             CompanionDecision::Run {
                 helper_exe: layout.helper_exe.clone(),
                 data_root: layout.data_root.clone(),
             }
         );
         assert_eq!(evaluator.toggle_reads, 3);
-        assert_eq!(evaluator.enrollment_reads, 1);
-
-        // Changing enrolled.json invalidates enrollment cache.
-        fs::write(&layout.enrolled_json, r#"{"enrolled":false}"#).expect("update enrolled json");
-        assert_eq!(
-            evaluator.evaluate_with(read_toggle_for_test, read_enrollment_valid),
-            CompanionDecision::Stop(StopReason::NotEnrolled)
-        );
-        assert_eq!(evaluator.toggle_reads, 3);
-        assert_eq!(evaluator.enrollment_reads, 2);
 
         // Deleting config clears cache without content reads.
         fs::remove_file(&layout.config_path).expect("remove config");
         assert_eq!(
-            evaluator.evaluate_with(read_toggle_for_test, read_enrollment_valid),
+            evaluator.evaluate_with(read_toggle_for_test),
             CompanionDecision::Stop(StopReason::ToggleDisabled)
         );
         assert_eq!(evaluator.toggle_reads, 3);
 
-        // Verify strict JSON parsing helpers match config.rs and enrollment contracts.
+        // Verify strict JSON parsing helpers match config.rs contract.
         assert!(parse_enabled_json(r#"{"enabled":true}"#));
         assert!(parse_enabled_json(
             "\u{feff}{\"schemaVersion\":1,\"enabled\":true}"
@@ -1599,46 +1323,23 @@ mod tests {
         assert!(!parse_enabled_json(r#"{"enabled":1}"#));
         assert!(!parse_enabled_json(r#"{}"#));
         assert!(!parse_enabled_json("not-json"));
-
-        assert!(parse_enrollment_json(r#"{"enrolled":true}"#));
-        assert!(parse_enrollment_json(
-            r#"{"status":"enrolled","version":1}"#
-        ));
-        assert!(parse_enrollment_json(r#"{"ok":true}"#));
-        assert!(parse_enrollment_json("\u{feff}{\"success\":true}"));
-        assert!(!parse_enrollment_json(r#"{}"#));
-        assert!(!parse_enrollment_json(r#"{"enrolled":false}"#));
-        assert!(!parse_enrollment_json(r#"{"ok":false}"#));
-        assert!(!parse_enrollment_json(r#"{"success":false}"#));
-        assert!(!parse_enrollment_json(r#"{"status":"failed"}"#));
-        assert!(!parse_enrollment_json(r#"{"status":"pending"}"#));
-        assert!(!parse_enrollment_json("[]"));
-        assert!(!parse_enrollment_json("not-json"));
     }
 
     #[test]
     fn rejects_directories_empty_files_oversized_files_and_symlinks() {
         let (_tmp, layout) = setup_mock_layout();
         write_toggle(&layout, r#"{"enabled":true}"#);
-        write_enrollment(&layout, r#"{"enrolled":true}"#);
 
-        // Empty helper or maintenance executable fails closed.
+        // Empty helper executable fails closed.
         fs::write(&layout.helper_exe, b"").expect("empty helper");
         let mut eval = CompanionEvaluator::new(layout.clone(), false);
         assert_eq!(
-            eval.evaluate_with(read_toggle_for_test, read_enrollment_valid),
+            eval.evaluate_with(read_toggle_for_test),
             CompanionDecision::Stop(StopReason::HelperUnavailable)
         );
         fs::write(&layout.helper_exe, b"mock-remap").expect("restore helper");
 
-        fs::write(&layout.maintenance_exe, b"").expect("empty maintenance");
-        assert_eq!(
-            eval.evaluate_with(read_toggle_for_test, read_enrollment_valid),
-            CompanionDecision::Stop(StopReason::NotEnrolled)
-        );
-        fs::write(&layout.maintenance_exe, b"mock-maintenance").expect("restore maintenance");
-
-        // Oversized config and enrolled.json fail closed.
+        // Oversized config fails closed.
         let big_cfg = format!(
             "{{\"enabled\":true,\"pad\":\"{}\"}}",
             "a".repeat(MAX_CONFIG_BYTES as usize)
@@ -1646,38 +1347,15 @@ mod tests {
         write_toggle(&layout, &big_cfg);
         assert!(!read_enabled_file_local(&layout.config_path));
         assert_eq!(
-            eval.evaluate_with(read_toggle_for_test, read_enrollment_valid),
+            eval.evaluate_with(read_toggle_for_test),
             CompanionDecision::Stop(StopReason::ToggleDisabled)
         );
         write_toggle(&layout, r#"{"enabled":true}"#);
 
-        let big_enrolled = format!(
-            "{{\"enrolled\":true,\"pad\":\"{}\"}}",
-            "a".repeat(MAX_ENROLLED_BYTES as usize)
-        );
-        fs::write(&layout.enrolled_json, big_enrolled).expect("oversized enrolled");
-        assert_eq!(
-            eval.evaluate_with(read_toggle_for_test, read_enrollment_valid),
-            CompanionDecision::Stop(StopReason::NotEnrolled)
-        );
-        fs::write(&layout.enrolled_json, r#"{"enrolled":true}"#).expect("restore enrolled");
-
-        // Directories substituted for required files fail closed.
-        fs::remove_file(&layout.enrolled_json).expect("remove enrolled file");
-        fs::create_dir(&layout.enrolled_json).expect("dir as enrolled.json");
-        assert_eq!(
-            eval.evaluate_with(read_toggle_for_test, read_enrollment_valid),
-            CompanionDecision::Stop(StopReason::NotEnrolled)
-        );
-        fs::remove_dir(&layout.enrolled_json).expect("remove enrolled dir");
-        fs::write(&layout.enrolled_json, r#"{"enrolled":true}"#).expect("restore enrolled");
-
-        // Symlink checks across config, config parent dir, enrollment, helper, and core exe.
+        // Symlink checks across config, config parent dir, helper, and core exe.
         let outside = tempfile::tempdir().expect("outside tempdir");
         let real_cfg = outside.path().join("win-space-shift.json");
         fs::write(&real_cfg, r#"{"enabled":true}"#).expect("write outside cfg");
-        let real_enrolled = outside.path().join("enrolled.json");
-        fs::write(&real_enrolled, r#"{"enrolled":true}"#).expect("write outside enrolled");
         let real_bin = outside.path().join("bin.exe");
         fs::write(&real_bin, b"outside-bin").expect("write outside bin");
 
@@ -1706,7 +1384,7 @@ mod tests {
         fs::remove_file(&layout.config_path).expect("remove cfg");
         if try_symlink_file(&real_cfg, &layout.config_path) {
             assert_eq!(
-                eval.evaluate_with(read_toggle_for_test, read_enrollment_valid),
+                eval.evaluate_with(read_toggle_for_test),
                 CompanionDecision::Stop(StopReason::ToggleDisabled)
             );
             fs::remove_file(&layout.config_path).expect("remove cfg symlink");
@@ -1717,27 +1395,17 @@ mod tests {
         fs::remove_dir_all(cfg_dir).expect("remove cfg dir");
         if try_symlink_dir(outside.path(), cfg_dir) {
             assert_eq!(
-                eval.evaluate_with(read_toggle_for_test, read_enrollment_valid),
+                eval.evaluate_with(read_toggle_for_test),
                 CompanionDecision::Stop(StopReason::ToggleDisabled)
             );
             fs::remove_dir(cfg_dir).expect("remove cfg dir symlink");
         }
         write_toggle(&layout, r#"{"enabled":true}"#);
 
-        fs::remove_file(&layout.enrolled_json).expect("remove enrolled");
-        if try_symlink_file(&real_enrolled, &layout.enrolled_json) {
-            assert_eq!(
-                eval.evaluate_with(read_toggle_for_test, read_enrollment_valid),
-                CompanionDecision::Stop(StopReason::NotEnrolled)
-            );
-            fs::remove_file(&layout.enrolled_json).expect("remove enrolled symlink");
-        }
-        fs::write(&layout.enrolled_json, r#"{"enrolled":true}"#).expect("restore enrolled");
-
         fs::remove_file(&layout.helper_exe).expect("remove helper");
         if try_symlink_file(&real_bin, &layout.helper_exe) {
             assert_eq!(
-                eval.evaluate_with(read_toggle_for_test, read_enrollment_valid),
+                eval.evaluate_with(read_toggle_for_test),
                 CompanionDecision::Stop(StopReason::HelperUnavailable)
             );
             fs::remove_file(&layout.helper_exe).expect("remove helper symlink");
@@ -1777,7 +1445,6 @@ mod tests {
         // Spawn failure retries with backoff; child exit retries; helper disappearance stops.
         let (_tmp, layout) = setup_mock_layout();
         write_toggle(&layout, r#"{"enabled":true}"#);
-        write_enrollment(&layout, r#"{"enrolled":true}"#);
 
         let evaluator = Arc::new(Mutex::new(CompanionEvaluator::new(layout.clone(), false)));
         let (events_tx, mut events_rx) = mpsc::unbounded_channel();
@@ -1791,7 +1458,7 @@ mod tests {
                 async move {
                     eval.lock()
                         .expect("eval lock")
-                        .evaluate_with(read_toggle_for_test, read_enrollment_valid)
+                        .evaluate_with(read_toggle_for_test)
                 }
             },
             MockLauncher::new(events_tx, Arc::clone(&controls), Arc::clone(&fail_spawns)),
@@ -1864,109 +1531,5 @@ mod tests {
             .await
             .expect("task exit timeout")
             .expect("task join");
-    }
-
-    fn protected_receipt(maintenance_bytes: &[u8]) -> String {
-        use sha2::{Digest, Sha256};
-
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-        let digest = Sha256::digest(maintenance_bytes);
-        let mut sha256 = String::with_capacity(digest.len() * 2);
-        for byte in digest {
-            sha256.push(HEX[usize::from(byte >> 4)] as char);
-            sha256.push(HEX[usize::from(byte & 0x0f)] as char);
-        }
-        format!(
-            r#"{{"schema":1,"enrolled":true,"owner":"S-1-5-21-1-2-3-1000","sequence":1,"sha256":"{sha256}"}}"#
-        )
-    }
-
-    #[tokio::test]
-    async fn remap_accepts_protected_success_receipt() {
-        let receipt = protected_receipt(b"mock-maintenance");
-        let parsed: serde_json::Value =
-            serde_json::from_str(&receipt).expect("valid protected receipt json");
-        assert_eq!(parsed["schema"], 1);
-        assert_eq!(parsed["enrolled"], true);
-        assert_eq!(parsed["owner"], "S-1-5-21-1-2-3-1000");
-        assert_eq!(parsed["sequence"], 1);
-        let sha256 = parsed["sha256"].as_str().expect("sha256 string");
-        assert_eq!(sha256.len(), 64);
-        assert!(
-            sha256
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-        );
-
-        assert!(parse_enrollment_json(&receipt));
-        assert!(parse_enrollment_json(&format!("\u{feff}{receipt}")));
-        assert!(!parse_enrollment_json(
-            &receipt.replace(r#""enrolled":true"#, r#""enrolled":false"#,)
-        ));
-
-        let (_tmp, layout) = setup_mock_layout();
-        write_enrollment(&layout, &receipt);
-        assert!(read_enrollment_valid(&layout.enrolled_json));
-
-        let mut evaluator = CompanionEvaluator::new(layout.clone(), false);
-        // Valid protected receipt alone must not start the helper: toggle stays user opt-in.
-        assert_eq!(
-            evaluator.evaluate_with(read_toggle_for_test, read_enrollment_valid),
-            CompanionDecision::Stop(StopReason::ToggleDisabled)
-        );
-        assert_eq!(evaluator.enrollment_reads, 0);
-
-        write_toggle(&layout, r#"{"enabled":false}"#);
-        assert_eq!(
-            evaluator.evaluate_with(read_toggle_for_test, read_enrollment_valid),
-            CompanionDecision::Stop(StopReason::ToggleDisabled)
-        );
-
-        write_toggle(&layout, r#"{"enabled":true}"#);
-        assert_eq!(
-            evaluator.evaluate_with(read_toggle_for_test, read_enrollment_valid),
-            CompanionDecision::Run {
-                helper_exe: layout.helper_exe.clone(),
-                data_root: layout.data_root.clone(),
-            }
-        );
-
-        let (events_tx, mut events_rx) = mpsc::unbounded_channel();
-        let controls = Arc::new(Mutex::new(Vec::new()));
-        let fail_spawns = Arc::new(Mutex::new(0usize));
-        let cancel = CancellationToken::new();
-        let eval = Arc::new(Mutex::new(evaluator));
-        let eval_ref = Arc::clone(&eval);
-        let task = tokio::spawn(supervise_with(
-            move || {
-                let eval = Arc::clone(&eval_ref);
-                async move {
-                    eval.lock()
-                        .expect("eval lock")
-                        .evaluate_with(read_toggle_for_test, read_enrollment_valid)
-                }
-            },
-            MockLauncher::new(events_tx, controls, fail_spawns),
-            test_config(),
-            cancel.clone(),
-        ));
-
-        assert_eq!(
-            next_event(&mut events_rx).await,
-            MockEvent::Spawned {
-                id: 1,
-                helper_exe: layout.helper_exe.clone(),
-                data_root: layout.data_root.clone(),
-            }
-        );
-        cancel.cancel();
-        assert_eq!(
-            next_event(&mut events_rx).await,
-            MockEvent::Killed { id: 1 }
-        );
-        tokio::time::timeout(Duration::from_secs(2), task)
-            .await
-            .expect("supervise task timed out")
-            .expect("supervise task panicked");
     }
 }

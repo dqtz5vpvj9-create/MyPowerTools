@@ -136,7 +136,7 @@ impl InstallerViewState {
             create_desktop_shortcut: false,
             create_start_menu_shortcut: true,
             enable_autostart: false,
-            status_message: "正在检查当前安装与更新信息…".to_owned(),
+            status_message: "正在检查更新…".to_owned(),
             error_message: None,
             rolled_back: false,
             progress_fraction: None,
@@ -189,7 +189,7 @@ impl InstallerViewState {
         if outcome.report.reason == "downgrade-blocked" {
             self.phase = WizardPhase::DowngradeBlocked;
             self.status_message = format!(
-                "已阻止降级：当前版本 {} 高于目标版本 {}。",
+                "当前已是更新的版本（{}），无需安装旧版本 {}。",
                 outcome.report.current_version, outcome.report.latest_version
             );
         } else if !outcome.report.available {
@@ -201,12 +201,12 @@ impl InstallerViewState {
             self.phase = WizardPhase::Consent;
             self.status_message = if outcome.existing_install.is_legacy_dotnet() {
                 format!(
-                    "检测到旧版 .NET 安装，确认后将备份旧版本并升级至 Rust 原生版 {}（保留全部数据）。",
+                    "检测到旧版本，确认后将自动备份旧版并升级到 {}，您的设置和数据都会保留。",
                     outcome.report.latest_version
                 )
             } else if outcome.existing_install.is_installed() {
                 format!(
-                    "发现新版本 {}（当前 {}），请确认关闭占用进程后开始升级。",
+                    "发现新版本 {}（当前 {}），点击确认后将自动关闭正在运行的程序并开始升级。",
                     outcome.report.latest_version, outcome.report.current_version
                 )
             } else {
@@ -249,20 +249,20 @@ impl InstallerViewState {
                 if decision.reason == "downgrade-blocked" {
                     self.phase = WizardPhase::DowngradeBlocked;
                     self.status_message = format!(
-                        "已阻止降级：当前版本 {current_str} 高于目标版本 {target_version}。"
+                        "当前已是更新的版本（{current_str}），无需安装旧版本 {target_version}。"
                     );
                 } else {
                     self.phase = WizardPhase::Consent;
                     self.status_message = if existing.is_legacy_dotnet() {
                         format!(
-                            "检测到旧版 .NET 安装（{current_str}），确认后将备份并迁移至 Rust 原生版 {target_version}。"
+                            "检测到旧版本（{current_str}），确认后将自动备份并升级到 {target_version}。"
                         )
                     } else if existing.is_installed() {
                         format!(
-                            "准备从本地包升级 MyPowerTools（{current_str} → {target_version}），请确认关闭占用进程。"
+                            "准备使用本地安装包升级 MyPowerTools（{current_str} → {target_version}），升级时将自动关闭正在运行的程序。"
                         )
                     } else {
-                        format!("准备从本地包安装 MyPowerTools {target_version}。")
+                        format!("准备使用本地安装包安装 MyPowerTools {target_version}。")
                     };
                 }
             }
@@ -283,7 +283,7 @@ impl InstallerViewState {
         self.consent_prompt =
             build_consent_prompt(has_dev_overlay, targets, self.existing_install.is_installed());
         self.status_message = message.clone();
-        self.push_log(format!("[consent] {message}"));
+        self.push_log(message);
     }
 
     pub fn apply_progress(&mut self, event: &ProgressEvent) {
@@ -323,8 +323,8 @@ impl InstallerViewState {
         self.error_message = None;
         self.rolled_back = false;
         self.status_message = match legacy_backup {
-            Some(backup) => format!("升级至 {version} 完成。旧版安装已备份至：{backup}"),
-            None => format!("MyPowerTools {version} 已成功就绪，用户数据已完整保留。"),
+            Some(backup) => format!("已成功升级到 {version}。旧版本已备份到：{backup}"),
+            None => format!("MyPowerTools {version} 已安装完成，您的个人数据已完整保留。"),
         };
         self.push_log(self.status_message.clone());
     }
@@ -340,12 +340,12 @@ impl InstallerViewState {
             String::new()
         } else {
             format!(
-                " 保留需人工检查的失败回滚目录：{}。",
+                " 以下备份目录已保留，以便后续查看：{}。",
                 report.preserved_failed_rollbacks.join("、")
             )
         };
         self.status_message = format!(
-            "恢复完成：还原 {} 个事务，清理 {} 个暂存目录。{preserved_note}",
+            "恢复完成：已还原 {} 项记录，清理 {} 个临时文件夹。{preserved_note}",
             report.restored_transactions.len(),
             report.cleaned_staging_dirs.len()
         );
@@ -364,11 +364,11 @@ impl InstallerViewState {
             None
         };
         self.status_message = if rolled_back {
-            "更新未完成，已自动回滚到原有安装。".to_owned()
+            "更新未完成，已自动恢复到原来的版本。".to_owned()
         } else {
-            "更新失败，请查看错误详情和恢复路径。".to_owned()
+            "更新未能完成，请查看下方详情或点击恢复。".to_owned()
         };
-        self.push_log(format!("ERROR: {message}"));
+        self.push_log(format!("错误：{message}"));
     }
 }
 
@@ -537,7 +537,7 @@ impl InstallerApp {
         self.state.progress_fraction = None;
         self.state.progress_detail.clear();
         self.state.active_stage = Some(OtaStage::Check);
-        self.state.status_message = "正在检查当前安装、占用进程与更新源…".to_owned();
+        self.state.status_message = "正在检查更新与运行状态…".to_owned();
 
         let cfg = self.config.clone();
         let runtime_opts = self.options.clone();
@@ -553,7 +553,7 @@ impl InstallerApp {
                 let version = cfg.target_version.unwrap_or_else(|| "0.1.0".to_owned());
                 if !pkg_root.is_dir() {
                     let _ = tx.send(WorkerEvent::Failed {
-                        message: format!("本地安装包目录不存在：{}", pkg_root.display()),
+                        message: format!("找不到本地安装包文件夹：{}", pkg_root.display()),
                         rolled_back: false,
                     });
                     waker.wake();
@@ -575,7 +575,7 @@ impl InstallerApp {
                             .collect();
                         let _ = tx.send(WorkerEvent::Failed {
                             message: format!(
-                                "本地安装包缺少必需的可执行文件：{}",
+                                "本地安装包不完整，缺少程序文件：{}",
                                 missing.join("、")
                             ),
                             rolled_back: false,
@@ -650,7 +650,7 @@ impl InstallerApp {
         self.state.progress_fraction = None;
         self.state.progress_detail.clear();
         self.state.active_stage = Some(OtaStage::Stop);
-        self.state.status_message = "正在核对进程授权并安全应用更新…".to_owned();
+        self.state.status_message = "正在准备安装更新…".to_owned();
 
         let cfg = self.config.clone();
         let runtime_opts = self.options.clone();
@@ -675,7 +675,7 @@ impl InstallerApp {
                     targets: merged,
                     has_dev_overlay: has_dev_overlay_marker(&cfg.engine_config.install_root),
                     message: format!(
-                        "检测到新的占用进程（{}），请重新确认关闭授权后再开始更新。",
+                        "检测到有程序正在运行（{}），请重新确认后再开始更新。",
                         names.join("、")
                     ),
                 });
@@ -778,7 +778,7 @@ impl InstallerApp {
         self.state.progress_fraction = None;
         self.state.progress_detail.clear();
         self.state.active_stage = Some(OtaStage::Rollback);
-        self.state.status_message = "正在检查并恢复未完成的备份事务…".to_owned();
+        self.state.status_message = "正在恢复之前的版本…".to_owned();
         let cfg = self.config.clone();
         let (tx, rx) = mpsc::channel();
         self.receiver = Some(rx);
@@ -843,12 +843,12 @@ impl App for InstallerApp {
                 ui.column().gap(4).children(|ui| {
                     ui.title("MyPowerTools 安装与更新");
                     let mode_label = if self.config.auto_update {
-                        "应用内更新（需显式确认）"
+                        "在线更新"
                     } else {
-                        "独立安装与更新"
+                        "安装与更新"
                     };
                     ui.text(format_args!(
-                        "通道：{}  ·  {}  ·  原生 Rust 运行时（无需 .NET）",
+                        "更新频道：{}  ·  {}",
                         self.state.channel, mode_label
                     ))
                     .text_sm()
@@ -859,12 +859,12 @@ impl App for InstallerApp {
                         ui.badge("已完成").success().icon(IconName::Success);
                     }
                     WizardPhase::Failed => {
-                        ui.badge(if self.state.rolled_back { "已回滚" } else { "失败" })
+                        ui.badge(if self.state.rolled_back { "已恢复" } else { "失败" })
                             .danger()
                             .icon(IconName::Error);
                     }
                     WizardPhase::DowngradeBlocked => {
-                        ui.badge("已阻止降级").warning().icon(IconName::Warning);
+                        ui.badge("已是更高版本").warning().icon(IconName::Warning);
                     }
                     WizardPhase::Applying => {
                         ui.badge("处理中").primary();
@@ -880,12 +880,12 @@ impl App for InstallerApp {
 
             // Stepper
             ui.steps(phase.step_index()).children(|steps| {
-                steps.item("检查").description("检测版本与签名");
-                steps.item("确认").description("同意关闭进程");
-                steps.item("应用").description("安全备份与替换");
+                steps.item("检查").description("检查新版本与安全校验");
+                steps.item("确认").description("确认开始安装");
+                steps.item("安装").description("自动备份并更新文件");
                 steps
                     .item("完成")
-                    .description("健康检查结果")
+                    .description("更新结果")
                     .failed(phase == WizardPhase::Failed);
             });
 
@@ -926,8 +926,8 @@ impl App for InstallerApp {
                     }
                     WizardPhase::Consent => {
                         if self.state.existing_install.is_legacy_dotnet() {
-                            ui.alert("检测到旧版 .NET 安装。升级前将自动备份旧安装目录，并完整保留现有设置与用户数据。")
-                                .title("旧版迁移")
+                            ui.alert("检测到旧版本。升级前会自动备份旧版文件，您的所有设置和个人数据都会完整保留。")
+                                .title("旧版本升级")
                                 .warning();
                         }
                         if self.state.consent_prompt.has_targets() {
@@ -969,7 +969,7 @@ impl App for InstallerApp {
                         }
                         ui.checkbox(
                             &mut self.state.consent_granted,
-                            "我已了解上述变更，同意关闭占用进程并开始安装/升级",
+                            "我已了解并同意关闭运行中的程序，开始安装或更新",
                         );
                     }
                     WizardPhase::Applying => {
@@ -989,7 +989,7 @@ impl App for InstallerApp {
                     }
                     WizardPhase::DowngradeBlocked => {
                         ui.alert(&self.state.status_message)
-                            .title("出于安全考虑已阻止降级")
+                            .title("当前已是更新的版本")
                             .warning();
                     }
                     WizardPhase::Succeeded => {
@@ -1005,7 +1005,7 @@ impl App for InstallerApp {
                             .as_deref()
                             .unwrap_or("未知错误");
                         let title = if self.state.rolled_back {
-                            "安装失败，已安全回滚"
+                            "更新未完成，已恢复原版本"
                         } else {
                             "安装/更新失败"
                         };
@@ -1053,7 +1053,7 @@ impl App for InstallerApp {
 
                 if phase == WizardPhase::Failed {
                     let recover_clicked = ui
-                        .button("尝试恢复旧安装")
+                        .button("恢复原版本")
                         .outline()
                         .icon(IconName::Refresh)
                         .disabled(busy)

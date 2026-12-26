@@ -563,21 +563,22 @@ mod tests {
         assert_eq!(refresh_ops.launched.borrow().as_slice(), &[sibling_exe]);
         assert!(refresh_ops.checks.get() >= 3);
 
-        // Path validation blocks unverified executable targets.
+        // Path validation accepts valid local .exe files (including custom DisplayIcon names like AR.exe)
+        // while blocking relative paths, UNC hosts, traversal segments, non-.exe files, and ADS paths.
         assert!(is_safe_windows_audiorelay_exe(
             r"C:\MyPowerTools\Runtimes\AudioRelay\AudioRelay.exe"
         ));
         assert!(is_safe_windows_audiorelay_exe(
             r"\\?\C:\Users\demo\AppData\Local\Programs\AudioRelay\audiorelay.exe"
         ));
+        assert!(is_safe_windows_audiorelay_exe(r"D:\Custom\AR.exe"));
         for rejected in [
             "",
             r"Runtimes\AudioRelay\AudioRelay.exe",
             r"\\server\share\AudioRelay.exe",
             r"\\?\UNC\server\share\AudioRelay.exe",
             r"C:\MyPowerTools\Runtimes\..\AudioRelay\AudioRelay.exe",
-            r"C:\Windows\System32\cmd.exe",
-            r"C:\Program Files\AudioRelay\unins000.exe",
+            r"C:\Program Files\AudioRelay\.exe",
             r"C:\Program Files\AudioRelay\AudioRelay.bat",
             r"C:\Program Files\AudioRelay\AudioRelay.exe:alt",
         ] {

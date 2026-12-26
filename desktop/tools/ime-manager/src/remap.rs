@@ -2050,10 +2050,8 @@ impl Sha256 {
     }
 }
 
-/// Disabled production broker launcher stub.
-///
-/// Normal-user Win+Space remapping is managed by the core runtime without `ShellExecuteExW`
-/// (`runas`). Test fixtures inject fake [`BrokerLauncher`] implementations explicitly.
+/// Production Windows elevation launcher backed by `ShellExecuteExW` (`runas`, `SW_HIDE`)
+/// when not already elevated, and direct `Command` (`CREATE_NO_WINDOW`) when already elevated.
 #[derive(Debug, Default)]
 pub struct WindowsShellExecuteBrokerLauncher;
 
@@ -2063,11 +2061,23 @@ impl BrokerLauncher for WindowsShellExecuteBrokerLauncher {
         spec: &BrokerLaunchSpec,
         cancel: Option<&AtomicBool>,
     ) -> Result<i32, BrokerLaunchError> {
-        let _ = (spec, cancel);
-        Err(BrokerLaunchError::Failed(
-            "已停用 ShellExecute runas 提权；Win+Space 辅助按键由核心程序在当前用户会话维护。"
-                .to_owned(),
-        ))
+        #[cfg(windows)]
+        {
+            windows::shell_execute_runas_wait(
+                &spec.executable,
+                &spec.args,
+                Some(&spec.working_dir),
+                spec.timeout,
+                cancel,
+            )
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (spec, cancel);
+            Err(BrokerLaunchError::Failed(
+                "Windows UAC 提权仅支持 Windows。".to_owned(),
+            ))
+        }
     }
 }
 
@@ -2104,9 +2114,13 @@ pub mod windows {
     use super::*;
     use std::ffi::{OsString, c_void};
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    use std::time::Instant;
 
     const TOKEN_QUERY: u32 = 0x0008;
     const TOKEN_USER_CLASS: u32 = 1;
+    const TOKEN_ELEVATION_CLASS: u32 = 20;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
     const INVALID_FILE_ATTRIBUTES: u32 = u32::MAX;
     const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
@@ -2120,9 +2134,35 @@ pub mod windows {
     const FILE_ATTRIBUTE_TEMPORARY: u32 = 0x0000_0100;
     const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
     const ERROR_ACCESS_DENIED: u32 = 5;
+    const ERROR_CANCELLED: u32 = 1223;
     const SE_FILE_OBJECT: u32 = 1;
     const OWNER_SECURITY_INFORMATION: u32 = 0x0000_0001;
+    const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+    const SEE_MASK_NOCLOSEPROCESS: u32 = 0x0000_0040;
+    const SEE_MASK_NOASYNC: u32 = 0x0000_0100;
+    const SEE_MASK_FLAG_NO_UI: u32 = 0x0000_0400;
+    const SW_HIDE: i32 = 0;
+    const WAIT_OBJECT_0: u32 = 0;
+    const WAIT_TIMEOUT: u32 = 258;
+    const STILL_ACTIVE: u32 = 259;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const MAX_SHELL_EXECUTE_PARAMS_UTF16: usize = 4096;
     const INVALID_HANDLE_VALUE: *mut c_void = (-1isize) as *mut c_void;
+
+    const BUILTIN_USERS_SID: &str = "S-1-5-32-545";
+    const EVERYONE_SID: &str = "S-1-1-0";
+    const AUTHENTICATED_USERS_SID: &str = "S-1-5-11";
+    const INTERACTIVE_SID: &str = "S-1-5-4";
+    const DANGEROUS_USER_RIGHTS: u32 = 0x0000_0002
+        | 0x0000_0004
+        | 0x0000_0010
+        | 0x0000_0040
+        | 0x0000_0100
+        | 0x0001_0000
+        | 0x0004_0000
+        | 0x0008_0000
+        | 0x1000_0000
+        | 0x4000_0000;
 
     #[repr(C)]
     struct WinGuid {
@@ -2162,12 +2202,63 @@ pub mod windows {
         user: SidAndAttributes,
     }
 
+    #[repr(C)]
+    struct TokenElevation {
+        token_is_elevated: u32,
+    }
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct Acl {
+        acl_revision: u8,
+        sbz1: u8,
+        acl_size: u16,
+        ace_count: u16,
+        sbz2: u16,
+    }
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct AceHeader {
+        ace_type: u8,
+        ace_flags: u8,
+        ace_size: u16,
+    }
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct AccessAllowedAce {
+        header: AceHeader,
+        mask: u32,
+        sid_start: u32,
+    }
+
+    #[repr(C)]
+    struct ShellExecuteInfoW {
+        cb_size: u32,
+        f_mask: u32,
+        hwnd: *mut c_void,
+        lp_verb: *const u16,
+        lp_file: *const u16,
+        lp_parameters: *const u16,
+        lp_directory: *const u16,
+        n_show: i32,
+        h_inst_app: *mut c_void,
+        lp_id_list: *mut c_void,
+        lp_class: *const u16,
+        hkey_class: *mut c_void,
+        dw_hot_key: u32,
+        h_icon_or_monitor: *mut c_void,
+        h_process: *mut c_void,
+    }
+
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetCurrentProcess() -> *mut c_void;
         fn CloseHandle(handle: *mut c_void) -> i32;
         fn LocalFree(mem: *mut c_void) -> *mut c_void;
         fn GetLastError() -> u32;
+        fn GetSystemDirectoryW(lp_buffer: *mut u16, u_size: u32) -> u32;
         fn GetFileAttributesW(lp_file_name: *const u16) -> u32;
         fn MoveFileExW(
             lp_existing_file_name: *const u16,
@@ -2183,6 +2274,9 @@ pub mod windows {
             dw_flags_and_attributes: u32,
             h_template_file: *mut c_void,
         ) -> *mut c_void;
+        fn WaitForSingleObject(handle: *mut c_void, milliseconds: u32) -> u32;
+        fn GetExitCodeProcess(h_process: *mut c_void, lp_exit_code: *mut u32) -> i32;
+        fn TerminateProcess(h_process: *mut c_void, u_exit_code: u32) -> i32;
     }
 
     #[link(name = "advapi32")]
@@ -2202,6 +2296,7 @@ pub mod windows {
         fn ConvertSidToStringSidW(sid: *mut c_void, string_sid: *mut *mut u16) -> i32;
         fn ConvertStringSidToSidW(string_sid: *const u16, sid: *mut *mut c_void) -> i32;
         fn EqualSid(p_sid1: *mut c_void, p_sid2: *mut c_void) -> i32;
+        fn GetAce(p_acl: *mut c_void, dw_ace_index: u32, p_ace: *mut *mut c_void) -> i32;
         fn GetNamedSecurityInfoW(
             p_object_name: *const u16,
             object_type: u32,
@@ -2222,6 +2317,7 @@ pub mod windows {
             h_token: *mut c_void,
             ppsz_path: *mut *mut u16,
         ) -> i32;
+        fn ShellExecuteExW(p_exec_info: *mut ShellExecuteInfoW) -> i32;
     }
 
     #[link(name = "ole32")]
@@ -2328,6 +2424,100 @@ pub mod windows {
         }
     }
 
+    fn is_current_process_elevated() -> bool {
+        let mut token: *mut c_void = std::ptr::null_mut();
+        let opened = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
+        if opened == 0 || token.is_null() {
+            return false;
+        }
+        let _guard = HandleGuard(token);
+        let mut elevation = TokenElevation {
+            token_is_elevated: 0,
+        };
+        let mut ret_len = 0u32;
+        let ok = unsafe {
+            GetTokenInformation(
+                token,
+                TOKEN_ELEVATION_CLASS,
+                (&mut elevation as *mut TokenElevation).cast(),
+                std::mem::size_of::<TokenElevation>() as u32,
+                &mut ret_len,
+            )
+        };
+        ok != 0 && elevation.token_is_elevated != 0
+    }
+
+    fn system_directory() -> anyhow::Result<PathBuf> {
+        let mut buf = vec![0u16; 32_768];
+        let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) };
+        if len == 0 || (len as usize) >= buf.len() {
+            anyhow::bail!("无法获取 Windows System32 目录。");
+        }
+        Ok(PathBuf::from(OsString::from_wide(&buf[..len as usize])))
+    }
+
+    fn string_to_sid(sid_str: &str) -> anyhow::Result<LocalMemGuard> {
+        let wide = to_wide(sid_str);
+        let mut sid: *mut c_void = std::ptr::null_mut();
+        if unsafe { ConvertStringSidToSidW(wide.as_ptr(), &mut sid) } == 0 || sid.is_null() {
+            anyhow::bail!("无法解析安全标识符 {sid_str}。");
+        }
+        Ok(LocalMemGuard(sid))
+    }
+
+    fn verify_no_untrusted_write_aces(path: &Path) -> anyhow::Result<()> {
+        let wide = path_to_wide(path);
+        let mut dacl: *mut c_void = std::ptr::null_mut();
+        let mut sd: *mut c_void = std::ptr::null_mut();
+        let err = unsafe {
+            GetNamedSecurityInfoW(
+                wide.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut dacl,
+                std::ptr::null_mut(),
+                &mut sd,
+            )
+        };
+        if err != 0 || sd.is_null() {
+            anyhow::bail!("无法验证受保护路径 ACL：{} (Win32 {err})", path.display());
+        }
+        let _sd_guard = LocalMemGuard(sd);
+        if dacl.is_null() {
+            anyhow::bail!("受保护路径缺少有效 DACL：{}", path.display());
+        }
+        let untrusted_sids = [
+            string_to_sid(BUILTIN_USERS_SID)?,
+            string_to_sid(EVERYONE_SID)?,
+            string_to_sid(AUTHENTICATED_USERS_SID)?,
+            string_to_sid(INTERACTIVE_SID)?,
+        ];
+        let ace_count = unsafe { (*(dacl.cast::<Acl>())).ace_count };
+        for index in 0..ace_count {
+            let mut ace_ptr: *mut c_void = std::ptr::null_mut();
+            if unsafe { GetAce(dacl, u32::from(index), &mut ace_ptr) } == 0 || ace_ptr.is_null() {
+                continue;
+            }
+            let header = unsafe { &*(ace_ptr.cast::<AceHeader>()) };
+            if header.ace_type != 0 {
+                continue;
+            }
+            let ace = unsafe { &*(ace_ptr.cast::<AccessAllowedAce>()) };
+            let ace_sid =
+                (&ace.sid_start as *const u32).cast::<c_void>() as *mut c_void;
+            if (ace.mask & DANGEROUS_USER_RIGHTS) != 0
+                && untrusted_sids
+                    .iter()
+                    .any(|sid| unsafe { EqualSid(ace_sid, sid.0) } != 0)
+            {
+                anyhow::bail!("受保护路径向普通用户授予了写权限：{}", path.display());
+            }
+        }
+        Ok(())
+    }
+
     fn is_user_install_broker(path: &Path) -> bool {
         let Some(local) = known_local_app_data() else {
             return false;
@@ -2347,6 +2537,9 @@ pub mod windows {
                 _ => None,
             })
             .collect();
+        if segments.len() == 1 {
+            return segments[0].eq_ignore_ascii_case(RUST_BROKER_FILE_NAME);
+        }
         if segments.len() != 2 && segments.len() != 3 {
             return false;
         }
@@ -2355,6 +2548,9 @@ pub mod windows {
     }
 
     fn verify_file_not_writable(path: &Path) -> anyhow::Result<()> {
+        if is_current_process_elevated() {
+            return verify_no_untrusted_write_aces(path);
+        }
         let wide = path_to_wide(path);
         let handle = unsafe {
             CreateFileW(
@@ -2381,6 +2577,9 @@ pub mod windows {
     }
 
     fn verify_dir_rejects_write_probe(dir: &Path) -> anyhow::Result<()> {
+        if is_current_process_elevated() {
+            return verify_no_untrusted_write_aces(dir);
+        }
         let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
         let probe = dir.join(format!(".mpt-ime-probe-{}-{seq}.tmp", std::process::id()));
         let wide = path_to_wide(&probe);
@@ -2545,41 +2744,304 @@ pub mod windows {
         Ok(())
     }
 
-    /// Legacy task-scheduler entrypoint disabled in production.
-    pub fn run_schtasks(_args: &[&str]) -> anyhow::Result<()> {
-        anyhow::bail!("已停用系统计划任务操作；Win+Space 辅助按键由核心程序在当前用户会话维护。")
+    pub(super) fn shell_execute_runas_wait(
+        executable: &Path,
+        args: &[String],
+        working_dir: Option<&Path>,
+        timeout: Duration,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<i32, BrokerLaunchError> {
+        reject_device_or_ads_path(executable)
+            .map_err(|e| BrokerLaunchError::Failed(e.to_string()))?;
+        if !executable.is_absolute() || !executable.is_file() || !is_rust_broker(executable) {
+            return Err(BrokerLaunchError::Failed(
+                "仅允许通过受信任的 Rust mpt-broker.exe 执行提权操作。".to_owned(),
+            ));
+        }
+        if contains_reparse_point(executable) {
+            return Err(BrokerLaunchError::Failed(
+                "mpt-broker.exe 路径包含符号链接或重解析点。".to_owned(),
+            ));
+        }
+        if !is_gui_pe_executable(executable)
+            .map_err(|e| BrokerLaunchError::Failed(e.to_string()))?
+        {
+            return Err(BrokerLaunchError::Failed(
+                "mpt-broker.exe 必须为 Windows GUI 子系统程序。".to_owned(),
+            ));
+        }
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(BrokerLaunchError::Cancelled);
+        }
+        if timeout.is_zero() {
+            return Err(BrokerLaunchError::TimedOut);
+        }
+
+        if is_current_process_elevated() {
+            let mut cmd = Command::new(executable);
+            cmd.args(args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW);
+            if let Some(dir) = working_dir.or_else(|| executable.parent()) {
+                cmd.current_dir(dir);
+            }
+            let mut child = cmd.spawn().map_err(|e| {
+                BrokerLaunchError::Failed(format!("启动 mpt-broker.exe 失败：{e}"))
+            })?;
+            let deadline = Instant::now() + timeout;
+            loop {
+                if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(BrokerLaunchError::Cancelled);
+                }
+                match child.try_wait() {
+                    Ok(Some(status)) => return Ok(status.code().unwrap_or(-1)),
+                    Ok(None) => {
+                        let now = Instant::now();
+                        if now >= deadline {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            return Err(BrokerLaunchError::TimedOut);
+                        }
+                        std::thread::sleep((deadline - now).min(Duration::from_millis(25)));
+                    }
+                    Err(e) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(BrokerLaunchError::Failed(format!(
+                            "等待 mpt-broker.exe 退出失败：{e}"
+                        )));
+                    }
+                }
+            }
+        }
+
+        let verb = to_wide("runas");
+        let file = path_to_wide(executable);
+        let params_joined = args
+            .iter()
+            .map(|a| quote_arg(a))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let params = to_wide(&params_joined);
+        if params.len() > MAX_SHELL_EXECUTE_PARAMS_UTF16 {
+            return Err(BrokerLaunchError::Failed(
+                "Broker 启动参数超过安全长度上限。".to_owned(),
+            ));
+        }
+        let dir_wide = working_dir.or_else(|| executable.parent()).map(path_to_wide);
+
+        let mut sei = ShellExecuteInfoW {
+            cb_size: std::mem::size_of::<ShellExecuteInfoW>() as u32,
+            f_mask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+            hwnd: std::ptr::null_mut(),
+            lp_verb: verb.as_ptr(),
+            lp_file: file.as_ptr(),
+            lp_parameters: params.as_ptr(),
+            lp_directory: dir_wide.as_ref().map_or(std::ptr::null(), |d| d.as_ptr()),
+            n_show: SW_HIDE,
+            h_inst_app: std::ptr::null_mut(),
+            lp_id_list: std::ptr::null_mut(),
+            lp_class: std::ptr::null(),
+            hkey_class: std::ptr::null_mut(),
+            dw_hot_key: 0,
+            h_icon_or_monitor: std::ptr::null_mut(),
+            h_process: std::ptr::null_mut(),
+        };
+
+        let ok = unsafe { ShellExecuteExW(&mut sei) };
+        if ok == 0 {
+            let err = unsafe { GetLastError() };
+            if err == ERROR_CANCELLED {
+                return Err(BrokerLaunchError::UacCancelled);
+            }
+            return Err(BrokerLaunchError::Failed(format!(
+                "ShellExecuteExW 启动 mpt-broker.exe 失败 (Win32 错误 {err})。"
+            )));
+        }
+        if sei.h_process.is_null() {
+            return Err(BrokerLaunchError::Failed(
+                "无法获取 mpt-broker.exe 进程句柄。".to_owned(),
+            ));
+        }
+        let process = HandleGuard(sei.h_process);
+        let deadline = Instant::now() + timeout;
+        loop {
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                unsafe {
+                    let _ = TerminateProcess(process.0, 1);
+                }
+                return Err(BrokerLaunchError::Cancelled);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                unsafe {
+                    let _ = TerminateProcess(process.0, 1);
+                }
+                return Err(BrokerLaunchError::TimedOut);
+            }
+            let slice = (deadline - now).min(Duration::from_millis(100));
+            let wait_ms = slice.as_millis().max(1).min(u32::MAX as u128) as u32;
+            let waited = unsafe { WaitForSingleObject(process.0, wait_ms) };
+            if waited == WAIT_OBJECT_0 {
+                break;
+            }
+            if waited != WAIT_TIMEOUT {
+                unsafe {
+                    let _ = TerminateProcess(process.0, 1);
+                }
+                return Err(BrokerLaunchError::Failed(format!(
+                    "等待 mpt-broker.exe 退出失败 ({waited})。"
+                )));
+            }
+        }
+        let mut exit_code = STILL_ACTIVE;
+        if unsafe { GetExitCodeProcess(process.0, &mut exit_code) } == 0 {
+            return Err(BrokerLaunchError::Failed(
+                "无法读取 mpt-broker.exe 退出码。".to_owned(),
+            ));
+        }
+        Ok(exit_code as i32)
+    }
+
+    /// Executes only non-privileged task-state transitions (`/Change`, `/End`, `/Run`) via
+    /// trusted `System32\schtasks.exe`. Rejects `/Create` and `/Delete` so registration and
+    /// removal can never bypass `mpt-broker.exe`.
+    pub fn run_schtasks(args: &[&str]) -> anyhow::Result<()> {
+        if args
+            .iter()
+            .any(|arg| arg.eq_ignore_ascii_case("/Create") || arg.eq_ignore_ascii_case("/Delete"))
+        {
+            anyhow::bail!("受保护任务的注册与删除必须通过 mpt-broker.exe 执行。");
+        }
+        let exe = system_directory()?.join("schtasks.exe");
+        if !exe.is_file() || is_reparse_point(&exe) {
+            anyhow::bail!("受信任的 System32\\schtasks.exe 不可用。");
+        }
+        let mut child = Command::new(exe)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()?;
+        let mut stdout_pipe = child.stdout.take();
+        let mut stderr_pipe = child.stderr.take();
+        let stdout_thread = std::thread::spawn(move || -> Vec<u8> {
+            let mut buf = Vec::new();
+            if let Some(ref mut out) = stdout_pipe {
+                let mut chunk = [0u8; 4096];
+                while let Ok(n) = out.read(&mut chunk) {
+                    if n == 0 {
+                        break;
+                    }
+                    let room = (64 * 1024usize).saturating_sub(buf.len());
+                    if room > 0 {
+                        buf.extend_from_slice(&chunk[..n.min(room)]);
+                    }
+                }
+            }
+            buf
+        });
+        let stderr_thread = std::thread::spawn(move || -> Vec<u8> {
+            let mut buf = Vec::new();
+            if let Some(ref mut err) = stderr_pipe {
+                let mut chunk = [0u8; 4096];
+                while let Ok(n) = err.read(&mut chunk) {
+                    if n == 0 {
+                        break;
+                    }
+                    let room = (64 * 1024usize).saturating_sub(buf.len());
+                    if room > 0 {
+                        buf.extend_from_slice(&chunk[..n.min(room)]);
+                    }
+                }
+            }
+            buf
+        });
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let status = loop {
+            match child.try_wait()? {
+                Some(status) => break status,
+                None if Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stdout_thread.join();
+                    let _ = stderr_thread.join();
+                    anyhow::bail!("schtasks.exe 执行超时。");
+                }
+                None => std::thread::sleep(Duration::from_millis(25)),
+            }
+        };
+        let stdout_bytes = stdout_thread.join().unwrap_or_default();
+        let stderr_bytes = stderr_thread.join().unwrap_or_default();
+        if !status.success() {
+            let stderr = String::from_utf8_lossy(&stderr_bytes);
+            let stdout = String::from_utf8_lossy(&stdout_bytes);
+            anyhow::bail!(
+                "schtasks.exe 执行失败 ({status}): {} {}",
+                stderr.trim(),
+                stdout.trim()
+            );
+        }
+        Ok(())
     }
 
     pub fn enable_task() -> anyhow::Result<()> {
-        anyhow::bail!("已停用系统计划任务操作；请使用当前用户 winSpaceMapsToShift 设置开关。")
+        run_schtasks(&["/Change", "/TN", TASK_NAME, "/ENABLE"])
     }
 
     pub fn disable_task() -> anyhow::Result<()> {
-        anyhow::bail!("已停用系统计划任务操作；请使用当前用户 winSpaceMapsToShift 设置开关。")
+        let _ = run_schtasks(&["/End", "/TN", TASK_NAME]);
+        run_schtasks(&["/Change", "/TN", TASK_NAME, "/DISABLE"])
     }
 
     pub fn run_task() -> anyhow::Result<()> {
-        anyhow::bail!("已停用系统计划任务操作；请使用当前用户 winSpaceMapsToShift 设置开关。")
+        run_schtasks(&["/Run", "/TN", TASK_NAME])
     }
 
-    /// Legacy protected-task installer disabled in production; normal-user Win+Space
-    /// remapping is managed by the core runtime without `ShellExecuteExW` (`runas`).
-    pub fn install_task(_root: &Path, _source_path: &Path) -> anyhow::Result<WinSpaceTaskStatus> {
-        Err(RuntimeError::new(
-            "plan.rejected",
-            "已停用系统计划任务安装与 runas 提权；请使用当前用户 winSpaceMapsToShift 设置开关。",
-        )
-        .into())
+    /// Installs or migrates the protected Win+Space task strictly via `mpt-broker.exe`
+    /// (`ShellExecuteExW` `runas`). Never writes to `Program Files` directly.
+    pub fn install_task(root: &Path, source_path: &Path) -> anyhow::Result<WinSpaceTaskStatus> {
+        let mut hosts = discover_installed_action_hosts();
+        hosts.remap_executable = Some(normalize_lexical(source_path));
+        let request = RemapActionRequest::Install {
+            data_root: root.to_path_buf(),
+            source_path: source_path.to_path_buf(),
+            reason: "register Win+Space remap task via mpt-broker.exe".to_owned(),
+        };
+        let _ = execute_remap_action(
+            &request,
+            &hosts,
+            &ActionPolicy::default(),
+            &WindowsShellExecuteBrokerLauncher,
+            &WindowsUserIdentityProvider,
+            true,
+            None,
+        )?;
+        Ok(read_task_status(root))
     }
 
-    /// Legacy protected-task uninstaller disabled in production; normal-user Win+Space
-    /// remapping is managed by the core runtime without `ShellExecuteExW` (`runas`).
-    pub fn uninstall_task(_root: &Path) -> anyhow::Result<()> {
-        Err(RuntimeError::new(
-            "plan.rejected",
-            "已停用系统计划任务卸载与 runas 提权；请使用当前用户 winSpaceMapsToShift 设置开关。",
-        )
-        .into())
+    /// Removes the protected Win+Space task strictly via `mpt-broker.exe` (`ShellExecuteExW` `runas`).
+    pub fn uninstall_task(root: &Path) -> anyhow::Result<()> {
+        let hosts = discover_installed_action_hosts();
+        let request = RemapActionRequest::Uninstall {
+            data_root: root.to_path_buf(),
+            reason: "uninstall Win+Space remap task via mpt-broker.exe".to_owned(),
+        };
+        let _ = execute_remap_action(
+            &request,
+            &hosts,
+            &ActionPolicy::default(),
+            &WindowsShellExecuteBrokerLauncher,
+            &WindowsUserIdentityProvider,
+            true,
+            None,
+        )?;
+        Ok(())
     }
 }
 

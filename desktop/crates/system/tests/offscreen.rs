@@ -283,7 +283,7 @@ fn renders_all_six_routes_cleanly_with_empty_snapshot_and_no_mock_items() {
         ("modules", "暂无已注册组件"),
         ("services", "暂无已注册后台服务"),
         ("packages", "暂无已安装包"),
-        ("permissions", "暂无权限审计记录"),
+        ("permissions", "暂无权限操作记录"),
     ];
 
     for (route, needle) in expected_empty {
@@ -323,7 +323,7 @@ fn system_hub_navigates_to_target_routes_and_triggers_ota_check() {
     let mut app = Harness::new(rich_snapshot("system"));
     render(&mut ctx, &mut target, &mut app);
 
-    let open_services = find_node(&ctx, Role::Button, "打开服务").expect("open services button");
+    let open_services = find_node(&ctx, Role::Button, "打开后台服务").expect("open services button");
     assert!(click_node(&mut ctx, &mut target, &mut app, open_services));
     assert_eq!(
         app.take_command(),
@@ -389,7 +389,7 @@ fn settings_switches_theme_loads_module_validates_and_saves_typed_patch() {
         app.take_command(),
         Some(("settings.load".to_owned(), json!({ "id": "raw-mod" })))
     );
-    assert!(find_node(&ctx, Role::MultilineTextInput, "高级 JSON 设置").is_some());
+    assert!(find_node(&ctx, Role::MultilineTextInput, "高级设置").is_some());
 }
 
 #[test]
@@ -491,8 +491,8 @@ fn packages_and_ota_require_safety_confirmation_and_emit_expected_commands() {
             json!({ "id": "pkg-notify" }),
         ),
         (
-            "回滚 远程通知包",
-            "确认回滚",
+            "恢复 远程通知包 到上一版本",
+            "恢复上一版本",
             "package.rollback",
             json!({ "id": "pkg-notify" }),
         ),
@@ -630,8 +630,8 @@ fn services_optional_autostart_and_log_tail_links() {
     );
 
     let texts = all_texts(&ctx);
-    assert!(texts.iter().any(|t| t.contains("托管进程")));
-    assert!(texts.iter().any(|t| t.contains("内置任务")));
+    assert!(texts.iter().any(|t| t.contains("独立运行")));
+    assert!(texts.iter().any(|t| t.contains("内置运行")));
     assert!(texts.iter().any(|t| t.contains("外部服务")));
     assert!(texts.iter().any(|t| t.contains("连接超时")));
 
@@ -767,7 +767,7 @@ fn packages_ota_progress_closure_consent_installer_and_errors() {
     assert!(texts.iter().any(|t| t.contains("dev-2026")));
     assert!(texts.iter().any(|t| t.contains("MyPowerTools Runner")));
 
-    let meta_toggle = find_node(&ctx, Role::Button, "更新与安装器详情").expect("ota details toggle");
+    let meta_toggle = find_node(&ctx, Role::Button, "更新详情").expect("ota details toggle");
     assert!(click_node(&mut ctx, &mut target, &mut app, meta_toggle));
     let meta_texts = all_texts(&ctx);
     assert!(meta_texts.iter().any(|t| t.contains("win-x64")));
@@ -780,7 +780,7 @@ fn packages_ota_progress_closure_consent_installer_and_errors() {
     let apply_btn = find_node(&ctx, Role::Button, "应用更新").expect("apply ota");
     assert!(click_node(&mut ctx, &mut target, &mut app, apply_btn));
     assert!(app.commands.is_empty());
-    assert!(find_node(&ctx, Role::Dialog, "确认应用产品更新").is_some());
+    assert!(find_node(&ctx, Role::Dialog, "确认开始更新").is_some());
     let dialog_texts = all_texts(&ctx);
     assert!(dialog_texts.iter().any(|t| t.contains("MyPowerTools Runner")));
     assert!(dialog_texts.iter().any(|t| t.contains("完成后会自动重新打开")));
@@ -788,7 +788,7 @@ fn packages_ota_progress_closure_consent_installer_and_errors() {
     ctx.input.push_key(Key::Escape);
     render(&mut ctx, &mut target, &mut app);
     assert!(app.commands.is_empty());
-    assert!(find_node(&ctx, Role::Dialog, "确认应用产品更新").is_none());
+    assert!(find_node(&ctx, Role::Dialog, "确认开始更新").is_none());
 
     let apply_btn = find_node(&ctx, Role::Button, "应用更新").expect("apply ota again");
     assert!(click_node(&mut ctx, &mut target, &mut app, apply_btn));
@@ -874,7 +874,7 @@ fn packages_trust_metadata_and_filter_without_fabrication() {
     render(&mut ctx, &mut target, &mut app);
 
     // Only the package carrying trust metadata shows the expandable metadata panel.
-    let detail_buttons = find_nodes(&ctx, Role::Button, "信任与详情");
+    let detail_buttons = find_nodes(&ctx, Role::Button, "安全校验与详情");
     assert_eq!(detail_buttons.len(), 1, "must not fabricate trust metadata sections");
     assert!(all_texts(&ctx).iter().any(|t| t.contains("缺少有效签名")));
 
@@ -994,7 +994,7 @@ fn settings_save_failure_preserves_draft_and_validates_string_length() {
     // Host fails save -> inline retry card appears and preserves draft.
     app.snapshot["_error"] = json!("修订号冲突");
     render(&mut ctx, &mut target, &mut app);
-    assert!(all_texts(&ctx).iter().any(|t| t.contains("保存设置失败，草稿已保留")));
+    assert!(all_texts(&ctx).iter().any(|t| t.contains("保存失败，你修改的内容已保留")));
     let retry_save = find_node(&ctx, Role::Button, "重试保存").expect("retry save btn");
     assert!(click_node(&mut ctx, &mut target, &mut app, retry_save));
     assert_eq!(
@@ -1101,10 +1101,10 @@ fn narrow_viewport_renders_all_routes_cleanly_in_chinese() {
     for (route, heading) in [
         ("system", "系统总览"),
         ("settings", "设置"),
-        ("modules", "组件"),
-        ("services", "服务"),
-        ("packages", "安装包"),
-        ("permissions", "权限与审计"),
+        ("modules", "功能组件"),
+        ("services", "后台服务"),
+        ("packages", "更新与安装包"),
+        ("permissions", "权限记录"),
     ] {
         let mut app = Harness::new(rich_snapshot(route));
         render(&mut ctx, &mut target, &mut app);

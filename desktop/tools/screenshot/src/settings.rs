@@ -26,9 +26,9 @@ pub fn settings_schema_json() -> Value {
             "backend": {
                 "type": "string",
                 "title": "截图程序",
-                "enum": ["auto", "kuaika", "native"],
+                "enum": ["auto", "snow-shot", "kuaika", "native"],
                 "default": "auto",
-                "description": "auto：优先使用已有的外部截图程序，否则自动使用内置原生截图；kuaika：快咔；native：内置原生截图与标注。"
+                "description": "auto：优先使用已有的外部截图程序，否则自动使用内置原生截图；snow-shot：Snow Shot；kuaika：快咔；native：内置原生截图与标注。"
             },
             "executablePath": {
                 "type": "string",
@@ -85,7 +85,7 @@ pub fn read_launch_with_mpt(values: &Value) -> bool {
 pub fn validate_settings_json(values: &Value, env: &dyn ScreenshotEnvironment) -> Vec<String> {
     let mut messages = Vec::new();
     let backend = read_backend_id(values);
-    if !matches!(backend.as_str(), "auto" | "kuaika" | "native") {
+    if !matches!(backend.as_str(), "auto" | "snow-shot" | "kuaika" | "native") {
         messages.push("请选择受支持的截图程序。".to_string());
     }
 

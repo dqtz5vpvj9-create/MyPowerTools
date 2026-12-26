@@ -151,6 +151,7 @@ pub struct ToolSettings {
     pub codex_interval_seconds: u64,
     pub origin: String,
     pub values_path: Option<PathBuf>,
+    pub router_token_configured: bool,
     pub publisher_url_error: Option<String>,
     pub panel_url_error: Option<String>,
 }
@@ -169,6 +170,7 @@ impl Default for ToolSettings {
             codex_interval_seconds: DEFAULT_INTERVAL_SECONDS,
             origin: "contract-default".to_string(),
             values_path: None,
+            router_token_configured: false,
             publisher_url_error: None,
             panel_url_error: None,
         }
@@ -184,7 +186,7 @@ impl ToolSettings {
         self.publisher_url_error.is_none() && self.panel_url_error.is_none()
     }
 
-    /// Returns a redacted diagnostic JSON object (never contains `routerToken` or secrets).
+    /// Returns a redacted diagnostic JSON object (never contains `routerToken` value or secrets).
     pub fn to_diagnostics_json(&self) -> Value {
         serde_json::json!({
             "publisherUrl": self.publisher_url,
@@ -199,6 +201,7 @@ impl ToolSettings {
             "origin": self.origin,
             "valuesPath": self.values_path.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
             "settingsValid": self.is_valid(),
+            "routerTokenConfigured": self.router_token_configured,
             "publisherUrlError": self.publisher_url_error,
             "panelUrlError": self.panel_url_error,
             "declaredSecrets": ["routerToken"],
@@ -210,20 +213,31 @@ pub fn load_tool_settings(root: &Path, explicit_file: Option<&Path>) -> ToolSett
     let path = explicit_file
         .map(PathBuf::from)
         .or_else(|| resolve_settings_path(root));
+    let token_configured = read_router_token(path.as_deref(), Some(root)).is_some();
     let Some(path) = path else {
-        return ToolSettings::default();
+        return ToolSettings {
+            router_token_configured: token_configured,
+            ..ToolSettings::default()
+        };
     };
     let Ok(raw) = std::fs::read_to_string(&path) else {
-        return ToolSettings::default();
+        return ToolSettings {
+            router_token_configured: token_configured,
+            ..ToolSettings::default()
+        };
     };
     let trimmed = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
     let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed) else {
-        return ToolSettings::default();
+        return ToolSettings {
+            router_token_configured: token_configured,
+            ..ToolSettings::default()
+        };
     };
 
     let mut cfg = ToolSettings {
         origin: "tool-settings".to_string(),
         values_path: Some(path),
+        router_token_configured: token_configured,
         ..ToolSettings::default()
     };
 
@@ -276,9 +290,9 @@ pub fn load_tool_settings(root: &Path, explicit_file: Option<&Path>) -> ToolSett
     cfg
 }
 
-/// Validates and atomically applies a patch of non-secret tool settings.
-/// Explicitly rejects `routerToken` and any secret or unknown keys so credentials
-/// can never be written into `settings.json`.
+/// Validates and atomically applies a patch of tool settings.
+/// Stores `routerToken` in a dedicated local secret file (never in `settings.json`) while
+/// rejecting unknown secret keys so credentials cannot leak into `settings.json`.
 pub fn update_tool_settings(path: &Path, patch: &Value) -> Result<ToolSettings> {
     let Some(patch_obj) = patch.as_object() else {
         bail!("Settings update payload must be a JSON object.");
@@ -298,9 +312,26 @@ pub fn update_tool_settings(path: &Path, patch: &Value) -> Result<ToolSettings> 
         Map::new()
     };
 
+    let mut router_token_update: Option<Option<String>> = None;
+
     for (key, value) in patch_obj {
-        if key.eq_ignore_ascii_case("routertoken")
-            || key.to_ascii_lowercase().contains("secret")
+        if key.eq_ignore_ascii_case("routertoken") {
+            match value {
+                Value::Null => {
+                    router_token_update = Some(None);
+                }
+                Value::String(raw) => {
+                    let trimmed = raw.trim();
+                    if trimmed.chars().any(char::is_control) {
+                        bail!("routerToken must not contain control characters.");
+                    }
+                    router_token_update = Some((!trimmed.is_empty()).then(|| trimmed.to_string()));
+                }
+                _ => bail!("routerToken must be a string or null."),
+            }
+            continue;
+        }
+        if key.to_ascii_lowercase().contains("secret")
             || key.to_ascii_lowercase().contains("password")
             || key.to_ascii_lowercase().contains("token")
         {
@@ -348,10 +379,64 @@ pub fn update_tool_settings(path: &Path, patch: &Value) -> Result<ToolSettings> 
         }
     }
 
+    if let Some(token_opt) = router_token_update {
+        current.remove("routerToken");
+        write_router_token_file(path, token_opt.as_deref())?;
+    }
+
     let encoded = serde_json::to_vec_pretty(&Value::Object(current))
         .context("Failed to serialize updated XBRD settings")?;
     write_atomic(path, &encoded)?;
     Ok(load_tool_settings(Path::new(""), Some(path)))
+}
+
+pub fn router_token_file_path(settings_path: &Path) -> PathBuf {
+    settings_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("router.token")
+}
+
+fn write_router_token_file(settings_path: &Path, token: Option<&str>) -> Result<()> {
+    let token_path = router_token_file_path(settings_path);
+    match token.filter(|s| !s.trim().is_empty()) {
+        Some(value) => {
+            write_atomic(&token_path, value.trim().as_bytes())?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600));
+            }
+        }
+        None => {
+            if token_path.exists() {
+                let _ = std::fs::remove_file(&token_path);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Reads the configured `routerToken` from the local secret file (beside `settings_path` or
+/// under the tool data root), falling back to `XBRD_ROUTER_TOKEN`.
+pub fn read_router_token(settings_path: Option<&Path>, root: Option<&Path>) -> Option<String> {
+    let mut candidates = Vec::new();
+    if let Some(sp) = settings_path {
+        candidates.push(router_token_file_path(sp));
+    }
+    if let Some(r) = root.filter(|p| !p.as_os_str().is_empty()) {
+        candidates.push(resolve_tool_data_root(r).join("router.token"));
+        candidates.push(r.join("modules").join("xbrd").join("router.token"));
+    }
+    for path in candidates {
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && !trimmed.chars().any(char::is_control) {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    read_router_token_env()
 }
 
 pub fn resolve_settings_path(root: &Path) -> Option<PathBuf> {

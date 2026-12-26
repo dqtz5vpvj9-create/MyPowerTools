@@ -64,21 +64,21 @@ impl Route {
         match self {
             Route::System => "系统总览",
             Route::Settings => "设置",
-            Route::Modules => "组件",
-            Route::Services => "服务",
-            Route::Packages => "安装包",
-            Route::Permissions => "权限与审计",
+            Route::Modules => "功能组件",
+            Route::Services => "后台服务",
+            Route::Packages => "更新与安装包",
+            Route::Permissions => "权限记录",
         }
     }
 
     pub(crate) fn description(self) -> &'static str {
         match self {
-            Route::System => "统一管理组件、服务、安装包、设置与权限审计。",
-            Route::Settings => "外观主题、模块结构化配置、修订校验与快捷键入口。",
-            Route::Modules => "启用或停用组件；停用会停止后台任务并保留已保存配置。",
-            Route::Services => "查看独立后台服务状态、自启动配置与错误详情，执行启停与重启。",
-            Route::Packages => "检查并应用产品更新，查验包信任元数据，修复、回滚或卸载安装包。",
-            Route::Permissions => "审阅 Broker 特权操作记录、执行结果与授权原因。",
+            Route::System => "集中管理功能组件、后台服务、软件更新、设置与权限记录。",
+            Route::Settings => "调整外观主题、各工具设置与快捷键。",
+            Route::Modules => "开启或关闭各项功能组件，关闭后仍会保留你的设置。",
+            Route::Services => "查看后台服务运行状态与开机自启设置，支持一键启动、停止或重启。",
+            Route::Packages => "检查并升级到最新版本，管理内置工具与已安装的扩展包。",
+            Route::Permissions => "查看需要系统权限的操作历史、执行结果与说明。",
         }
     }
 
@@ -180,9 +180,9 @@ impl ServiceEntry {
 
     pub(crate) fn execution_mode_label(&self) -> String {
         match self.execution_mode.trim().to_ascii_lowercase().as_str() {
-            "managed" => "托管进程".to_owned(),
-            "process" => "独立进程".to_owned(),
-            "embedded" => "内置任务".to_owned(),
+            "managed" => "独立运行".to_owned(),
+            "process" => "独立运行".to_owned(),
+            "embedded" => "内置运行".to_owned(),
             "external" => "外部服务".to_owned(),
             other => other.to_owned(),
         }
@@ -549,34 +549,32 @@ impl OtaSnapshot {
             return Err(reason);
         }
         if self.available != Some(true) {
-            return Err("当前没有可应用的更新，请先重新检查更新。");
+            return Err("当前没有可安装的更新，请先重新检查。");
         }
         match self.signed {
             Some(true) => {}
-            Some(false) => return Err("更新源未签名，已阻止应用更新。"),
-            None => return Err("缺少更新源签名状态，请重新检查更新。"),
+            Some(false) => return Err("更新文件未通过安全校验，已停止更新。"),
+            None => return Err("缺少安全校验信息，请重新检查更新。"),
         }
         let channel = self
             .channel
             .as_deref()
-            .map(|raw| {
-                parse_valid_channel(raw).ok_or("更新渠道无效或不支持 local 渠道，已阻止应用更新。")
-            })
+            .map(|raw| parse_valid_channel(raw).ok_or("更新通道无效，已停止更新。"))
             .transpose()?;
         let current_version = self
             .current_version
             .as_deref()
             .filter(|v| parse_ota_version(v).is_some())
-            .ok_or("缺少有效的当前版本信息（需为 major.minor.patch），请重新检查更新。")?
+            .ok_or("缺少有效的当前版本号，请重新检查更新。")?
             .to_owned();
         let latest_version = self
             .latest_version
             .as_deref()
             .filter(|v| parse_ota_version(v).is_some())
-            .ok_or("缺少有效的目标版本信息（需为 major.minor.patch），请重新检查更新。")?
+            .ok_or("缺少有效的目标版本号，请重新检查更新。")?
             .to_owned();
         if parse_ota_version(&latest_version) <= parse_ota_version(&current_version) {
-            return Err("目标版本不高于当前版本，已阻止应用更新。");
+            return Err("当前已是最新版本，无需更新。");
         }
         let overlay_version = match self.mode.as_deref() {
             Some("dev-overlay") => Some(
@@ -585,7 +583,7 @@ impl OtaSnapshot {
                     .unwrap_or_else(|| "dev-overlay".to_owned()),
             ),
             Some(_) if self.overlay_version.is_some() => {
-                return Err("安装模式与开发覆盖标记不一致，请重新检查更新。");
+                return Err("版本信息不一致，请重新检查更新。");
             }
             _ => self.overlay_version.clone(),
         };
@@ -593,19 +591,19 @@ impl OtaSnapshot {
             .as_deref()
             .is_some_and(|v| valid_consent_text(v, 128).is_none())
         {
-            return Err("开发覆盖标记无效，已阻止应用更新。");
+            return Err("版本标记异常，已停止更新。");
         }
         let installer_name = match &self.package_state {
             OtaPackageState::Valid { asset } => Some(asset.clone()),
             OtaPackageState::Null => None,
             OtaPackageState::Invalid => {
-                return Err("更新检查返回了无效的安装包信息，已阻止应用更新。");
+                return Err("安装包信息无效，已停止更新。");
             }
             OtaPackageState::Absent => self
                 .installer
                 .as_ref()
                 .and_then(|i| i.file_name.as_deref().or(i.name.as_deref()))
-                .map(|raw| valid_consent_text(raw, 256).ok_or("安装包名称无效，已阻止应用更新。"))
+                .map(|raw| valid_consent_text(raw, 256).ok_or("安装包名称异常，已停止更新。"))
                 .transpose()?,
         };
         Ok((
@@ -715,8 +713,8 @@ impl FieldKind {
             FieldKind::Integer => "整数",
             FieldKind::Number => "数值",
             FieldKind::Enum => "选项",
-            FieldKind::Object => "JSON 对象",
-            FieldKind::Array => "JSON 数组",
+            FieldKind::Object => "高级配置",
+            FieldKind::Array => "列表配置",
         }
     }
 }
@@ -877,7 +875,7 @@ impl SnapshotData {
             return Some("更新检查信息已清空或失效，请取消后重新检查更新。");
         };
         if ota.is_busy() {
-            return Some("更新器正在执行其他任务，请等待完成后重新确认。");
+            return Some("正在处理其他更新任务，请稍候再试。");
         }
         match ota.validated_apply_target() {
             Err(reason) => Some(reason),
@@ -959,26 +957,44 @@ pub(crate) fn format_number(value: f64) -> String {
     }
 }
 
+pub(crate) fn channel_label(raw: &str) -> &str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "stable" => "正式版",
+        "beta" => "公测版",
+        "nightly" | "canary" | "dev" => "测试版",
+        _ => raw.trim(),
+    }
+}
+
+pub(crate) fn install_mode_label(raw: &str) -> &str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "installed" => "正式安装版",
+        "dev-overlay" => "测试覆盖版",
+        "portable" => "便携版",
+        _ => raw.trim(),
+    }
+}
+
 pub(crate) fn state_label(raw: &str) -> String {
     match raw.trim().to_ascii_lowercase().as_str() {
         "active" | "running" => "运行中".to_owned(),
         "inactive" | "stopped" => "已停止".to_owned(),
         "activating" | "starting" => "启动中".to_owned(),
         "deactivating" | "stopping" => "停止中".to_owned(),
-        "degraded" => "降级".to_owned(),
+        "degraded" => "部分异常".to_owned(),
         "warning" | "warn" => "警告".to_owned(),
-        "failed" | "error" => "故障".to_owned(),
+        "failed" | "error" => "异常".to_owned(),
         "disabled" => "已停用".to_owned(),
         "enabled" => "已启用".to_owned(),
         "ready" => "已就绪".to_owned(),
         "healthy" | "ok" => "正常".to_owned(),
-        "trusted" | "installed" | "verified" => "已信任".to_owned(),
-        "local-trust" => "本地信任".to_owned(),
-        "signature-hook" => "已附签名钩子".to_owned(),
-        "unsigned-local-trust" => "未签名本地包".to_owned(),
-        "missing-signature" => "缺少签名".to_owned(),
-        "invalid-trust-manifest" => "信任清单无效".to_owned(),
-        "untrusted" | "tampered" => "未受信任".to_owned(),
+        "trusted" | "installed" | "verified" => "安全可信".to_owned(),
+        "local-trust" => "本地可信".to_owned(),
+        "signature-hook" => "已通过安全校验".to_owned(),
+        "unsigned-local-trust" => "本地未校验".to_owned(),
+        "missing-signature" => "未通过安全校验".to_owned(),
+        "invalid-trust-manifest" => "校验文件异常".to_owned(),
+        "untrusted" | "tampered" => "存在安全风险".to_owned(),
         "conflict" => "冲突".to_owned(),
         "registered" => "已注册".to_owned(),
         "allowed" | "allow" | "approved" => "已允许".to_owned(),
@@ -1453,7 +1469,7 @@ fn opt_consent_text(
 
 fn parse_ota_targets(value: &Value, invalid: &mut Option<&'static str>) -> Vec<OtaCloseTarget> {
     let Some(items) = value.as_array() else {
-        invalid.get_or_insert("关闭目标列表格式无效，已阻止应用更新。");
+        invalid.get_or_insert("待关闭程序列表异常，已停止更新。");
         return Vec::new();
     };
     let mut seen = std::collections::BTreeSet::new();
@@ -1478,11 +1494,11 @@ fn parse_ota_targets(value: &Value, invalid: &mut Option<&'static str>) -> Vec<O
             _ => None,
         };
         let Some(target) = target else {
-            invalid.get_or_insert("关闭目标列表包含无效条目，已阻止应用更新。");
+            invalid.get_or_insert("待关闭程序列表异常，已停止更新。");
             continue;
         };
         if !seen.insert(target.id.to_ascii_lowercase()) {
-            invalid.get_or_insert("关闭目标列表包含重复 ID，已阻止应用更新。");
+            invalid.get_or_insert("待关闭程序列表异常，已停止更新。");
             continue;
         }
         out.push(target);
@@ -1516,12 +1532,12 @@ fn parse_ota_closure(ota: &Value, invalid: &mut Option<&'static str>) -> Option<
                     None | Some(Value::Null) => None,
                     Some(Value::Bool(b)) => Some(*b),
                     Some(_) => {
-                        invalid.get_or_insert("关闭目标空列表标记格式无效，已阻止应用更新。");
+                        invalid.get_or_insert("待关闭程序列表异常，已停止更新。");
                         None
                     }
                 };
                 if explicit_empty_raw.is_some_and(|flag| flag != targets.is_empty()) {
-                    invalid.get_or_insert("关闭目标空列表标记与目标列表不一致，已阻止应用更新。");
+                    invalid.get_or_insert("待关闭程序列表异常，已停止更新。");
                 }
                 let explicit_empty = explicit_empty_raw
                     .unwrap_or(targets_node.is_some_and(Value::is_array) && targets.is_empty());
@@ -1545,7 +1561,7 @@ fn parse_ota_closure(ota: &Value, invalid: &mut Option<&'static str>) -> Option<
                 }
             }
             _ => {
-                invalid.get_or_insert("关闭目标信息格式无效，已阻止应用更新。");
+                invalid.get_or_insert("待关闭程序信息异常，已停止更新。");
             }
         }
     }
@@ -1695,12 +1711,11 @@ fn parse_ota(value: Option<&Value>) -> Option<OtaSnapshot> {
             None | Some(Value::Null) => {}
             Some(Value::String(s)) if !s.chars().any(char::is_control) => {
                 if key == "channel" && parse_valid_channel(s).is_none() {
-                    invalid_reason
-                        .get_or_insert("更新渠道无效或不支持 local 渠道，已阻止应用更新。");
+                    invalid_reason.get_or_insert("更新通道无效，已停止更新。");
                 }
             }
             Some(_) => {
-                invalid_reason.get_or_insert("更新检查字段格式无效，请重新检查更新。");
+                invalid_reason.get_or_insert("更新信息格式异常，请重新检查更新。");
             }
         }
     }
@@ -1715,14 +1730,14 @@ fn parse_ota(value: Option<&Value>) -> Option<OtaSnapshot> {
     .iter()
     .any(|k| ota.get(*k).is_some_and(|v| !v.is_null() && !v.is_boolean()))
     {
-        invalid_reason.get_or_insert("更新检查状态字段格式无效，请重新检查更新。");
+        invalid_reason.get_or_insert("更新状态异常，请重新检查更新。");
     }
     if let (Some(a), Some(b)) = (
         get_opt_bool(ota, "available"),
         get_opt_bool(ota, "updateAvailable"),
     ) && a != b
     {
-        invalid_reason.get_or_insert("更新可用状态字段不一致，请重新检查更新。");
+        invalid_reason.get_or_insert("更新状态不一致，请重新检查更新。");
     }
     let installer_meta_invalid = match ota.get("installer") {
         None | Some(Value::Null) | Some(Value::String(_)) => false,
@@ -1764,14 +1779,13 @@ fn parse_ota(value: Option<&Value>) -> Option<OtaSnapshot> {
             .and_then(|s| valid_consent_text(s, 256))
             .map_or_else(
                 || {
-                    invalid_reason
-                        .get_or_insert("更新检查返回了无效的安装包信息，已阻止应用更新。");
+                    invalid_reason.get_or_insert("安装包信息无效，已停止更新。");
                     OtaPackageState::Invalid
                 },
                 |asset| OtaPackageState::Valid { asset },
             ),
         Some(_) => {
-            invalid_reason.get_or_insert("更新检查返回了无效的安装包信息，已阻止应用更新。");
+            invalid_reason.get_or_insert("安装包信息无效，已停止更新。");
             OtaPackageState::Invalid
         }
     };
@@ -2173,7 +2187,7 @@ mod tests {
         assert_eq!(snap.services[0].ready, Some(true));
         assert_eq!(snap.services[0].version.as_deref(), Some("2.1.0"));
         assert_eq!(snap.services[1].autostart, None);
-        assert_eq!(snap.services[1].execution_mode_label(), "内置任务");
+        assert_eq!(snap.services[1].execution_mode_label(), "内置运行");
 
         let ota = snap.ota.as_ref().expect("ota parsed");
         assert_eq!(ota.current_version.as_deref(), Some("1.0.0"));

@@ -52,7 +52,7 @@ fn client_snapshot_and_log_schema_map_cleanly_and_redact_secrets() {
     let mut ctx = Context::new(Theme { motion: 0.0, ..Theme::light().with_base_color(BaseColor::Slate) });
     let mut app = Harness { page: Page::default(), snapshot: host_snapshot() };
     ctx.frame(&mut target, &mut app);
-    assert!(has_text(&ctx, "通知 (2)") && has_text(&ctx, "2 未读") && !has_text(&ctx, "已淘汰"));
+    assert!(has_text(&ctx, "通知 (2)") && has_text(&ctx, "2 未读") && !has_text(&ctx, "已清理"));
     click(&mut ctx, &mut target, &mut app, Role::RadioButton, "未读");
     assert!(has_text(&ctx, "2026-12-26 09:05:00") && has_text(&ctx, "—"));
     let note = click(&mut ctx, &mut target, &mut app, Role::Button, "复制详情").clipboard.unwrap_or_default();
@@ -74,10 +74,10 @@ fn client_snapshot_and_log_schema_map_cleanly_and_redact_secrets() {
     app.snapshot["_route"] = json!("diagnostics");
     app.snapshot["connected"] = json!(false); // simulates lib.rs Message::Offline over stale diagnostics.connected=true
     ctx.frame(&mut target, &mut app);
-    assert!(has_text(&ctx, "核心未连接") && has_text(&ctx, "已禁用") && has_text(&ctx, "access_key=****") && !has_text(&ctx, "diag-secret"));
+    assert!(has_text(&ctx, "服务未连接") && has_text(&ctx, "已禁用") && has_text(&ctx, "access_key=****") && !has_text(&ctx, "diag-secret"));
     click(&mut ctx, &mut target, &mut app, Role::Tab, "进程 (1)");
     assert!(click(&mut ctx, &mut target, &mut app, Role::Button, "复制进程列表").clipboard.unwrap_or_default().contains("mpt-core\tPID=—\tMEM=52.4 MiB\tCPU=-"));
-    click(&mut ctx, &mut target, &mut app, Role::Tab, "提权审计 (1");
+    click(&mut ctx, &mut target, &mut app, Role::Tab, "权限记录 (1");
     let audit = click(&mut ctx, &mut target, &mut app, Role::Button, "复制详情").clipboard.unwrap_or_default();
     assert!(audit.contains("cookie=****") && !audit.contains("audit-secret"));
 }

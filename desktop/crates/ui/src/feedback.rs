@@ -130,12 +130,12 @@ pub fn inline_banner(ui: &mut Ui<'_>, spec: BannerSpec<'_>) -> BannerOutcome {
             false
         };
         let dismissed = if spec.dismissible {
-            ui.button("Dismiss")
+            ui.button("关闭")
                 .icon(IconName::Close)
                 .icon_only()
                 .ghost()
                 .small()
-                .tooltip("Dismiss")
+                .tooltip("关闭")
                 .clicked()
         } else {
             false
@@ -394,7 +394,7 @@ pub fn progress_row(
                         .tabular_nums(true)
                         .text_color(t.muted_foreground);
                 } else {
-                    ui.text("Working…")
+                    ui.text("处理中…")
                         .text_sm()
                         .text_color(t.muted_foreground);
                 }

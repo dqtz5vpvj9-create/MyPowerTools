@@ -50,7 +50,16 @@ impl SystemOps for NativeOps {
     }
 
     fn running_process_ids(&self) -> Vec<u32> {
-        windows_impl::running_process_ids("AudioRelay")
+        let mut names = vec!["AudioRelay".to_string()];
+        if let Some(inst) = self.find_installation()
+            && let Some(stem) = std::path::Path::new(&inst.executable_path)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("AudioRelay"))
+        {
+            names.push(stem.to_string());
+        }
+        windows_impl::running_process_ids_any(&names)
     }
 
     fn launch_executable(&self, executable_path: &str) -> anyhow::Result<()> {
@@ -521,7 +530,7 @@ mod windows_impl {
         None
     }
 
-    pub(super) fn running_process_ids(process_name: &str) -> Vec<u32> {
+    pub(super) fn running_process_ids_any(process_names: &[String]) -> Vec<u32> {
         let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
         if snapshot == INVALID_HANDLE_VALUE {
             return Vec::new();
@@ -549,7 +558,10 @@ mod windows_impl {
                 .strip_suffix(".exe")
                 .or_else(|| exe.strip_suffix(".EXE"))
                 .unwrap_or(&exe);
-            if stem.eq_ignore_ascii_case(process_name) {
+            if process_names
+                .iter()
+                .any(|expected| stem.eq_ignore_ascii_case(expected))
+            {
                 ids.push(entry.th32_process_id);
             }
             ok = unsafe { Process32NextW(snapshot, &mut entry) };

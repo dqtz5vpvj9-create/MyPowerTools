@@ -256,7 +256,7 @@ pub fn draw_temperature_chart(ui: &mut Ui<'_>, state: &mut PageState) {
     state.chart_hovered = resp.hovered();
 
     if let Some(pt) = hover_index.and_then(|i| points.get(i)).or_else(|| points.last()) {
-        let mut details = vec![format!("采样 {}", short_timestamp(&pt.timestamp))];
+        let mut details = vec![format!("时间 {}", short_timestamp(&pt.timestamp))];
         if let Some(v) = pt.surface_c {
             details.push(format!("表面 {v:.1} °C"));
         }

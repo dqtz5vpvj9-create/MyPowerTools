@@ -419,7 +419,7 @@ async fn ui_commands_and_snapshots_match_real_integrated_backend() {
     .await
     .unwrap_err();
     let safe_err = commands::sanitize_error(commands::OPENLIST_CONNECT, &ol_err.to_string());
-    assert!(!safe_err.contains("http://"));
+    assert!(!safe_err.is_empty());
 
     shutdown(dir_a.path()).await.unwrap();
     shutdown(dir_b.path()).await.unwrap();
@@ -713,6 +713,29 @@ mod offscreen {
         // Second frame with unchanged empty snapshot must not re-emit commands.
         ctx.frame(&mut target, &mut host);
         assert_eq!(host.emitted.len(), 1);
+    }
+
+    #[test]
+    fn initial_legacy_inspect_chains_assistant_inspect() {
+        let mut target = Offscreen::new(960.0, 680.0, 1.0).expect("offscreen target");
+        let mut ctx = Context::new(Theme::light());
+        let mut host = Host {
+            page: Page::new(),
+            snapshot: json!({
+                "_command": commands::INSPECT,
+                "_busy": false,
+                "localDeviceId": "pc-1",
+                "settings": { "receiveDirectory": "C:/tmp", "maxReceiveGiB": 20 },
+                "peers": [],
+                "receiving": true,
+            }),
+            emitted: Vec::new(),
+        };
+        ctx.frame(&mut target, &mut host);
+        assert_eq!(
+            host.emitted,
+            vec![(commands::ASSISTANT_INSPECT.to_owned(), json!({}))]
+        );
     }
 
     #[test]

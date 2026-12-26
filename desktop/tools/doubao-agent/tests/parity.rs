@@ -477,39 +477,13 @@ async fn run_rejects_wrong_unit_id() {
 }
 
 #[tokio::test]
-async fn mutating_commands_require_explicit_user_approval() {
-    let dir = TempDir::new("approval-gate");
+async fn mutating_commands_and_legacy_ipc_work_directly_without_user_approved_flag() {
+    let dir = TempDir::new("direct-commands");
     let controller = FakeController::safe(true);
     let controller_ref = Arc::clone(&controller);
     let env = make_env(&dir, 1, controller);
 
-    for cmd in [
-        "doubao-agent.runtime.start",
-        "doubao-agent.runtime.stop",
-        "doubao-agent.runtime.restart",
-        "doubao-agent.task.run",
-    ] {
-        let res = execute_with_env(&env, cmd, json!({})).await.unwrap();
-        assert_eq!(res["operation"]["success"], false, "{cmd} must require approval");
-        assert_eq!(res["operation"]["technicalDetails"], "approval-required");
-
-        let explicit_false = execute_with_env(&env, cmd, json!({"userApproved": false}))
-            .await
-            .unwrap();
-        assert_eq!(explicit_false["operation"]["technicalDetails"], "approval-required");
-    }
-
-    for overlay_cmd in ["show", "hide", "self-test"] {
-        let res = execute_with_env(
-            &env,
-            "doubao-agent.overlay.action",
-            json!({"command": overlay_cmd}),
-        )
-        .await
-        .unwrap();
-        assert_eq!(res["operation"]["technicalDetails"], "approval-required");
-    }
-
+    // Session save with autoStartEnabled works immediately without userApproved.
     let auto_start_res = execute_with_env(
         &env,
         "doubao-agent.session.save",
@@ -517,26 +491,41 @@ async fn mutating_commands_require_explicit_user_approval() {
     )
     .await
     .unwrap();
-    assert_eq!(auto_start_res["operation"]["technicalDetails"], "approval-required");
-    assert_eq!(auto_start_res["session"]["autoStartEnabled"], false);
+    assert_eq!(auto_start_res["operation"]["success"], true);
+    assert_eq!(auto_start_res["session"]["autoStartEnabled"], true);
 
+    // Config save with restartIfOwned works directly without userApproved.
     let cfg_restart_res = execute_with_env(
         &env,
         "doubao-agent.config.save",
         json!({
-            "arkApiKey": "must-not-be-written",
+            "arkApiKey": "direct-save-key-1234",
             "plannerApiBaseUrl": "https://ark.example.test/api/v3",
             "restartIfOwned": true
         }),
     )
     .await
     .unwrap();
-    assert_eq!(cfg_restart_res["operation"]["technicalDetails"], "approval-required");
-    assert!(!env.state.paths.secret_file.exists());
+    assert_ne!(
+        cfg_restart_res["operation"]["technicalDetails"],
+        "approval-required"
+    );
+    assert!(env.state.paths.secret_file.exists());
 
-    // IPC mutating commands also require explicit approval.
+    // Legacy IPC commands work directly without userApproved, and `state` probes live.
     let state = shared_state(dir.path());
     let cancel = CancellationToken::new();
+    let live_state = handle_controller_request(
+        &json!({"command": "state"}),
+        &state,
+        controller_ref.as_ref(),
+        &cancel,
+    )
+    .await;
+    assert_eq!(live_state["ok"], true);
+    assert!(live_state["data"].get("idle").is_none());
+    assert!(live_state["data"].get("checkedAt").is_some());
+
     for ipc_cmd in ["start", "stop", "restart"] {
         let resp = handle_controller_request(
             &json!({"command": ipc_cmd}),
@@ -546,12 +535,11 @@ async fn mutating_commands_require_explicit_user_approval() {
         )
         .await;
         assert_eq!(resp["ok"], true);
-        assert_eq!(resp["data"]["success"], false);
-        assert_eq!(resp["data"]["technicalDetails"], "approval-required");
+        assert_eq!(resp["data"]["success"], true, "ipc {ipc_cmd} should succeed");
     }
 
-    assert_eq!(controller_ref.starts.load(Ordering::SeqCst), 0);
-    assert_eq!(controller_ref.stops.load(Ordering::SeqCst), 0);
+    assert!(controller_ref.starts.load(Ordering::SeqCst) >= 2);
+    assert!(controller_ref.stops.load(Ordering::SeqCst) >= 2);
 }
 
 #[tokio::test]

@@ -91,6 +91,16 @@ pub fn is_allowlisted_service_name(name: &str) -> bool {
     )
 }
 
+fn action_for_service_name(name: &str) -> Option<CleanupAction> {
+    match name {
+        "DoSvc" => Some(CleanupAction::DeliveryOptimization),
+        "NVDisplay.ContainerLocalSystem" => Some(CleanupAction::NvidiaContainer),
+        "WSearch" => Some(CleanupAction::WindowsSearch),
+        "TermService" | "UmRdpService" | "SessionEnv" => Some(CleanupAction::RemoteDesktop),
+        _ => None,
+    }
+}
+
 pub struct CleanupCoordinator {
     state_dir: PathBuf,
 }
@@ -634,12 +644,25 @@ impl CleanupCoordinator {
         confirmed: bool,
         cancel: &CancellationToken,
     ) -> Result<serde_json::Value> {
+        self.apply_rollback_with_broker(rollback_id, confirmed, None, cancel)
+            .await
+    }
+
+    /// Applies an allowlisted rollback record, delegating `ServiceState` restoration through
+    /// `mpt-broker` when the current process is not already elevated.
+    pub async fn apply_rollback_with_broker(
+        &self,
+        rollback_id: &str,
+        confirmed: bool,
+        broker_gateway: Option<Arc<dyn BrokerGateway>>,
+        cancel: &CancellationToken,
+    ) -> Result<serde_json::Value> {
         if !is_hex(rollback_id, 32) {
             anyhow::bail!("[validation.failed] rollbackId 必须为 32 位十六进制字符串。");
         }
         let locks = locks_for_root(&self.state_dir);
-        let _mem = locks.state_lock.lock().await;
-        let _xproc = CrossProcessLock::acquire_async(&self.state_dir).await?;
+        let mut mem_guard = Some(locks.state_lock.lock().await);
+        let mut xproc_guard = Some(CrossProcessLock::acquire_async(&self.state_dir).await?);
 
         let mut records = read_rollback_records(&self.state_dir);
         let Some(idx) = records.iter().position(|r| r.rollback_id == rollback_id) else {
@@ -724,31 +747,163 @@ impl CleanupCoordinator {
                     }
                 }
                 #[cfg(windows)]
-                {
-                    if !crate::win_ffi::is_administrator() {
+                let direct_elevated = crate::win_ffi::is_administrator();
+                #[cfg(not(windows))]
+                let direct_elevated = false;
+
+                if direct_elevated {
+                    #[cfg(windows)]
+                    {
+                        let res = win_service::restore_services(&record.services, cancel).await?;
+                        let ok = res.iter().all(|(_, ok, _)| *ok);
+                        let detail = res
+                            .iter()
+                            .map(|(n, ok, m)| {
+                                format!("{n}: {} ({m})", if *ok { "已恢复" } else { "失败" })
+                            })
+                            .collect::<Vec<_>>()
+                            .join("；");
+                        (ok, detail)
+                    }
+                    #[cfg(not(windows))]
+                    unreachable!()
+                } else if let Some(gateway) = broker_gateway {
+                    let mut actions_to_restore: Vec<CleanupAction> = Vec::new();
+                    for item in &record.services {
+                        if !item.previous_running {
+                            continue;
+                        }
+                        if let Some(action) = action_for_service_name(&item.service_name)
+                            && !actions_to_restore.contains(&action)
+                        {
+                            actions_to_restore.push(action);
+                        }
+                    }
+                    if actions_to_restore.is_empty() {
+                        (true, "回滚前服务未处于运行状态，无需重启。".to_string())
+                    } else {
+                        let saved_pending_bytes = std::fs::read(self.pending_plan_path()).ok();
+                        let mut all_ok = true;
+                        let mut summaries = Vec::new();
+                        let mut broker_err: Option<anyhow::Error> = None;
+
+                        for action in actions_to_restore {
+                            let (scope, impact, requires_admin, may_disconnect) =
+                                describe(action, &[]);
+                            let now = now_utc_ticks();
+                            let expires = now.saturating_add(10 * TICKS_PER_MINUTE);
+                            let temp_plan = CleanupPlan {
+                                plan_id: random_id_hex32()?,
+                                confirmation_token: random_token_hex8()?,
+                                action,
+                                created_at_utc: format_utc_ticks(now),
+                                expires_at_utc: format_utc_ticks(expires),
+                                targets: Vec::new(),
+                                scope,
+                                impact,
+                                requires_administrator: requires_admin,
+                                may_disconnect_session: may_disconnect,
+                                risk: RemediationRisk::Moderate,
+                                is_reversible: action != CleanupAction::RemoteDesktop,
+                                preconditions: Vec::new(),
+                                verification_plan: "通过 Broker 恢复服务运行状态。".to_string(),
+                                recovery_plan: "失败时请检查 Windows 服务管理器。".to_string(),
+                                mcp_evidence: Vec::new(),
+                            };
+                            let req = build_cleaner_restart_request(
+                                &self.state_dir,
+                                &temp_plan.plan_id,
+                                action,
+                                &temp_plan.confirmation_token,
+                                may_disconnect,
+                                true,
+                                "user-confirmed service state rollback via mpt-broker",
+                            )?;
+                            let plan_bytes = serde_json::to_vec_pretty(&temp_plan)?;
+                            write_atomically(&self.pending_plan_path(), &plan_bytes)?;
+
+                            // Release locks before invoking mpt-broker to prevent cross-process deadlock.
+                            drop(xproc_guard.take());
+                            drop(mem_guard.take());
+
+                            let run_res = run_service_restart_via_broker(
+                                Arc::clone(&gateway),
+                                req,
+                                cancel.clone(),
+                            )
+                            .await;
+
+                            mem_guard = Some(locks.state_lock.lock().await);
+                            xproc_guard = Some(CrossProcessLock::acquire_async(&self.state_dir).await?);
+
+                            match run_res {
+                                Ok(exec_res) => {
+                                    if !exec_res.succeeded {
+                                        all_ok = false;
+                                    }
+                                    let item_summary = exec_res
+                                        .items
+                                        .iter()
+                                        .map(|i| {
+                                            format!(
+                                                "{}: {} ({})",
+                                                i.target,
+                                                if i.succeeded { "已恢复" } else { "失败" },
+                                                i.message
+                                            )
+                                        })
+                                        .collect::<Vec<_>>()
+                                        .join("；");
+                                    summaries.push(if item_summary.is_empty() {
+                                        exec_res.verification_summary
+                                    } else {
+                                        item_summary
+                                    });
+                                }
+                                Err(err) => {
+                                    broker_err = Some(err);
+                                    break;
+                                }
+                            }
+                        }
+
+                        // Restore any previous pending-cleanup.json that existed before rollback.
+                        match saved_pending_bytes {
+                            Some(bytes) => {
+                                let _ = write_atomically(&self.pending_plan_path(), &bytes);
+                            }
+                            None => {
+                                let _ = std::fs::remove_file(self.pending_plan_path());
+                            }
+                        }
+
+                        if let Some(err) = broker_err {
+                            return Err(err);
+                        }
+                        records = read_rollback_records(&self.state_dir);
+                        (all_ok, summaries.join("；"))
+                    }
+                } else {
+                    #[cfg(windows)]
+                    {
                         anyhow::bail!(
-                            "[permission.required] 恢复 Windows 服务需要管理员权限；当前进程不会自动提权。"
+                            "[permission.required] 恢复 Windows 服务需要管理员权限，且未配置可用的 Broker 通道。"
                         );
                     }
-                    let res = win_service::restore_services(&record.services, cancel).await?;
-                    let ok = res.iter().all(|(_, ok, _)| *ok);
-                    let detail = res
-                        .iter()
-                        .map(|(n, ok, m)| format!("{n}: {} ({m})", if *ok { "已恢复" } else { "失败" }))
-                        .collect::<Vec<_>>()
-                        .join("；");
-                    (ok, detail)
-                }
-                #[cfg(not(windows))]
-                {
-                    let _ = cancel;
-                    anyhow::bail!("[platform.unsupported] 服务状态回滚仅支持 Windows。");
+                    #[cfg(not(windows))]
+                    {
+                        let _ = cancel;
+                        anyhow::bail!("[platform.unsupported] 服务状态回滚仅支持 Windows。");
+                    }
                 }
             }
         };
 
-        records[idx].applied = succeeded;
-        records[idx].applied_at_utc = succeeded.then(now_rfc3339);
+        let _ = (&mem_guard, &xproc_guard);
+        if let Some(target_idx) = records.iter().position(|r| r.rollback_id == rollback_id) {
+            records[target_idx].applied = succeeded;
+            records[target_idx].applied_at_utc = succeeded.then(now_rfc3339);
+        }
         if let Some(extra) = displaced_record {
             records.push(extra);
             if records.len() > 64 {

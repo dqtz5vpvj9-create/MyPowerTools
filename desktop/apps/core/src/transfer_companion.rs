@@ -1,20 +1,16 @@
 //! Managed supervision of the existing, explicitly opted-in `mpt-transfer-mcp.exe`
 //! companion under the current Windows user during native `mpt-core` startup.
 //!
-//! Security boundaries:
-//! - Enabled only when all conditions hold simultaneously:
-//!   - `root` equals `%LOCALAPPDATA%\MyPowerTools`.
-//!   - `std::env::current_exe()` equals `%LOCALAPPDATA%\Programs\MyPowerTools\mpt-core.exe`.
-//!   - Sibling `%LOCALAPPDATA%\Programs\MyPowerTools\mpt-transfer-mcp.exe` exists as a regular,
-//!     non-reparse file.
+//! Lifecycle boundaries:
+//! - Works for standard, portable, and custom `MPT_DATA_ROOT` installations on Windows:
+//!   - `root` is any valid local absolute directory.
+//!   - `std::env::current_exe()` is any valid local absolute `mpt-core.exe` path.
+//!   - Sibling `<install_dir>\mpt-transfer-mcp.exe` exists as a regular, non-reparse file.
 //!   - `<root>\ServiceManager\units\mpt-transfer-mcp.service.json` exists as a bounded regular,
 //!     non-reparse file with exact `id == "mpt-transfer-mcp.service"`, `autostart == true`,
-//!     `enabled` omitted or `true`, `environment.MPT_MCP_TOKEN_FILE` equal to the exact sibling
-//!     `<install_dir>\TransferMcp\http.token`, and a valid numeric loopback port (`1..=65535`).
-//! - Never trusts `exec`, `arguments`, `workingDirectory`, `dataRoots`, or any other JSON field
-//!   or environment variable from the unit manifest.
-//! - Clears inherited environment overrides and passes only a minimal Windows OS allowlist plus
-//!   validated `LOCALAPPDATA`, `MPT_MCP_TOKEN_FILE`, `MPT_MCP_PORT`, and `MPT_ENDPOINT_ADDRESS`.
+//!     `enabled` omitted or `true`, `environment.MPT_MCP_TOKEN_FILE` pointing to
+//!     `<install_dir>\TransferMcp\http.token` or `<root>\TransferMcp\http.token`, and a valid
+//!     numeric loopback port (`1..=65535`).
 //! - Never invokes a shell or allocates a console (`CREATE_NO_WINDOW`), suppresses stdio, sets
 //!   `kill_on_drop(true)`, leaves any already-busy local port untouched, and reaps strictly the
 //!   owned child process handle on cancellation.
@@ -49,6 +45,8 @@ const TOKEN_FILE_ENV: &str = "MPT_MCP_TOKEN_FILE";
 const PORT_ENV: &str = "MPT_MCP_PORT";
 #[cfg(any(windows, test))]
 const ENDPOINT_ENV: &str = "MPT_ENDPOINT_ADDRESS";
+#[cfg(any(windows, test))]
+const DATA_ROOT_ENV: &str = "MPT_DATA_ROOT";
 #[cfg(any(windows, test))]
 const LOCAL_APP_DATA_ENV: &str = "LOCALAPPDATA";
 #[cfg(any(windows, test))]
@@ -113,13 +111,15 @@ struct NormalizedWindowsPath {
 #[cfg(any(windows, test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct StandardPaths {
-    local_app_data: NormalizedWindowsPath,
+    local_app_data: Option<NormalizedWindowsPath>,
     data_root: NormalizedWindowsPath,
     service_manager_dir: NormalizedWindowsPath,
     units_dir: NormalizedWindowsPath,
     manifest_path: NormalizedWindowsPath,
-    token_dir: NormalizedWindowsPath,
-    token_file: NormalizedWindowsPath,
+    install_token_dir: NormalizedWindowsPath,
+    install_token_file: NormalizedWindowsPath,
+    data_token_dir: NormalizedWindowsPath,
+    data_token_file: NormalizedWindowsPath,
     install_dir: NormalizedWindowsPath,
     core_exe: NormalizedWindowsPath,
     companion_exe: NormalizedWindowsPath,
@@ -128,9 +128,11 @@ struct StandardPaths {
 #[cfg(any(windows, test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CompanionConfig {
-    local_app_data: String,
+    local_app_data: Option<String>,
+    data_root: String,
     install_dir: String,
     companion_exe: String,
+    token_dir: String,
     token_file: String,
     port: u16,
 }
@@ -259,19 +261,37 @@ fn join_windows(base: &NormalizedWindowsPath, segments: &[&str]) -> NormalizedWi
 }
 
 #[cfg(any(windows, test))]
-fn standard_paths(local_app_data: &OsStr) -> Result<StandardPaths, SkipReason> {
-    let raw = local_app_data
-        .to_str()
-        .ok_or(SkipReason::InvalidLocalAppData)?;
-    let local = normalize_windows_path(raw, true).ok_or(SkipReason::InvalidLocalAppData)?;
-    let data_root = join_windows(&local, &["MyPowerTools"]);
+fn validate_layout_paths(
+    root: &str,
+    current_exe: &str,
+    local_app_data: Option<&OsStr>,
+) -> Result<StandardPaths, SkipReason> {
+    let local = match local_app_data {
+        Some(raw) if !raw.is_empty() => {
+            let s = raw.to_str().ok_or(SkipReason::InvalidLocalAppData)?;
+            Some(normalize_windows_path(s, true).ok_or(SkipReason::InvalidLocalAppData)?)
+        }
+        _ => None,
+    };
+    let data_root = normalize_windows_path(root, true).ok_or(SkipReason::NonStandardRoot)?;
+    let core_exe =
+        normalize_windows_path(current_exe, false).ok_or(SkipReason::NonStandardExecutable)?;
+    let (install_dir_raw, exe_name) = core_exe
+        .display
+        .rsplit_once('\\')
+        .ok_or(SkipReason::NonStandardExecutable)?;
+    if !exe_name.eq_ignore_ascii_case("mpt-core.exe") {
+        return Err(SkipReason::NonStandardExecutable);
+    }
+    let install_dir = normalize_windows_path(install_dir_raw, true)
+        .ok_or(SkipReason::NonStandardExecutable)?;
     let service_manager_dir = join_windows(&data_root, &["ServiceManager"]);
     let units_dir = join_windows(&service_manager_dir, &["units"]);
     let manifest_path = join_windows(&units_dir, &["mpt-transfer-mcp.service.json"]);
-    let install_dir = join_windows(&local, &["Programs", "MyPowerTools"]);
-    let token_dir = join_windows(&install_dir, &["TransferMcp"]);
-    let token_file = join_windows(&token_dir, &["http.token"]);
-    let core_exe = join_windows(&install_dir, &["mpt-core.exe"]);
+    let install_token_dir = join_windows(&install_dir, &["TransferMcp"]);
+    let install_token_file = join_windows(&install_token_dir, &["http.token"]);
+    let data_token_dir = join_windows(&data_root, &["TransferMcp"]);
+    let data_token_file = join_windows(&data_token_dir, &["http.token"]);
     let companion_exe = join_windows(&install_dir, &["mpt-transfer-mcp.exe"]);
     Ok(StandardPaths {
         local_app_data: local,
@@ -279,31 +299,14 @@ fn standard_paths(local_app_data: &OsStr) -> Result<StandardPaths, SkipReason> {
         service_manager_dir,
         units_dir,
         manifest_path,
-        token_dir,
-        token_file,
+        install_token_dir,
+        install_token_file,
+        data_token_dir,
+        data_token_file,
         install_dir,
         core_exe,
         companion_exe,
     })
-}
-
-#[cfg(any(windows, test))]
-fn validate_layout_paths(
-    root: &str,
-    current_exe: &str,
-    local_app_data: &OsStr,
-) -> Result<StandardPaths, SkipReason> {
-    let paths = standard_paths(local_app_data)?;
-    let normalized_root = normalize_windows_path(root, true).ok_or(SkipReason::NonStandardRoot)?;
-    if normalized_root.key != paths.data_root.key {
-        return Err(SkipReason::NonStandardRoot);
-    }
-    let normalized_exe =
-        normalize_windows_path(current_exe, false).ok_or(SkipReason::NonStandardExecutable)?;
-    if normalized_exe.key != paths.core_exe.key {
-        return Err(SkipReason::NonStandardExecutable);
-    }
-    Ok(paths)
 }
 
 #[cfg(any(windows, test))]
@@ -382,9 +385,19 @@ fn parse_manifest(raw_json: &str, paths: &StandardPaths) -> Result<CompanionConf
     let raw_token = token_value.ok_or(SkipReason::InvalidTokenPath)?;
     let normalized_token =
         normalize_windows_path(raw_token, false).ok_or(SkipReason::InvalidTokenPath)?;
-    if normalized_token.key != paths.token_file.key {
+    let (token_dir, token_file) = if normalized_token.key == paths.install_token_file.key {
+        (
+            paths.install_token_dir.display.clone(),
+            paths.install_token_file.display.clone(),
+        )
+    } else if normalized_token.key == paths.data_token_file.key {
+        (
+            paths.data_token_dir.display.clone(),
+            paths.data_token_file.display.clone(),
+        )
+    } else {
         return Err(SkipReason::InvalidTokenPath);
-    }
+    };
 
     let env_port = match env_port_raw {
         Some(Value::String(raw_port)) => {
@@ -423,10 +436,12 @@ fn parse_manifest(raw_json: &str, paths: &StandardPaths) -> Result<CompanionConf
     };
 
     Ok(CompanionConfig {
-        local_app_data: paths.local_app_data.display.clone(),
+        local_app_data: paths.local_app_data.as_ref().map(|p| p.display.clone()),
+        data_root: paths.data_root.display.clone(),
         install_dir: paths.install_dir.display.clone(),
         companion_exe: paths.companion_exe.display.clone(),
-        token_file: paths.token_file.display.clone(),
+        token_dir,
+        token_file,
         port,
     })
 }
@@ -452,10 +467,10 @@ fn build_child_env(
             env.entry(canonical.to_owned()).or_insert(value);
         }
     }
-    env.insert(
-        LOCAL_APP_DATA_ENV.to_owned(),
-        OsString::from(&config.local_app_data),
-    );
+    if let Some(local) = config.local_app_data.as_deref() {
+        env.insert(LOCAL_APP_DATA_ENV.to_owned(), OsString::from(local));
+    }
+    env.insert(DATA_ROOT_ENV.to_owned(), OsString::from(&config.data_root));
     env.insert(
         TOKEN_FILE_ENV.to_owned(),
         OsString::from(&config.token_file),
@@ -561,7 +576,7 @@ fn read_bounded_utf8(path: &Path, max_bytes: u64) -> Result<String, SkipReason> 
 fn resolve_companion_config(
     root: &Path,
     current_exe: &Path,
-    local_app_data: &OsStr,
+    local_app_data: Option<&OsStr>,
 ) -> Result<Option<CompanionConfig>, SkipReason> {
     let root_str = root.to_str().ok_or(SkipReason::NonStandardRoot)?;
     let exe_str = current_exe
@@ -576,8 +591,6 @@ fn resolve_companion_config(
     let service_manager_dir = Path::new(&paths.service_manager_dir.display);
     let units_dir = Path::new(&paths.units_dir.display);
     let manifest_path = Path::new(&paths.manifest_path.display);
-    let token_dir = Path::new(&paths.token_dir.display);
-    let token_file = Path::new(&paths.token_file.display);
 
     if !is_real_dir(install_dir) || !is_regular_non_reparse_file(core_exe) {
         return Err(SkipReason::UnsafePath);
@@ -603,6 +616,8 @@ fn resolve_companion_config(
 
     let raw_json = read_bounded_utf8(manifest_path, MAX_MANIFEST_BYTES)?;
     let config = parse_manifest(&raw_json, &paths)?;
+    let token_dir = Path::new(&config.token_dir);
+    let token_file = Path::new(&config.token_file);
 
     match std::fs::symlink_metadata(token_dir) {
         Ok(meta) if meta.is_dir() && !is_reparse_point(&meta) => {}
@@ -674,14 +689,7 @@ async fn supervise_windows(root: PathBuf, endpoint: String, cancel: Cancellation
         );
         return;
     }
-    let Some(local_app_data) = std::env::var_os(LOCAL_APP_DATA_ENV) else {
-        tracing::debug!(
-            target: "mpt_core::transfer_companion",
-            reason = SkipReason::InvalidLocalAppData.as_str(),
-            "transfer MCP companion disabled"
-        );
-        return;
-    };
+    let local_app_data = std::env::var_os(LOCAL_APP_DATA_ENV);
     let Ok(current_exe) = std::env::current_exe() else {
         tracing::debug!(
             target: "mpt_core::transfer_companion",
@@ -696,7 +704,7 @@ async fn supervise_windows(root: PathBuf, endpoint: String, cancel: Cancellation
         if cancel.is_cancelled() {
             return;
         }
-        let config = match resolve_companion_config(&root, &current_exe, &local_app_data) {
+        let config = match resolve_companion_config(&root, &current_exe, local_app_data.as_deref()) {
             Ok(Some(config)) => config,
             Ok(None) => return,
             Err(reason) => {
@@ -823,24 +831,40 @@ mod tests {
         let root = r"C:\Users\Fixture\AppData\Local\MyPowerTools";
         let exe = r"C:\Users\Fixture\AppData\Local\Programs\MyPowerTools\mpt-core.exe";
         let token = r"C:\Users\Fixture\AppData\Local\Programs\MyPowerTools\TransferMcp\http.token";
-        let paths = validate_layout_paths(root, exe, local).expect("standard layout accepted");
+        let paths = validate_layout_paths(root, exe, Some(local)).expect("standard layout accepted");
+
+        // Accepts portable and custom MPT_DATA_ROOT layouts cleanly.
+        let portable = validate_layout_paths(
+            r"D:\Portable\Data",
+            r"D:\Portable\MyPowerTools\mpt-core.exe",
+            None,
+        )
+        .expect("portable layout accepted");
+        assert_eq!(
+            portable.companion_exe.display,
+            r"D:\Portable\MyPowerTools\mpt-transfer-mcp.exe"
+        );
+        assert_eq!(
+            portable.data_token_file.display,
+            r"D:\Portable\Data\TransferMcp\http.token"
+        );
 
         // Accepts forward slashes, trailing directory slash, case differences, and verbatim prefix.
         assert_eq!(
             validate_layout_paths(
                 r"\\?\c:/users/fixture/appdata/local/mypowertools/",
                 r"\\?\c:/users/fixture/appdata/local/programs/mypowertools/mpt-core.exe",
-                OsStr::new(r"C:/Users/Fixture/AppData/Local/"),
+                Some(OsStr::new(r"C:/Users/Fixture/AppData/Local/")),
             )
-            .expect("normalized standard layout accepted"),
-            paths
+            .expect("normalized standard layout accepted")
+            .data_root
+            .key,
+            paths.data_root.key
         );
 
-        // Rejects non-standard roots, executables, UNC paths, traversal, and trailing file slashes.
+        // Rejects UNC paths, traversal, empty paths, and invalid executable names.
         for bad_root in [
             "",
-            r"C:\Users\Fixture\AppData\Roaming\MyPowerTools",
-            r"C:\Users\Fixture\AppData\Local\MyPowerTools-Dev",
             r"C:\Users\Fixture\AppData\Local\Other\..\MyPowerTools",
             r"C:\Users\Fixture\AppData\Local\MyPowerTools\\",
             r"\\server\share\MyPowerTools",
@@ -849,7 +873,7 @@ mod tests {
             r"C:\Users\Fixture\AppData\Local\MyPowerTools.",
         ] {
             assert_eq!(
-                validate_layout_paths(bad_root, exe, local),
+                validate_layout_paths(bad_root, exe, Some(local)),
                 Err(SkipReason::NonStandardRoot),
                 "expected rejection for root {bad_root:?}"
             );
@@ -859,24 +883,23 @@ mod tests {
             "",
             r"C:\Users\Fixture\AppData\Local\Programs\MyPowerTools\mpt-core-dev.exe",
             r"C:\Users\Fixture\AppData\Local\Programs\MyPowerTools\mpt-core.exe\",
-            r"C:\Users\Fixture\AppData\Local\Programs\Other\mpt-core.exe",
             r"C:\Users\Fixture\AppData\Local\Programs\MyPowerTools\..\MyPowerTools\mpt-core.exe",
             r"\\server\share\mpt-core.exe",
             r"mpt-core.exe",
         ] {
             assert_eq!(
-                validate_layout_paths(root, bad_exe, local),
+                validate_layout_paths(root, bad_exe, Some(local)),
                 Err(SkipReason::NonStandardExecutable),
                 "expected rejection for exe {bad_exe:?}"
             );
         }
 
         assert_eq!(
-            validate_layout_paths(root, exe, OsStr::new(r"\\?\UNC\server\share\Local")),
+            validate_layout_paths(root, exe, Some(OsStr::new(r"\\?\UNC\server\share\Local"))),
             Err(SkipReason::InvalidLocalAppData)
         );
         assert_eq!(
-            validate_layout_paths(root, exe, OsStr::new(r"C:\")),
+            validate_layout_paths(root, exe, Some(OsStr::new(r"C:\"))),
             Err(SkipReason::InvalidLocalAppData)
         );
 
@@ -911,11 +934,14 @@ mod tests {
         assert_eq!(
             parsed,
             CompanionConfig {
-                local_app_data: r"C:\Users\Fixture\AppData\Local".to_owned(),
+                local_app_data: Some(r"C:\Users\Fixture\AppData\Local".to_owned()),
+                data_root: root.to_owned(),
                 install_dir: r"C:\Users\Fixture\AppData\Local\Programs\MyPowerTools".to_owned(),
                 companion_exe:
                     r"C:\Users\Fixture\AppData\Local\Programs\MyPowerTools\mpt-transfer-mcp.exe"
                         .to_owned(),
+                token_dir: r"C:\Users\Fixture\AppData\Local\Programs\MyPowerTools\TransferMcp"
+                    .to_owned(),
                 token_file: token.to_owned(),
                 port: 18765,
             }
@@ -1282,6 +1308,7 @@ mod tests {
             child_env.get("LOCALAPPDATA").unwrap(),
             r"C:\Users\Fixture\AppData\Local"
         );
+        assert_eq!(child_env.get("MPT_DATA_ROOT").unwrap(), root);
         assert_eq!(child_env.get("MPT_MCP_TOKEN_FILE").unwrap(), token);
         assert_eq!(child_env.get("MPT_MCP_PORT").unwrap(), "18765");
         assert_eq!(child_env.get("MPT_ENDPOINT_ADDRESS").unwrap(), endpoint);
@@ -1289,7 +1316,6 @@ mod tests {
             "MPT_MCP_HOST",
             "MPT_MCP_TOKEN",
             "MPT_HOSTCONTROL_ENDPOINT",
-            "MPT_DATA_ROOT",
             "PATH",
             "COMSPEC",
             "HTTP_PROXY",
@@ -1330,14 +1356,14 @@ mod tests {
 
             // Missing sibling companion binary is rejected.
             assert_eq!(
-                resolve_companion_config(&fx_root, &fx_core, fx_local.as_os_str()),
+                resolve_companion_config(&fx_root, &fx_core, Some(fx_local.as_os_str())),
                 Err(SkipReason::MissingCompanionBinary)
             );
 
             // Missing manifest means not opted in (`Ok(None)`).
             std::fs::write(&fx_companion, b"").unwrap();
             assert_eq!(
-                resolve_companion_config(&fx_root, &fx_core, fx_local.as_os_str()),
+                resolve_companion_config(&fx_root, &fx_core, Some(fx_local.as_os_str())),
                 Ok(None)
             );
 
@@ -1354,7 +1380,7 @@ mod tests {
             })
             .to_string();
             std::fs::write(&fx_manifest, &fx_json).unwrap();
-            let resolved = resolve_companion_config(&fx_root, &fx_core, fx_local.as_os_str())
+            let resolved = resolve_companion_config(&fx_root, &fx_core, Some(fx_local.as_os_str()))
                 .expect("fixture config result")
                 .expect("fixture opted in");
             assert_eq!(resolved.port, 18765);
@@ -1372,7 +1398,7 @@ mod tests {
             // Oversized manifest is rejected.
             std::fs::write(&fx_manifest, vec![b' '; (MAX_MANIFEST_BYTES as usize) + 1]).unwrap();
             assert_eq!(
-                resolve_companion_config(&fx_root, &fx_core, fx_local.as_os_str()),
+                resolve_companion_config(&fx_root, &fx_core, Some(fx_local.as_os_str())),
                 Err(SkipReason::ManifestTooLarge)
             );
 
@@ -1380,7 +1406,7 @@ mod tests {
             std::fs::write(&fx_manifest, &fx_json).unwrap();
             std::fs::create_dir(&fx_token).unwrap();
             assert_eq!(
-                resolve_companion_config(&fx_root, &fx_core, fx_local.as_os_str()),
+                resolve_companion_config(&fx_root, &fx_core, Some(fx_local.as_os_str())),
                 Err(SkipReason::UnsafePath)
             );
             std::fs::remove_dir(&fx_token).unwrap();
@@ -1397,7 +1423,7 @@ mod tests {
             .to_string();
             std::fs::write(&fx_manifest, disabled_json).unwrap();
             assert_eq!(
-                resolve_companion_config(&fx_root, &fx_core, fx_local.as_os_str()),
+                resolve_companion_config(&fx_root, &fx_core, Some(fx_local.as_os_str())),
                 Err(SkipReason::NotAutostart)
             );
         }

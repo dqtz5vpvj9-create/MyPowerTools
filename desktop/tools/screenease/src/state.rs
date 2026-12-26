@@ -1507,12 +1507,11 @@ static QUARANTINE_SEQ: OnceLock<AtomicU64> = OnceLock::new();
 
 impl ScreenEaseStore {
     pub fn new(root: &Path) -> Self {
-        Self::with_legacy_settings_path(root, None)
+        Self::with_legacy_settings_path(root, default_legacy_settings_path(root))
     }
 
     /// Creates a store that optionally imports a standalone legacy ScreenEase `settings.json`
-    /// on first run or when migrating generated profile IDs. Never reads home directories
-    /// unless the caller explicitly provides `legacy_settings_path`.
+    /// on first run or when migrating generated profile IDs.
     pub fn with_legacy_settings_path(root: &Path, legacy_settings_path: Option<PathBuf>) -> Self {
         Self {
             path: root.join("screenease-state.json"),
@@ -1758,6 +1757,39 @@ fn backup_path_for(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_os_string();
     name.push(".bak");
     PathBuf::from(name)
+}
+
+fn is_temporary_data_directory(root: &Path) -> bool {
+    let temp = std::env::temp_dir();
+    let norm = |p: &Path| {
+        std::fs::canonicalize(p)
+            .unwrap_or_else(|_| p.to_path_buf())
+            .to_string_lossy()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_ascii_lowercase()
+    };
+    let root_norm = norm(root);
+    let temp_norm = norm(&temp);
+    !temp_norm.is_empty()
+        && (root_norm == temp_norm || root_norm.starts_with(&format!("{temp_norm}\\")))
+}
+
+fn default_legacy_settings_path(root: &Path) -> Option<PathBuf> {
+    if is_temporary_data_directory(root) {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        std::env::var_os("LOCALAPPDATA")
+            .filter(|v| !v.is_empty())
+            .map(|local| PathBuf::from(local).join("ScreenEase").join("settings.json"))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = root;
+        None
+    }
 }
 
 fn tmp_path_for(path: &Path) -> PathBuf {

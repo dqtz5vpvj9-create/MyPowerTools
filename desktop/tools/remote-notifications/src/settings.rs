@@ -131,6 +131,26 @@ pub struct LegacyRegistrySnapshot {
     pub recent_hashes_json: Option<String>,
 }
 
+impl LegacyRegistrySnapshot {
+    pub fn is_empty(&self) -> bool {
+        self.messages_json.as_deref().is_none_or(|s| s.trim().is_empty())
+            && self.known_labels_csv.as_deref().is_none_or(|s| s.trim().is_empty())
+            && self.filter_label.as_deref().is_none_or(|s| s.trim().is_empty())
+            && self
+                .windows_toast_reminder
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+            && self
+                .seen_message_ids_json
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+            && self
+                .recent_hashes_json
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+    }
+}
+
 /// Summary of an opt-in legacy settings or registry migration.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]

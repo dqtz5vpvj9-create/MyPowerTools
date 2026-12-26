@@ -410,6 +410,11 @@ impl TransferRuntime {
 
         let (events_tx, _) = broadcast::channel(256);
 
+        let auto_receive = settings
+            .get("receivingEnabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+
         let rt = Arc::new(Self {
             data_root,
             lifetime: CancellationToken::new(),
@@ -439,7 +444,7 @@ impl TransferRuntime {
                 relay_reachable: false,
                 relay_checked_at: None,
                 relay_message: String::new(),
-                receiving_enabled: false,
+                receiving_enabled: auto_receive,
                 receive_note: String::new(),
                 beacon_note: String::new(),
                 conversation_id,
@@ -475,6 +480,10 @@ impl TransferRuntime {
 
         if had_active {
             rt.queue_persist().await;
+        }
+        if auto_receive {
+            let _op = rt.operations.lock().await;
+            rt.try_start_receive().await;
         }
         Ok(rt)
     }
@@ -552,14 +561,83 @@ impl TransferRuntime {
             | "file-transfer.assistant" => {
                 {
                     let _op = self.operations.lock().await;
-                    self.try_start_receive().await;
+                    let should_receive = {
+                        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        guard
+                            .settings
+                            .get("receivingEnabled")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(true)
+                    };
+                    if should_receive {
+                        self.try_start_receive().await;
+                    }
                 }
                 self.ensure_assistant_worker().await;
                 self.assistant_signal.notify_one();
 
-                tokio::select! {
-                    _ = cancel.cancelled() => {},
-                    _ = self.lifetime.cancelled() => {},
+                let mut last_addr = self.setting("listenAddress");
+                let mut tick = tokio::time::interval(Duration::from_secs(10));
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                tick.tick().await;
+
+                loop {
+                    tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        _ = self.lifetime.cancelled() => break,
+                        _ = tick.tick() => {
+                            let (enabled, auto_addr) = {
+                                let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                                (guard.receiving_enabled, guard.automatic_listen_address)
+                            };
+                            if !enabled {
+                                continue;
+                            }
+                            let mut rebound = false;
+                            if auto_addr {
+                                let detected = self
+                                    .local_addresses()
+                                    .into_iter()
+                                    .next()
+                                    .unwrap_or_default();
+                                if detected != last_addr {
+                                    last_addr = detected.clone();
+                                    rebound = true;
+                                    let _op = self.operations.lock().await;
+                                    if self.is_receiving() {
+                                        if let Some(old) = self.session.lock().await.take() {
+                                            old.stop().await;
+                                        }
+                                        {
+                                            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                                            guard.settings.insert(
+                                                "listenAddress".to_string(),
+                                                Value::String(detected),
+                                            );
+                                        }
+                                        self.stop_beacon().await;
+                                        self.try_start_receive().await;
+                                        self.notify_state_changed("settings");
+                                        self.assistant_signal.notify_one();
+                                    }
+                                }
+                            }
+                            if !rebound {
+                                let session_dead = self
+                                    .session
+                                    .lock()
+                                    .await
+                                    .as_ref()
+                                    .is_none_or(|s| s.is_finished());
+                                if session_dead && !self.setting("listenAddress").is_empty() {
+                                    let _op = self.operations.lock().await;
+                                    if self.is_receiving() {
+                                        self.try_start_receive().await;
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 {
                     let _op = self.operations.lock().await;
@@ -2421,8 +2499,24 @@ impl TransferRuntime {
         persisted
     }
 
+    fn persist_receive_preference(&self, enabled: bool) {
+        let disk_settings = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .settings
+                .insert("receivingEnabled".to_string(), Value::Bool(enabled));
+            let mut copy = guard.settings.clone();
+            if guard.automatic_listen_address {
+                copy.insert("listenAddress".to_string(), Value::String(String::new()));
+            }
+            copy
+        };
+        let _ = write_settings_file(&self.data_root.join("preferences.json"), &disk_settings);
+    }
+
     async fn cmd_receive_start(self: &Arc<Self>) -> anyhow::Result<Value> {
         let _op = self.operations.lock().await;
+        self.persist_receive_preference(true);
         self.try_start_receive().await;
         let tailnet_listener = self
             .session
@@ -2443,6 +2537,7 @@ impl TransferRuntime {
 
     async fn cmd_receive_stop(&self) -> anyhow::Result<Value> {
         let _op = self.operations.lock().await;
+        self.persist_receive_preference(false);
         self.stop_receive().await;
         Ok(json!({ "receiving": false }))
     }

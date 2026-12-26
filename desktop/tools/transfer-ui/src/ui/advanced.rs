@@ -30,7 +30,7 @@ pub(super) fn show(page: &mut Page, ui: &mut Ui<'_>) {
                 page.forms.adv_cloud_code_input.clear();
                 page.advanced_mode = false;
             }
-            ui.text("经典批量传输 / OpenList / 高级设置").font_semibold();
+            ui.text("批量传输与高级设置").font_semibold();
             ui.spacer();
             if busy {
                 ui.spinner();
@@ -115,7 +115,7 @@ fn draw_batch_send(page: &mut Page, ui: &mut Ui<'_>, busy: bool) {
                 ui.select(&mut page.forms.adv_peer_id, &peer_options).w(280);
             }
             ui.segmented(&mut page.forms.adv_route).small().children(|g| {
-                g.item(LegacyRoute::Direct, "Tailscale 直传");
+                g.item(LegacyRoute::Direct, "设备直传");
                 g.item(LegacyRoute::Relay, "网盘中转");
             });
         });
@@ -260,7 +260,7 @@ fn draw_pairing_section(page: &mut Page, ui: &mut Ui<'_>) {
 fn draw_openlist_section(page: &mut Page, ui: &mut Ui<'_>) {
     let t = ui.theme();
     let running = page.state.legacy.open_list_running;
-    ui.collapsible("OpenList 与 WebDAV 中转设置").children(|ui| {
+    ui.collapsible("OpenList 与自定义网盘设置").children(|ui| {
         ui.card().gap(8).children(|ui| {
             spacer_line_label(
                 ui,
@@ -294,7 +294,7 @@ fn draw_openlist_section(page: &mut Page, ui: &mut Ui<'_>) {
 
             ui.separator();
 
-            ui.field("互传目录（WebDAV URL）").children(|ui| {
+            ui.field("网盘目录地址（WebDAV）").children(|ui| {
                 ui.text_input(&mut page.forms.adv_webdav_url)
                     .placeholder("https://.../dav/网盘名/互传文件夹")
                     .w_fill();
@@ -343,9 +343,9 @@ fn draw_openlist_section(page: &mut Page, ui: &mut Ui<'_>) {
 
             if let Some(reachable) = page.state.legacy.cloud_reachable {
                 ui.text(if reachable {
-                    "中转网盘可达"
+                    "中转网盘连接正常"
                 } else {
-                    "中转网盘暂不可达"
+                    "中转网盘暂时无法连接"
                 })
                 .text_size(11)
                 .text_color(if reachable { t.success } else { t.warning });

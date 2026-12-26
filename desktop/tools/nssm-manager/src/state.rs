@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Context, Result, bail};
 
-use crate::broker::{ensure_no_reparse_point, ensure_no_reparse_point_on_existing_ancestor};
+use crate::broker::ensure_no_reparse_point_within;
 use crate::crypto::random_token_32;
 use crate::models::NssmMigrationSnapshot;
 use crate::validation::validate_service_name;
@@ -91,11 +91,11 @@ pub fn write_migration_snapshot_atomic(
 ) -> Result<PathBuf> {
     let path = migration_snapshot_path(root, &snapshot.service_name)?;
     let dir = migrations_dir(root);
-    ensure_no_reparse_point_on_existing_ancestor(&dir)?;
+    ensure_no_reparse_point_within(root, &dir)?;
     fs::create_dir_all(&dir)
         .with_context(|| format!("Failed to create migrations directory {}", dir.display()))?;
-    ensure_no_reparse_point(&dir)?;
-    ensure_no_reparse_point(&path)?;
+    ensure_no_reparse_point_within(root, &dir)?;
+    ensure_no_reparse_point_within(root, &path)?;
 
     let suffix = random_token_32().context("Failed to generate temp snapshot token")?;
     let tmp_path = dir.join(format!(".{}.{suffix}.tmp", snapshot.service_name));
@@ -133,7 +133,7 @@ pub fn write_migration_snapshot_atomic(
 
 pub fn read_migration_snapshot(root: &Path, service_name: &str) -> Result<NssmMigrationSnapshot> {
     let path = migration_snapshot_path(root, service_name)?;
-    ensure_no_reparse_point(&path)?;
+    ensure_no_reparse_point_within(root, &path)?;
     let metadata = fs::symlink_metadata(&path)
         .with_context(|| format!("Migration snapshot not found: {}", path.display()))?;
     if !metadata.is_file() || metadata.len() == 0 || metadata.len() > MAX_SNAPSHOT_BYTES {
@@ -163,7 +163,7 @@ pub fn list_migration_snapshots(root: &Path) -> Result<Vec<String>> {
     if !dir.exists() {
         return Ok(Vec::new());
     }
-    ensure_no_reparse_point(&dir)?;
+    ensure_no_reparse_point_within(root, &dir)?;
     let mut names = Vec::new();
     for entry in fs::read_dir(&dir)? {
         let entry = entry?;
@@ -171,7 +171,7 @@ pub fn list_migration_snapshots(root: &Path) -> Result<Vec<String>> {
         let Ok(meta) = fs::symlink_metadata(&entry_path) else {
             continue;
         };
-        if !meta.is_file() || ensure_no_reparse_point(&entry_path).is_err() {
+        if !meta.is_file() || ensure_no_reparse_point_within(root, &entry_path).is_err() {
             continue;
         }
         let file_name = entry.file_name();

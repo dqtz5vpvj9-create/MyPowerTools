@@ -302,6 +302,11 @@ fn config_debug_and_redact_never_expose_secrets() {
     let redacted = cfg.redact(leaked);
     assert!(!redacted.contains("super-secret-token-value"));
     assert!(!redacted.contains("123456"));
+
+    // Short numeric secret_id substrings outside credential fields must NOT be globally replaced.
+    let benign = "Record.Modify failed for record_id=123456 on port 123456";
+    assert_eq!(cfg.redact(benign), benign);
+    assert!(!cfg.redact("secret_id=123456").contains("123456"));
 }
 
 #[tokio::test]
@@ -619,18 +624,15 @@ async fn run_rejects_unknown_unit_and_cancels_cleanly_while_redacting_errors() {
 }
 
 #[test]
-fn compute_backoff_grows_exponentially_caps_and_resets() {
+fn compute_backoff_retries_at_configured_interval() {
     use mpt_ddns::compute_backoff;
 
     let base = Duration::from_secs(60);
-    let max = Duration::from_secs(300);
+    let max = Duration::from_secs(3600);
     assert_eq!(compute_backoff(base, 0, max), Duration::from_secs(60));
     assert_eq!(compute_backoff(base, 1, max), Duration::from_secs(60));
-    assert_eq!(compute_backoff(base, 2, max), Duration::from_secs(120));
-    assert_eq!(compute_backoff(base, 3, max), Duration::from_secs(240));
-    assert_eq!(compute_backoff(base, 4, max), Duration::from_secs(300));
-    assert_eq!(compute_backoff(base, 50, max), Duration::from_secs(300));
-    // Larger configured base interval is never shortened by max_backoff.
+    assert_eq!(compute_backoff(base, 2, max), Duration::from_secs(60));
+    assert_eq!(compute_backoff(base, 10, max), Duration::from_secs(60));
     assert_eq!(
         compute_backoff(Duration::from_secs(900), 3, max),
         Duration::from_secs(900)
@@ -692,10 +694,18 @@ async fn config_command_returns_non_secret_metadata_and_redacts_bad_config() {
     assert!(!serialized.contains("123456"));
     assert!(!serialized.contains("super-secret-token-value"));
 
-    // Invalid provider / ipSource / ttl rejected.
+    // Unknown ipSource falls back to 'adapter' (matching ddns.ps1).
+    let mut unknown_src = base_config();
+    unknown_src["ipSource"] = json!("satellite");
+    write_config(&tmp.path, &unknown_src);
+    let fallback_cfg = execute_with(&tmp.path, "ddns.config", json!({}), &runtime)
+        .await
+        .expect("unknown ipSource should fall back to adapter");
+    assert_eq!(fallback_cfg["ipSource"], "adapter");
+
+    // Invalid provider / ttl rejected.
     for (field, bad_val) in [
         ("provider", json!("other-provider")),
-        ("ipSource", json!("satellite")),
         ("ttlSeconds", json!(0)),
     ] {
         let mut bad = base_config();

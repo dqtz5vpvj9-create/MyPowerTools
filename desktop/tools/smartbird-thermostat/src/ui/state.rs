@@ -35,16 +35,6 @@ pub enum LogViewMode {
     Module,
 }
 
-#[derive(Debug, Clone)]
-pub struct PendingConfirm {
-    pub command: String,
-    pub args: Value,
-    pub title: String,
-    pub description: String,
-    pub confirm_label: String,
-    pub danger: bool,
-}
-
 #[derive(Debug, Clone, Default)]
 pub struct TelemetryView {
     pub online: bool,
@@ -271,7 +261,6 @@ pub struct PageState {
 
     pub local_notice: Option<String>,
     pub local_notice_is_error: bool,
-    pub pending_confirm: Option<PendingConfirm>,
 
     pub dashboard_url: String,
     pub settings_path: String,
@@ -345,7 +334,6 @@ impl Default for PageState {
             last_command: String::new(),
             local_notice: None,
             local_notice_is_error: false,
-            pending_confirm: None,
             dashboard_url: format!("{CANONICAL_BASE_URL}/"),
             settings_path: String::new(),
             notification_config_path: String::new(),
@@ -394,8 +382,7 @@ impl Default for PageState {
             test_summary: String::new(),
             test_checks: Vec::new(),
             settings_status: String::new(),
-            restart_reason: "Restart SmartBird thermostat service after degraded diagnostics."
-                .to_string(),
+            restart_reason: "手动重启温控服务".to_string(),
             facade_draft: FacadeDraft::default(),
             facade_dirty: false,
             runtime_draft: RuntimeDraft::default(),
@@ -515,6 +502,18 @@ impl PageState {
             self.runtime_dirty = false;
         }
 
+        let configured_base = self.configured_base_url();
+        if !self.facade_dirty {
+            self.facade_draft.base_url = configured_base.clone();
+        }
+        if obj
+            .get("dashboardUrl")
+            .and_then(Value::as_str)
+            .is_none_or(str::is_empty)
+        {
+            self.dashboard_url = format!("{configured_base}/");
+        }
+
         if command == "smartbird-thermostat.settings.save"
             || command == "smartbird-thermostat.settings.apply"
         {
@@ -525,7 +524,7 @@ impl PageState {
         }
 
         if command == "smartbird-thermostat.config.save" {
-            self.set_notice("门面策略已保存。", false);
+            self.set_notice("基本设置已保存。", false);
         }
 
         if let Some(status) = obj.get("status").filter(|v| v.is_object()) {
@@ -644,15 +643,15 @@ impl PageState {
         let d = &self.facade_draft;
         for (label, path) in [
             ("状态路径", &d.status_path),
-            ("事件路径", &d.events_path),
-            ("Energy 状态路径", &d.energy_status_path),
+            ("记录路径", &d.events_path),
+            ("功耗状态路径", &d.energy_status_path),
         ] {
             if !path.trim().starts_with('/') {
-                return Err(format!("{label} 必须以 '/' 开头。"));
+                return Err(format!("{label}必须以 '/' 开头。"));
             }
         }
         if !is_valid_loopback_url_loose(&d.energy_server_base_url) {
-            return Err("Energy Server 基础地址必须是无凭据的回环 HTTP URL。".to_string());
+            return Err("功耗监测服务地址请填写本机地址（例如 http://127.0.0.1:18988）。".to_string());
         }
         let target_temp: f64 = d
             .target_temperature_c
@@ -666,21 +665,20 @@ impl PageState {
             .poll_interval_seconds
             .trim()
             .parse()
-            .map_err(|_| "轮询周期必须是整数。".to_string())?;
+            .map_err(|_| "刷新间隔必须是整数。".to_string())?;
         if !(5..=3600).contains(&poll) {
-            return Err("轮询周期必须位于 5 到 3600 秒。".to_string());
+            return Err("刷新间隔请填写 5 到 3600 秒。".to_string());
         }
         let event_limit: i32 = d
             .event_limit
             .trim()
             .parse()
-            .map_err(|_| "事件数量上限必须是整数。".to_string())?;
+            .map_err(|_| "记录条数上限必须是整数。".to_string())?;
         if !(1..=500).contains(&event_limit) {
-            return Err("事件数量上限必须位于 1 到 500。".to_string());
+            return Err("记录条数上限请填写 1 到 500。".to_string());
         }
 
         Ok(json!({
-            "baseUrl": CANONICAL_BASE_URL,
             "scheduledTaskName": CANONICAL_SCHEDULED_TASK_NAME,
             "statusPath": d.status_path.trim(),
             "eventsPath": d.events_path.trim(),
@@ -700,14 +698,14 @@ impl PageState {
         let service_host = d.service_host.trim();
         let smart_bird_host = d.smart_bird_host.trim();
         if service_host.is_empty() || smart_bird_host.is_empty() {
-            return Err("服务地址和 SmartBird TCP 地址不能为空。".to_string());
+            return Err("面板地址和设备通信地址不能为空。".to_string());
         }
         if !matches!(service_host, "127.0.0.1" | "0.0.0.0") {
-            return Err("控制台监听地址只允许 127.0.0.1 或 0.0.0.0。".to_string());
+            return Err("面板访问地址请填写 127.0.0.1 或 0.0.0.0。".to_string());
         }
-        let service_port = parse_port(&d.service_port, "控制台端口")?;
-        let smart_bird_port = parse_port(&d.smart_bird_port, "SmartBird TCP 端口")?;
-        let smtp_port = parse_port(&d.smtp_port, "SMTP 端口")?;
+        let service_port = parse_port(&d.service_port, "面板端口")?;
+        let smart_bird_port = parse_port(&d.smart_bird_port, "设备通信端口")?;
+        let smtp_port = parse_port(&d.smtp_port, "邮箱端口")?;
 
         let loop_sec = parse_finite(&d.loop_sec, "循环周期")?;
         let min_on_sec = parse_finite(&d.min_on_sec, "最短开启时间")?;
@@ -746,7 +744,7 @@ impl PageState {
             || expected_min_devices < 0
         {
             return Err(
-                "天气超时、刷新和通知检查周期必须大于零；冷却时间和期望设备数不能为负数。"
+                "超时时间和刷新间隔必须大于 0；冷却时间和设备数量不能小于 0。"
                     .to_string(),
             );
         }
@@ -754,22 +752,22 @@ impl PageState {
         let energy_url = d.energy_server_url.trim();
         let lower = energy_url.to_ascii_lowercase();
         if !(lower.starts_with("http://") || lower.starts_with("https://")) {
-            return Err("Energy Server URL 必须是有效的 HTTP 或 HTTPS 地址。".to_string());
+            return Err("功耗监测服务地址请以 http:// 或 https:// 开头。".to_string());
         }
         if d.energy_server_enabled && !is_valid_local_energy_url(energy_url) {
             return Err(
-                "启用本机 Energy Server 任务时，URL 必须是 http://127.0.0.1:<port>/ 形式。"
+                "启用本机功耗监测服务时，地址请使用 http://127.0.0.1:端口/ 格式。"
                     .to_string(),
             );
         }
         if !matches!(d.energy_backend.as_str(), "hid" | "uia") {
-            return Err("Energy Server 后端必须是 hid 或 uia。".to_string());
+            return Err("功耗监测连接方式请选择 HID 或 UIA。".to_string());
         }
         if !matches!(
             d.usb_meter_selector_mode.as_str(),
             "auto" | "serial" | "path" | "title"
         ) {
-            return Err("USB Meter 选择方式无效。".to_string());
+            return Err("USB 功率计选择方式无效。".to_string());
         }
 
         let mut payload = Map::new();
@@ -836,32 +834,23 @@ impl PageState {
         Ok(Value::Object(payload))
     }
 
-    pub fn secret_change_summary(&self) -> String {
-        let mut notes = Vec::new();
-        if self.remove_amap_key {
-            notes.push("删除高德密钥");
-        } else if !self.amap_key_input.is_empty() {
-            notes.push("更新高德密钥");
+    pub fn configured_base_url(&self) -> String {
+        if let Ok(port) = self.runtime_draft.service_port.trim().parse::<u16>()
+            && port >= 1
+        {
+            return format!("http://127.0.0.1:{port}");
         }
-        if self.remove_smtp_password {
-            notes.push("删除 SMTP 密码");
-        } else if !self.smtp_password_input.is_empty() {
-            notes.push("更新 SMTP 密码");
+        let trimmed = self.dashboard_url.trim().trim_end_matches('/');
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
         }
-        if notes.is_empty() {
-            "密钥保持不变".to_string()
-        } else {
-            notes.join("，")
-        }
+        CANONICAL_BASE_URL.to_string()
     }
 
     pub fn validate_browser_url(&self) -> Option<String> {
-        let raw = if !self.dashboard_url.is_empty() {
-            self.dashboard_url.as_str()
-        } else {
-            CANONICAL_BASE_URL
-        };
-        is_supported_dashboard_url(raw).then(|| crate::common::normalize_dashboard_url(raw))
+        let candidate = self.configured_base_url();
+        is_supported_dashboard_url(&candidate)
+            .then(|| crate::common::normalize_dashboard_url(&candidate))
     }
 }
 
@@ -1087,57 +1076,20 @@ fn parse_runtime_view(v: &Value) -> RuntimeView {
     }
 }
 
-fn looks_like_missing_dependency(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    [
-        "not found",
-        "was not found",
-        "not installed",
-        "missing",
-        "enoent",
-        "on path",
-        "未安装",
-        "未找到",
-        "找不到",
-        "缺失",
-        "不存在",
-    ]
-    .iter()
-    .any(|needle| lower.contains(needle))
-}
-
-fn looks_like_raw_status_issue(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    looks_like_missing_dependency(text)
-        || lower.contains("error sending request")
-        || lower.contains("connection refused")
-        || lower.contains("connect smartbird")
-}
-
-/// Converts raw missing-dependency host errors into calm, actionable Chinese guidance
-/// while preserving non-dependency error messages verbatim.
+/// Presents host error messages directly so real file/port/command diagnostics are visible.
 pub fn present_host_error(raw: &str) -> (String, bool) {
-    if looks_like_missing_dependency(raw) {
-        (
-            "部分本机运行组件暂未就绪，您仍可查看和保存温控计划与环境设置，准备完成后点击“重试连接”。"
-                .to_string(),
-            true,
-        )
-    } else {
-        (raw.to_string(), false)
-    }
+    (raw.to_string(), false)
 }
 
-/// Formats offline/degraded status banners in plain concise Chinese without dumping
-/// raw missing-dependency or low-level network error strings on the first view.
+/// Formats offline/degraded status banners preserving real diagnostic details.
 pub fn present_status_banner(summary: &str, next_action: &str) -> String {
-    let head = if summary.trim().is_empty() || looks_like_raw_status_issue(summary) {
-        "当前尚未连接到本机 SmartBird 实时服务，已保留您的温控计划与环境设置。"
+    let head = if summary.trim().is_empty() {
+        "暂未连上温控后台服务，您之前保存的温控设置已保留。"
     } else {
         summary.trim()
     };
-    let tail = if next_action.trim().is_empty() || looks_like_raw_status_issue(next_action) {
-        "请确认本机服务与设备已就绪，或前往“环境与配置”检查设置后点击“重试连接”。"
+    let tail = if next_action.trim().is_empty() {
+        "请确认后台服务和设备已连接，或前往“参数设置”检查后点击“重试连接”。"
     } else {
         next_action.trim()
     };
@@ -1147,7 +1099,7 @@ pub fn present_status_banner(summary: &str, next_action: &str) -> String {
 fn parse_facade_draft(v: &Value) -> FacadeDraft {
     let d = FacadeDraft::default();
     FacadeDraft {
-        base_url: CANONICAL_BASE_URL.to_string(),
+        base_url: get_str_or(v, "baseUrl", &d.base_url),
         scheduled_task_name: CANONICAL_SCHEDULED_TASK_NAME.to_string(),
         status_path: get_str_or(v, "statusPath", &d.status_path),
         events_path: get_str_or(v, "eventsPath", &d.events_path),

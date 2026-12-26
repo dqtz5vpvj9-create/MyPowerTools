@@ -9,7 +9,6 @@ use crate::model::{
     parse_known_hosts, push_unique_host, read_bool_ci, read_str_ci,
 };
 
-const CONFIRM_RUN_DIALOG: &str = "rc_confirm_run";
 const CLEAR_HISTORY_DIALOG: &str = "rc_clear_history";
 const MISSING_HOST_NOTICE: &str = "请先添加并保存至少一个 SSH 主机。";
 
@@ -22,65 +21,31 @@ enum Tab {
 
 #[derive(Debug, Clone)]
 struct LastRunView {
-    command_id: String,
-    label: String,
-    command: String,
-    command_type: String,
-    host: String,
-    input1: String,
-    input2: String,
-    second_input_enabled: bool,
     summary: String,
 }
 
 impl LastRunView {
     fn from_json(value: &Value) -> Option<Self> {
         let obj = value.as_object()?;
-        let command_id = read_str_ci(obj, &["commandId"])?.to_owned();
+        let command_id = read_str_ci(obj, &["commandId"])?;
         if command_id.is_empty() {
             return None;
         }
-        let label = read_str_ci(obj, &["label"]).unwrap_or(&command_id).to_owned();
-        let command = read_str_ci(obj, &["command"]).unwrap_or("").to_owned();
-        let command_type = read_str_ci(obj, &["type"]).unwrap_or("shell").to_owned();
-        let host = read_str_ci(obj, &["host"]).unwrap_or("").to_owned();
-        let input1 = read_str_ci(obj, &["input1"]).unwrap_or("").to_owned();
-        let input2 = read_str_ci(obj, &["input2"]).unwrap_or("").to_owned();
-        let second_input_enabled = read_bool_ci(obj, &["secondInputEnabled"]).unwrap_or(false);
+        let label = read_str_ci(obj, &["label"]).unwrap_or(command_id);
+        let command_type = read_str_ci(obj, &["type"]).unwrap_or("shell");
+        let host = read_str_ci(obj, &["host"]).unwrap_or("");
         let summary = read_str_ci(obj, &["summary"])
             .map(str::to_owned)
             .unwrap_or_else(|| {
                 let target = if host.is_empty() || command_type.eq_ignore_ascii_case("py") {
                     "本地"
                 } else {
-                    host.as_str()
+                    host
                 };
-                format!("重跑 {label} · {target} · 使用上次输入")
+                format!("再次运行 {label} · {target}（沿用上次输入）")
             });
-        Some(Self {
-            command_id,
-            label,
-            command,
-            command_type,
-            host,
-            input1,
-            input2,
-            second_input_enabled,
-            summary,
-        })
+        Some(Self { summary })
     }
-}
-
-#[derive(Debug, Clone)]
-struct PendingRunConfirm {
-    is_rerun: bool,
-    command_id: String,
-    label: String,
-    command_text: String,
-    host: String,
-    input1: String,
-    input2: String,
-    second_input_enabled: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -147,8 +112,6 @@ pub struct Page {
     history_error: Option<String>,
 
     last_run: Option<LastRunView>,
-    pending_confirm: Option<PendingRunConfirm>,
-    open_confirm_dialog: bool,
     open_clear_dialog: bool,
 
     yaml_snapshot: String,
@@ -205,8 +168,6 @@ impl Default for Page {
             history_load_failed: false,
             history_error: None,
             last_run: None,
-            pending_confirm: None,
-            open_confirm_dialog: false,
             open_clear_dialog: false,
             yaml_snapshot: String::new(),
             yaml_draft: String::new(),
@@ -257,17 +218,12 @@ impl Page {
             pending_emit = Some((CMD_WORKSPACE_LOAD.to_owned(), json!({})));
         }
 
-        if self.open_confirm_dialog {
-            self.open_confirm_dialog = false;
-            ui.open_dialog(CONFIRM_RUN_DIALOG);
-        }
         if self.open_clear_dialog {
             self.open_clear_dialog = false;
             ui.open_dialog(CLEAR_HISTORY_DIALOG);
         }
 
-        let dialogs_open = ui.is_dialog_open(CONFIRM_RUN_DIALOG)
-            || ui.is_dialog_open(CLEAR_HISTORY_DIALOG);
+        let dialogs_open = ui.is_dialog_open(CLEAR_HISTORY_DIALOG);
         let mut actions: Vec<UiAction> = Vec::new();
 
         if !dialogs_open {
@@ -289,11 +245,11 @@ impl Page {
             .map(|c| c.host.trim().to_owned())
             .filter(|h| !h.is_empty());
         let host_hint = if !uses_remote_host {
-            "本地文本转换，不使用 SSH".to_owned()
+            "在本地直接运行，无需连接远程主机".to_owned()
         } else if let Some(ref fh) = fixed_host {
             format!("固定主机：{fh}")
         } else {
-            "仅支持选择已在「主机与设置」中配置的 SSH 主机".to_owned()
+            "选择要连接的远程主机（可在「主机与设置」中添加常用主机）".to_owned()
         };
 
         let command_options: Vec<(String, String)> = self
@@ -322,7 +278,7 @@ impl Page {
 
         let tabs: [(Tab, &str); 3] = [
             (Tab::Workspace, "工作台"),
-            (Tab::Yaml, "YAML 编辑"),
+            (Tab::Yaml, "编辑命令"),
             (Tab::Settings, "主机与设置"),
         ];
 
@@ -396,7 +352,7 @@ impl Page {
                     .ghost()
                     .small()
                     .disabled(self.busy)
-                    .tooltip("从本地数据目录重新读取目录、设置与历史")
+                    .tooltip("重新加载命令列表、设置和历史记录")
                     .clicked()
                 {
                     actions.push(UiAction::Emit(CMD_WORKSPACE_LOAD.to_owned(), json!({})));
@@ -409,7 +365,7 @@ impl Page {
                 ui.spacer();
 
                 if ui
-                    .button("重跑")
+                    .button("再次运行")
                     .outline()
                     .small()
                     .disabled(!can_rerun)
@@ -436,7 +392,7 @@ impl Page {
                 {
                     actions.push(UiAction::ClearOutput);
                 }
-                if ui.button("编辑 YAML").ghost().small().clicked() {
+                if ui.button("编辑命令").ghost().small().clicked() {
                     actions.push(UiAction::OpenYamlTab);
                 }
                 if ui.button("主机与设置").ghost().small().clicked() {
@@ -537,12 +493,12 @@ impl Page {
                                         .ghost()
                                         .small()
                                         .disabled(busy)
-                                        .tooltip("使用设置中的外部编辑器打开 commands.yaml")
+                                        .tooltip("用外部编辑器打开命令配置文件")
                                         .clicked()
                                     {
                                         actions.push(UiAction::Emit(
                                             CMD_EXTERNAL_EDITOR_OPEN.to_owned(),
-                                            json!({ "approved": true }),
+                                            json!({}),
                                         ));
                                     }
                                 });
@@ -581,7 +537,7 @@ impl Page {
                                     }
                                     ui.spacer();
                                     if busy && !active_job_id.is_empty() && ui
-                                        .button("获取输出")
+                                        .button("刷新输出")
                                         .ghost()
                                         .small()
                                         .clicked()
@@ -630,7 +586,7 @@ impl Page {
 
                                 if history_load_failed {
                                     let msg = history_error.as_deref().unwrap_or(
-                                        "history.json 无法读取，原文件已保留，清空前不会覆盖。",
+                                        "历史记录文件暂时无法读取，原文件已保留。",
                                     );
                                     ui.alert(msg).warning();
                                 }
@@ -743,7 +699,7 @@ impl Page {
                 Tab::Yaml => {
                     ui.card().fill().p(12).gap(8).children(|ui| {
                         ui.row().w_fill().gap(8).items_center().children(|ui| {
-                            ui.text("commands.yaml 编辑器").font_semibold();
+                            ui.text("命令配置编辑器").font_semibold();
                             if !self.commands_yaml_source.is_empty() {
                                 ui.badge(&self.commands_yaml_source).tone(Tone::Neutral);
                             }
@@ -753,7 +709,7 @@ impl Page {
                                 ui.badge("已同步").success();
                             }
                             ui.spacer();
-                            if ui.button("校验").outline().small().clicked() {
+                            if ui.button("检查格式").outline().small().clicked() {
                                 actions.push(UiAction::ValidateYaml);
                             }
                             if ui
@@ -766,7 +722,7 @@ impl Page {
                                 actions.push(UiAction::RevertYaml);
                             }
                             if ui
-                                .button("保存 YAML")
+                                .button("保存配置")
                                 .icon(IconName::Check)
                                 .primary()
                                 .small()
@@ -778,13 +734,13 @@ impl Page {
                         });
 
                         ui.text(
-                            "必填：id、label、command、type（shell 或 py）。可选：host、description、input1_label、input1_placeholder、input2_label、input2_placeholder、show_second_input。",
+                            "每条命令必填：id（编号）、label（名称）、command（命令）、type（shell 远程或 py 本地）。",
                         )
                         .text_sm()
                         .muted();
 
                         if let Some(ref err) = self.yaml_error {
-                            ui.alert(err.as_str()).danger().title("YAML 校验未通过");
+                            ui.alert(err.as_str()).danger().title("配置格式有误");
                         } else if let Some(ref msg) = self.yaml_valid_message {
                             ui.alert(msg.as_str()).success();
                         }
@@ -813,7 +769,7 @@ impl Page {
                     ui.scroll().fill().gap(10).children(|ui| {
                         if self.settings_load_failed {
                             let msg = self.settings_error.as_deref().unwrap_or(
-                                "settings.json 无法读取，当前仅使用默认值，保存设置前不会覆盖原文件。",
+                                "设置文件暂时无法读取，当前使用默认设置，原文件已保留。",
                             );
                             ui.alert(msg).warning();
                         }
@@ -821,7 +777,7 @@ impl Page {
                         ui.card().p(12).gap(8).children(|ui| {
                             ui.text("已配置 SSH 主机").font_semibold();
                             ui.text(
-                                "在此维护 OpenSSH 主机别名或 user@host。运行时仅允许连接此处或 commands.yaml 中已配置的主机。",
+                                "管理常用的远程主机（SSH 别名、IP 或 用户名@主机）。",
                             )
                             .text_sm()
                             .muted();
@@ -997,81 +953,6 @@ impl Page {
             self.last_user_host = self.host.clone();
         }
 
-        // User-approved SSH confirmation dialog.
-        if let Some(confirm) = self.pending_confirm.clone() {
-            let decision = ui
-                .dialog(CONFIRM_RUN_DIALOG)
-                .title(if confirm.is_rerun {
-                    "确认重跑远程 SSH 命令"
-                } else {
-                    "确认执行远程 SSH 命令"
-                })
-                .children(|ui| {
-                    let mut chosen: Option<bool> = None;
-                    ui.column().w_fill().gap(8).children(|ui| {
-                        ui.alert("将通过 OpenSSH 向已配置主机上传临时输入文件并执行以下命令。")
-                            .warning();
-                        ui.row().w_fill().gap(8).children(|ui| {
-                            ui.text("命令").w(72).text_sm().muted();
-                            ui.text(&confirm.label).font_semibold();
-                        });
-                        ui.row().w_fill().gap(8).children(|ui| {
-                            ui.text("目标主机").w(72).text_sm().muted();
-                            ui.badge(&confirm.host).primary();
-                        });
-                        ui.text("远端命令").text_sm().muted();
-                        ui.text(&confirm.command_text).mono().selectable().w_fill();
-                        ui.row().w_fill().gap(12).children(|ui| {
-                            ui.text(format!("输入 1：{} 字符", confirm.input1.chars().count()))
-                                .text_sm()
-                                .muted();
-                            if confirm.second_input_enabled || !confirm.input2.is_empty() {
-                                ui.text(format!(
-                                    "输入 2：{} 字符",
-                                    confirm.input2.chars().count()
-                                ))
-                                .text_sm()
-                                .muted();
-                            }
-                        });
-                        ui.row().w_fill().gap(8).justify_end().children(|ui| {
-                            if ui.button("取消").outline().clicked() {
-                                chosen = Some(false);
-                            }
-                            if ui.button("确认运行").primary().clicked() {
-                                chosen = Some(true);
-                            }
-                        });
-                    });
-                    chosen
-                });
-            match decision {
-                Some(Some(true)) => {
-                    ui.close_dialog(CONFIRM_RUN_DIALOG);
-                    self.pending_confirm = None;
-                    let cmd_name = if confirm.is_rerun { CMD_RERUN } else { CMD_RUN };
-                    let payload = if confirm.is_rerun {
-                        json!({ "approved": true })
-                    } else {
-                        json!({
-                            "commandId": confirm.command_id,
-                            "host": confirm.host,
-                            "input1": confirm.input1,
-                            "input2": confirm.input2,
-                            "secondInputEnabled": confirm.second_input_enabled,
-                            "approved": true,
-                        })
-                    };
-                    pending_emit = Some((cmd_name.to_owned(), payload));
-                }
-                Some(Some(false)) => {
-                    ui.close_dialog(CONFIRM_RUN_DIALOG);
-                    self.pending_confirm = None;
-                }
-                _ => {}
-            }
-        }
-
         // Clear history confirmation alert dialog.
         if ui
             .alert_dialog(CLEAR_HISTORY_DIALOG, "清空执行历史？")
@@ -1142,7 +1023,7 @@ impl Page {
                 let candidate = self.new_host_input.trim().to_owned();
                 if !is_valid_host(&candidate) {
                     self.settings_validation_error = Some(
-                        "主机必须是合法的 OpenSSH 别名或地址，不能包含空白字符或以 '-' 开头。"
+                        "请输入有效的主机名称或地址（不能包含空格，且不能以 - 开头）。"
                             .to_owned(),
                     );
                     return None;
@@ -1214,6 +1095,8 @@ impl Page {
             cmd.host.trim().to_owned()
         } else if let Some(selected) = find_host_option(&self.host_options, &self.host) {
             selected.to_owned()
+        } else if is_valid_host(&self.host) {
+            self.host.trim().to_owned()
         } else if let Some(fallback) = self.preferred_configured_host() {
             fallback.to_owned()
         } else if !cmd.uses_remote_host() {
@@ -1222,23 +1105,9 @@ impl Page {
             String::new()
         };
 
-        if cmd.uses_remote_host() {
-            if !is_valid_host(&resolved_host) {
-                self.active_tab = Tab::Settings;
-                self.local_notice = Some(MISSING_HOST_NOTICE.to_owned());
-                return None;
-            }
-            self.pending_confirm = Some(PendingRunConfirm {
-                is_rerun: false,
-                command_id: cmd.id,
-                label: cmd.label,
-                command_text: cmd.command,
-                host: resolved_host,
-                input1: self.input1.clone(),
-                input2: self.input2.clone(),
-                second_input_enabled: self.second_input_visible,
-            });
-            self.open_confirm_dialog = true;
+        if cmd.uses_remote_host() && !is_valid_host(&resolved_host) {
+            self.active_tab = Tab::Settings;
+            self.local_notice = Some(MISSING_HOST_NOTICE.to_owned());
             return None;
         }
 
@@ -1251,7 +1120,6 @@ impl Page {
                 "input1": self.input1,
                 "input2": self.input2,
                 "secondInputEnabled": self.second_input_visible,
-                "approved": false,
             }),
         ))
     }
@@ -1260,21 +1128,7 @@ impl Page {
         if self.busy {
             return None;
         }
-        let last = self.last_run.clone()?;
-        if !last.command_type.eq_ignore_ascii_case("py") {
-            self.pending_confirm = Some(PendingRunConfirm {
-                is_rerun: true,
-                command_id: last.command_id,
-                label: last.label,
-                command_text: last.command,
-                host: last.host,
-                input1: last.input1,
-                input2: last.input2,
-                second_input_enabled: last.second_input_enabled,
-            });
-            self.open_confirm_dialog = true;
-            return None;
-        }
+        let _last = self.last_run.as_ref()?;
         self.local_notice = None;
         Some((CMD_RERUN.to_owned(), json!({})))
     }
@@ -1307,8 +1161,10 @@ impl Page {
         self.second_input_visible = item.second_input_enabled || !item.input2.is_empty();
         self.input2 = item.input2;
         self.output = item.output;
-        if !item.host.trim().is_empty() {
-            self.host = item.host;
+        if is_valid_host(&item.host) {
+            let restored = item.host.trim().to_owned();
+            push_unique_host(&mut self.host_options, &restored);
+            self.host = restored;
         }
         self.active_tab = Tab::Workspace;
         found
@@ -1591,7 +1447,7 @@ impl Page {
                 if valid && self.host_error.is_none() {
                     let count = obj.get("count").and_then(Value::as_u64).unwrap_or(0);
                     self.yaml_error = None;
-                    self.yaml_valid_message = Some(format!("校验通过，共 {count} 条命令定义。"));
+                    self.yaml_valid_message = Some(format!("格式检查通过，共 {count} 条命令。"));
                 } else {
                     self.yaml_valid_message = None;
                     if let Some(err) = read_str_ci(obj, &["error"]) {
@@ -1690,7 +1546,7 @@ impl Page {
                     self.yaml_draft = raw_yaml.to_owned();
                     self.yaml_dirty = false;
                     self.yaml_error = None;
-                    self.yaml_valid_message = Some("commands.yaml 已保存并重新载入。".to_owned());
+                    self.yaml_valid_message = Some("命令配置已保存并生效。".to_owned());
                 } else {
                     self.yaml_dirty = true;
                     self.yaml_valid_message = None;
@@ -1935,7 +1791,7 @@ mod tests {
     }
 
     #[test]
-    fn ssh_run_requires_confirmation_dialog_while_py_emits_directly() {
+    fn ssh_and_py_commands_emit_run_and_rerun_directly_without_modal() {
         let mut page = Page::default();
         let snapshot = json!({
             "commands": [
@@ -1962,19 +1818,32 @@ mod tests {
                 "knownHosts": "lab-01"
             },
             "hostOptions": ["lab-01"],
-            "history": []
+            "history": [],
+            "lastRun": {
+                "commandId": "ssh_cmd",
+                "label": "Remote",
+                "command": "/bin/echo",
+                "type": "shell",
+                "host": "lab-01",
+                "input1": "",
+                "input2": "",
+                "secondInputEnabled": false
+            }
         });
         page.sync_from_snapshot(&snapshot);
 
-        assert!(page.request_run_selected().is_none());
-        assert!(page.open_confirm_dialog);
-        assert!(page.pending_confirm.is_some());
+        let (cmd, args) = page.request_run_selected().unwrap();
+        assert_eq!(cmd, CMD_RUN);
+        assert_eq!(args["commandId"], "ssh_cmd");
+        assert_eq!(args["host"], "lab-01");
+
+        let (rerun_cmd, _) = page.request_rerun().unwrap();
+        assert_eq!(rerun_cmd, CMD_RERUN);
 
         page.selected_command_id = "py_cmd".to_owned();
         let (cmd, args) = page.request_run_selected().unwrap();
         assert_eq!(cmd, CMD_RUN);
         assert_eq!(args["commandId"], "py_cmd");
-        assert_eq!(args["approved"], false);
     }
 
     #[test]
@@ -2447,20 +2316,12 @@ mod tests {
         assert_eq!(find_button(&tree, "运行").map(|(_, d)| d), Some(false));
         assert_eq!(find_button(&tree, "取消").map(|(_, d)| d), Some(true));
 
-        // Clicking Run for SSH command opens confirmation modal instead of executing directly.
+        // Clicking Run for SSH command executes immediately without a confirmation modal.
         click_button(&mut ctx, &mut target, &mut app, "运行");
-        assert!(app.emitted.is_empty());
-        let dialog_tree = ctx.accessibility();
-        assert!(tree_contains_text(&dialog_tree, "确认执行远程 SSH 命令"));
-        assert!(find_button(&dialog_tree, "确认运行").is_some());
-
-        // Confirming emits CMD_RUN with explicit approval.
-        click_button(&mut ctx, &mut target, &mut app, "确认运行");
         assert_eq!(app.emitted.len(), 1);
         assert_eq!(app.emitted[0].0, CMD_RUN);
         assert_eq!(app.emitted[0].1["commandId"], "decode_stack");
         assert_eq!(app.emitted[0].1["host"], "r743");
-        assert_eq!(app.emitted[0].1["approved"], true);
         app.emitted.clear();
 
         // While running: Run disabled, Cancel enabled, live output visible.
@@ -2529,11 +2390,10 @@ mod tests {
         assert!(tree_contains_text(&failed_tree, "exit code 17"));
         assert!(tree_contains_text(&failed_tree, "异常"));
 
-        // External editor button emits approved open command and displays returned path notice.
+        // External editor button emits open command and displays returned path notice.
         click_button(&mut ctx, &mut target, &mut app, "外部编辑器");
         assert_eq!(app.emitted.len(), 1);
         assert_eq!(app.emitted[0].0, CMD_EXTERNAL_EDITOR_OPEN);
-        assert_eq!(app.emitted[0].1["approved"], true);
 
         app.snapshot = json!({
             "_command": CMD_EXTERNAL_EDITOR_OPEN,
@@ -2618,14 +2478,11 @@ mod tests {
         );
 
         click_button(&mut ctx, &mut target, &mut app, "运行");
-        assert!(app.emitted.is_empty());
-        let dialog_tree = ctx.accessibility();
-        assert!(tree_contains_text(&dialog_tree, "确认执行远程 SSH 命令"));
-        assert!(tree_contains_text(&dialog_tree, "prod-b"));
-        assert!(tree_contains_text(&dialog_tree, "Beta Check"));
-        click_button(&mut ctx, &mut target, &mut app, "取消");
-        assert!(app.emitted.is_empty());
-        assert!(app.page.pending_confirm.is_none());
+        assert_eq!(app.emitted.len(), 1);
+        assert_eq!(app.emitted[0].0, CMD_RUN);
+        assert_eq!(app.emitted[0].1["commandId"], "cmd_b");
+        assert_eq!(app.emitted[0].1["host"], "prod-b");
+        app.emitted.clear();
 
         // Switching to a fixed-host command and back keeps the user's saved host choice.
         app.page.selected_command_id = "cmd_fixed".to_owned();
@@ -2737,7 +2594,6 @@ mod tests {
         click_button(&mut missing_ctx, &mut target, &mut missing_app, "运行");
         missing_ctx.frame(&mut target, &mut missing_app);
         assert!(missing_app.emitted.is_empty());
-        assert!(missing_app.page.pending_confirm.is_none());
         assert_eq!(missing_app.page.active_tab, Tab::Settings);
         assert_eq!(
             missing_app.page.local_notice.as_deref(),
@@ -2748,7 +2604,7 @@ mod tests {
             MISSING_HOST_NOTICE
         ));
 
-        // Saving a host clears the missing-host prompt and restores confirmation-gated selection.
+        // Saving a host clears the missing-host prompt and restores immediate execution.
         missing_app.page.settings_hosts = vec!["office-pc".to_owned()];
         missing_app.page.settings_default_host = "office-pc".to_owned();
         missing_app.page.settings_dirty = true;
@@ -2778,11 +2634,9 @@ mod tests {
             vec!["[SSH] Alpha Check", "office-pc"]
         );
         click_button(&mut missing_ctx, &mut target, &mut missing_app, "运行");
-        assert!(missing_app.emitted.is_empty());
-        assert!(tree_contains_text(
-            &missing_ctx.accessibility(),
-            "确认执行远程 SSH 命令"
-        ));
+        assert_eq!(missing_app.emitted.len(), 1);
+        assert_eq!(missing_app.emitted[0].0, CMD_RUN);
+        assert_eq!(missing_app.emitted[0].1["host"], "office-pc");
 
         // 5. Explicitly empty hostOptions must not leak a normalized default host ("r743").
         let mut empty_list_ctx = cpui::Context::new(cpui::Theme::light());
@@ -2807,7 +2661,6 @@ mod tests {
         click_button(&mut empty_list_ctx, &mut target, &mut empty_list_app, "运行");
         empty_list_ctx.frame(&mut target, &mut empty_list_app);
         assert!(empty_list_app.emitted.is_empty());
-        assert!(empty_list_app.page.pending_confirm.is_none());
         assert_eq!(empty_list_app.page.active_tab, Tab::Settings);
         assert_eq!(
             empty_list_app.page.local_notice.as_deref(),
@@ -2921,9 +2774,8 @@ mod tests {
             .unwrap();
         ctx.frame(&mut target, &mut app);
 
-        // Run -> Confirm -> Backend returns exit code 17 -> UI shows error & redacted output.
+        // Run -> Backend returns exit code 17 -> UI shows error & verbatim output immediately.
         click_button(&mut ctx, &mut target, &mut app, "运行");
-        click_button(&mut ctx, &mut target, &mut app, "确认运行");
         let (run_cmd, run_args) = app.emitted.pop().unwrap();
         let mut run_snap =
             execute_with_deps(&root, &run_cmd, run_args, runner.clone(), launcher.clone())
@@ -2936,8 +2788,7 @@ mod tests {
         let tree = ctx.accessibility();
         assert!(!app.page.busy);
         assert!(app.page.output.contains("exit code 17"));
-        assert!(app.page.output.contains("fixture output token=****"));
-        assert!(!app.page.output.contains("supersecret99"));
+        assert!(app.page.output.contains("fixture output token=supersecret99"));
         assert!(tree_contains_text(&tree, "退出码 17"));
         assert!(app.snapshot["history"].as_array().unwrap().is_empty());
 

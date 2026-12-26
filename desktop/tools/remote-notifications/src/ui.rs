@@ -727,7 +727,7 @@ impl Page {
             "running" => ("同步中", "primary"),
             "ok" => ("已连接", "success"),
             "idle" => ("空闲", "neutral"),
-            "auth" => ("需鉴权", "danger"),
+            "auth" => ("验证失败", "danger"),
             "error" => ("异常", "danger"),
             _ => ("启动中", "neutral"),
         };
@@ -805,7 +805,7 @@ impl Page {
                 .icon(IconName::History)
                 .ghost()
                 .small()
-                .tooltip("重新读取本地历史记录")
+                .tooltip("刷新通知列表")
                 .disabled(busy)
                 .clicked()
             {
@@ -817,7 +817,7 @@ impl Page {
                 .primary()
                 .small()
                 .loading(busy)
-                .tooltip("立即执行一次签名拉取")
+                .tooltip("立即检查并获取最新通知")
                 .clicked()
             {
                 self.request_sync_now(emitted);
@@ -935,6 +935,20 @@ impl Page {
             .and_then(Value::as_str)
             .unwrap_or("unknown");
 
+        let del_state_zh = match del_state {
+            "ready" | "ok" | "active" => "正常",
+            "disabled" => "已关闭",
+            "unavailable" | "unsupported" => "暂不支持",
+            "failed" | "error" => "异常",
+            _ => "未知",
+        };
+        let del_auth_zh = match del_auth {
+            "authorized" | "granted" | "ok" => "已允许",
+            "denied" => "已拒绝",
+            "not-determined" | "pending" => "待授权",
+            _ => "未知",
+        };
+
         ui.column()
             .w_fill()
             .p(10)
@@ -948,15 +962,15 @@ impl Page {
                     ui.text(format!("频道：{channel}")).text_sm();
                     ui.text(format!("后台服务：{}", if active { "运行中" } else { "未运行" }))
                         .text_sm();
-                    ui.text(format!("轮询间隔：{interval} 秒")).text_sm();
+                    ui.text(format!("检查间隔：{interval} 秒")).text_sm();
                 });
                 ui.flow().w_fill().gap(16).children(|ui| {
                     ui.text(format!("上次同步：{last_poll}")).text_sm().muted();
                     ui.text(format!("最新消息：{latest}")).text_sm().muted();
-                    ui.text(format!("拉取：{fetched} · 新增显示：{shown}"))
+                    ui.text(format!("已获取：{fetched} 条 · 新提示：{shown} 条"))
                         .text_sm()
                         .muted();
-                    ui.text(format!("桌面投递：{del_state}（授权：{del_auth}）"))
+                    ui.text(format!("桌面弹窗：{del_state_zh}（权限：{del_auth_zh}）"))
                         .text_sm()
                         .muted();
                 });
@@ -996,7 +1010,7 @@ impl Page {
             last_error
         };
         let title = if conn_state == "auth" {
-            "鉴权失败"
+            "登录验证失败"
         } else {
             "通知同步异常"
         };
@@ -1057,7 +1071,7 @@ impl Page {
             .children(|ui| {
                 ui.row().w_fill().gap(8).items_center().children(|ui| {
                     ui.text_input(&mut self.search_query)
-                        .placeholder("搜索通知内容、标签、频道或会话 ID…")
+                        .placeholder("搜索通知内容、标签或频道…")
                         .icon(IconName::Search)
                         .clearable()
                         .small()
@@ -1197,9 +1211,9 @@ impl Page {
                 ui.flow().w_fill().gap(8).items_center().children(|ui| {
                     ui.text(status).text_sm().muted();
                     if paging.invalid_offset {
-                        ui.badge("分页异常").warning();
+                        ui.badge("页面已过期").warning();
                     } else if paging.invalid_next_cursor {
-                        ui.badge("游标异常").warning();
+                        ui.badge("翻页异常").warning();
                     }
                     if has_newer {
                         ui.badge("有新通知").primary();
@@ -1221,7 +1235,7 @@ impl Page {
                         .icon(IconName::ChevronLeft)
                         .outline()
                         .small()
-                        .tooltip("返回上一个已访问页")
+                        .tooltip("返回上一页")
                         .disabled(!can_prev || busy)
                         .clicked()
                     {
@@ -1290,7 +1304,7 @@ impl Page {
             } else {
                 (
                     "暂无通知",
-                    "点击“立即同步”拉取远程签名通知，或等待后台服务自动同步。".to_owned(),
+                    "点击「立即同步」获取最新通知，后台服务也会定期自动更新。".to_owned(),
                     false,
                 )
             };
@@ -1664,7 +1678,7 @@ impl Page {
         let key_status = snapshot
             .get("privateKeyStatus")
             .and_then(Value::as_str)
-            .unwrap_or("仅保存路径，绝不会读取或显示私钥内容。");
+            .unwrap_or("仅记录密钥文件路径，不会显示密钥内容。");
         let key_exists = snapshot
             .get("privateKeyExists")
             .and_then(Value::as_bool)
@@ -1673,8 +1687,8 @@ impl Page {
         ui.scroll().fill().children(|ui| {
             ui.column().w_fill().max_w(760).gap(12).children(|ui| {
                 ui.card().children(|ui| {
-                    ui.heading("通知源与签名配置");
-                    ui.text("配置远程签名拉取地址、频道、轮询间隔与 SSH 私钥路径。保存后后台服务将立即重载。")
+                    ui.heading("通知接收设置");
+                    ui.text("设置通知服务器地址、频道、自动检查间隔和密钥文件，保存后立即生效。")
                         .text_sm()
                         .muted();
 
@@ -1703,7 +1717,7 @@ impl Page {
                                     .placeholder("default")
                                     .w_fill();
                             });
-                        ui.field("轮询间隔（秒）")
+                        ui.field("检查间隔（秒）")
                             .description("允许范围：5–3600 秒。")
                             .when_some(interval_err, |f, e| f.error(e))
                             .children(|ui| {
@@ -1711,7 +1725,7 @@ impl Page {
                                     .placeholder("5")
                                     .w(120);
                             });
-                        ui.field("SSH 私钥路径")
+                        ui.field("密钥文件路径")
                             .description(key_status)
                             .when_some(key_err, |f, e| f.error(e))
                             .children(|ui| {
@@ -1731,7 +1745,7 @@ impl Page {
                         ui.field("通知横幅").children(|ui| {
                             ui.switch(
                                 &mut self.keep_banners_draft,
-                                "常驻 Windows 通知横幅直到手动关闭",
+                                "通知弹窗保持显示，直到手动关闭",
                             );
                         });
                     });
@@ -1744,7 +1758,7 @@ impl Page {
                         let err = test.get("error").and_then(Value::as_str).unwrap_or("");
                         if ok {
                             ui.alert(format!(
-                                "连接与签名校验通过（耗时 {latency} ms，试拉取 {fetched} 条）。"
+                                "连接测试成功（耗时 {latency} ms，获取到 {fetched} 条通知）。"
                             ))
                             .success();
                         } else {
@@ -1768,7 +1782,7 @@ impl Page {
                             ));
                         }
                         if ui
-                            .button("测试连接与签名")
+                            .button("测试连接")
                             .outline()
                             .small()
                             .loading(busy)
@@ -1781,7 +1795,7 @@ impl Page {
                             ));
                         }
                         if ui
-                            .button("保存并重启同步")
+                            .button("保存并应用")
                             .primary()
                             .small()
                             .loading(busy)
@@ -1798,7 +1812,7 @@ impl Page {
 
                 // Diagnostics card
                 ui.card().children(|ui| {
-                    ui.heading("服务诊断");
+                    ui.heading("连接诊断");
                     if let Some(checks) = snapshot
                         .get("status")
                         .and_then(|s| s.get("checks"))
@@ -1824,7 +1838,7 @@ impl Page {
                     }
                     ui.flow().w_fill().gap(8).children(|ui| {
                         if ui
-                            .button("检查服务状态")
+                            .button("检查连接状态")
                             .icon(IconName::Info)
                             .outline()
                             .small()
@@ -1847,7 +1861,7 @@ impl Page {
                             *emitted = Some((
                                 "android-tools.notifications.test-event".to_owned(),
                                 json!({
-                                    "title": "Remote Notifications 测试",
+                                    "title": "远程通知测试",
                                     "message": "这是一条来自本地设置页面的测试通知。"
                                 }),
                             ));
@@ -1910,7 +1924,7 @@ impl Page {
     fn validate_interval_draft(&self) -> Option<&'static str> {
         match self.poll_interval_draft.trim().parse::<u32>() {
             Ok(s) if (5..=3600).contains(&s) => None,
-            _ => Some("轮询间隔必须在 5–3600 秒之间。"),
+            _ => Some("检查间隔必须在 5–3600 秒之间。"),
         }
     }
 
@@ -2026,7 +2040,7 @@ impl Page {
             return format!("分页位置已过期 · 共 {total_inbox} 条");
         }
         let suffix = if paging.invalid_next_cursor {
-            " · 下一页游标异常"
+            " · 下一页暂不可用"
         } else {
             ""
         };

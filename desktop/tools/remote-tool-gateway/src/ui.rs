@@ -5,8 +5,10 @@
 
 use std::collections::HashSet;
 
-use cpui::{IconName, Tone, Ui};
+use cpui::{Color, IconName, Rect, Tone, Ui};
 use serde_json::{Value, json};
+
+use crate::qr;
 
 const CMD_INSPECT: &str = "remote-tool-gateway.inspect";
 const CMD_LISTENER_START: &str = "remote-tool-gateway.listener.start";
@@ -114,7 +116,7 @@ impl Page {
                     if ui
                         .alert(self.last_claimed_notice.as_str())
                         .primary()
-                        .title("已受理待确认调用")
+                        .title("已同意执行")
                         .closable()
                         .closed()
                     {
@@ -160,7 +162,7 @@ impl Page {
                     (Tab::Overview, "总览与监听".to_owned()),
                     (Tab::Pending, pending_label),
                     (Tab::Grants, grants_label),
-                    (Tab::Activity, "调用与审计".to_owned()),
+                    (Tab::Activity, "操作记录".to_owned()),
                 ];
                 ui.tabs(&mut self.tab, &tabs).line();
 
@@ -258,7 +260,7 @@ impl Page {
                 view.claimed_args_summary.clone()
             };
             self.last_claimed_notice = format!(
-                "已确认处理 {}（{} · {}），正在由本机按原请求执行并返回结果。",
+                "已同意执行 {}（{} · {}），正在本机运行并返回结果。",
                 view.claimed_command_id, view.claimed_device_name, summary
             );
         }
@@ -297,7 +299,7 @@ impl Page {
                 } else if !view.listener.message.is_empty() {
                     view.listener.message.clone()
                 } else if view.has_gateway_data {
-                    "默认关闭，不会绑定网络地址".to_owned()
+                    "未开启，需要时可手动开启连接".to_owned()
                 } else {
                     "正在准备本机状态…".to_owned()
                 };
@@ -404,7 +406,7 @@ impl Page {
             let guidance = if view.listener.running {
                 "本机监听已开启。前往设备配对填写手机名称并勾选允许的操作，即可生成连接码。敏感操作仍需你在电脑上亲自确认。"
             } else {
-                "先开启本机连接监听（默认关闭，不会自动联网），再前往设备配对创建连接码。每台手机独立认证，敏感操作仍需你在电脑上亲自确认。"
+                "先开启本机监听，再前往设备配对生成连接码。每台手机单独配对，重要操作需你在电脑上亲自确认。"
             };
             ui.text(guidance).text_sm().muted();
             ui.flow().w_fill().gap(8).items_center().children(|ui| {
@@ -465,15 +467,15 @@ impl Page {
         ui.card().gap(8).p(12).children(|ui| {
             ui.row().w_fill().items_center().gap(8).children(|ui| {
                 ui.icon(IconName::ShieldCheck).size(16);
-                ui.text("Tailscale 监听设置").font_semibold();
+                ui.text("手机连接监听设置").font_semibold();
                 ui.spacer();
                 if view.listener.running {
-                    ui.badge("仅限 Tailnet").success();
+                    ui.badge("内网安全连接").success();
                 } else {
-                    ui.badge("默认关闭");
+                    ui.badge("未开启");
                 }
             });
-            ui.text("只绑定本机当前的 Tailscale IP（100.64.0.0/10 或 fd7a:115c:a1e0::/48），拒绝公网、普通局域网及通配地址。")
+            ui.text("仅使用本机 Tailscale 专属内网地址连接，不对外网开放。")
                 .text_sm()
                 .muted();
 
@@ -570,7 +572,7 @@ impl Page {
             ui.card().w_fill().p(10).gap(4).children(|ui| {
                 ui.text("已授权设备").text_sm().muted();
                 ui.heading(format_args!("{}", view.grants.len()));
-                ui.text("每台设备独立凭据与命令白名单").text_sm().muted();
+                ui.text("每台设备单独配对并可自定义权限").text_sm().muted();
             });
             ui.card().w_fill().p(10).gap(4).children(|ui| {
                 ui.text("待电脑确认").text_sm().muted();
@@ -580,7 +582,7 @@ impl Page {
             ui.card().w_fill().p(10).gap(4).children(|ui| {
                 ui.text("可授权操作").text_sm().muted();
                 ui.heading(format_args!("{}", view.catalog.len()));
-                ui.text("新增操作不会自动授权").text_sm().muted();
+                ui.text("可自由勾选允许手机使用的功能").text_sm().muted();
             });
         });
     }
@@ -619,7 +621,7 @@ impl Page {
                                 .icon(IconName::Lock);
                         }
                         if item.claimed {
-                            ui.badge("已受理执行中").primary();
+                            ui.badge("执行中").primary();
                         } else {
                             ui.badge("等待确认").warning();
                         }
@@ -630,7 +632,7 @@ impl Page {
                             .text_sm()
                             .mono()
                             .muted();
-                        ui.text(format_args!("调用：{}", item.invocation_id))
+                        ui.text(format_args!("编号：{}", item.invocation_id))
                             .text_sm()
                             .mono()
                             .muted();
@@ -654,7 +656,7 @@ impl Page {
                     ui.text(explanation).text_sm().muted();
 
                     if item.claimed {
-                        ui.text("已在本机受理并执行中；手机端取消会作用于同一次请求，结果以本机实际执行为准。")
+                        ui.text("正在本机执行，完成后结果会自动返回到手机。")
                             .text_sm()
                             .muted();
                     } else {
@@ -703,16 +705,17 @@ impl Page {
         ui.card().p(12).gap(8).children(|ui| {
             ui.row().w_fill().items_center().gap(6).children(|ui| {
                 ui.icon(IconName::Key).size(15);
-                ui.text("连接码（仅本机临时显示）").font_semibold();
+                ui.text("配对连接码").font_semibold();
                 ui.spacer();
-                ui.badge("含凭据请勿泄露").warning();
+                ui.badge("请勿泄露给他人").warning();
             });
             ui.text(format_args!(
-                "授权目标：{}。撤销授权、停止监听或离开本页后该连接码失效。",
+                "配对设备：{}。用手机扫码或复制连接码即可连接；撤销授权后立即失效。",
                 self.revealed_context
             ))
             .text_sm()
             .muted();
+            draw_qr_code(ui, self.revealed_code.as_str(), 210.0);
             ui.row()
                 .w_fill()
                 .p(8)
@@ -1040,10 +1043,10 @@ impl Page {
         ui.card().p(12).gap(6).children(|ui| {
             ui.row().w_fill().items_center().gap(6).children(|ui| {
                 ui.icon(IconName::Clock).size(15);
-                ui.text("最近远程调用").font_semibold();
+                ui.text("最近远程操作").font_semibold();
             });
             if view.invocations.is_empty() {
-                ui.text("暂无远程调用记录。").text_sm().muted();
+                ui.text("暂无远程操作记录。").text_sm().muted();
             } else {
                 for item in &view.invocations {
                     ui.key(item.invocation_id.as_str(), |ui| {
@@ -1087,10 +1090,10 @@ impl Page {
         ui.card().p(12).gap(6).children(|ui| {
             ui.row().w_fill().items_center().gap(6).children(|ui| {
                 ui.icon(IconName::History).size(15);
-                ui.text("本地审计日志（已脱敏）").font_semibold();
+                ui.text("安全操作记录").font_semibold();
             });
             if view.audit.is_empty() {
-                ui.text("暂无审计记录。").text_sm().muted();
+                ui.text("暂无操作记录。").text_sm().muted();
             } else {
                 for (idx, entry) in view.audit.iter().enumerate() {
                     ui.key(idx, |ui| {
@@ -1103,7 +1106,7 @@ impl Page {
                             .bordered()
                             .rounded_sm()
                             .children(|ui| {
-                                ui.badge(entry.kind.as_str());
+                                ui.badge(audit_kind_label(entry.kind.as_str()));
                                 ui.text(state_label(&entry.state)).text_sm().mono().muted();
                                 let clean_message =
                                     plain_user_message(&entry.message, "状态已更新。");
@@ -1140,9 +1143,9 @@ fn state_label(state: &str) -> &str {
         "revoked" => "已撤销",
         "stopped" => "已停止",
         "starting" => "启动中",
-        "accepted" => "已受理",
+        "accepted" => "已接收",
         "awaiting-confirmation" => "等待确认",
-        "claimed" => "已受理执行",
+        "claimed" => "执行中",
         "cancelling" => "取消中",
         "cancelled" => "已取消",
         "permission-required" => "待本机确认",
@@ -1150,6 +1153,24 @@ fn state_label(state: &str) -> &str {
         "failed" => "未完成",
         "rejected" => "已拒绝",
         "unauthorized" => "未授权",
+        other => other,
+    }
+}
+
+fn audit_kind_label(kind: &str) -> &str {
+    match kind {
+        "listener-started" => "开启监听",
+        "listener-stopped" => "停止监听",
+        "grant-created" => "新增设备",
+        "grant-updated" => "修改权限",
+        "grant-revoked" => "撤销设备",
+        "invocation-started" => "发起操作",
+        "invocation-succeeded" => "操作完成",
+        "invocation-failed" => "操作失败",
+        "invocation-rejected" => "操作被拒",
+        "invocation-cancelled" => "操作取消",
+        "confirmation-claimed" => "确认执行",
+        "confirmation-rejected" => "拒绝执行",
         other => other,
     }
 }
@@ -1510,6 +1531,43 @@ impl SnapshotView {
             claimed_args_summary: get_str("argsSummary"),
         }
     }
+}
+
+fn draw_qr_code(ui: &mut Ui<'_>, code: &str, max_px: f32) {
+    let Some(matrix) = qr::encode_bytes(code.as_bytes()) else {
+        ui.alert("连接码较长，暂不生成二维码，请直接复制文本。")
+            .warning();
+        return;
+    };
+    let quiet = 3usize;
+    let total = matrix.size + quiet * 2;
+    let side = max_px.clamp(160.0, 240.0);
+    let cell = (side / total as f32).floor().max(2.0);
+    let canvas_px = cell * total as f32;
+    let white = Color::hex(0xffffff);
+    let black = Color::hex(0x000000);
+
+    ui.row()
+        .p(8)
+        .bg(white)
+        .bordered()
+        .rounded_lg()
+        .center()
+        .children(|ui| {
+            ui.canvas(canvas_px, canvas_px).paint(|p| {
+                let (w, h) = p.size();
+                p.rect(Rect::new(0.0, 0.0, w, h), white);
+                for y in 0..matrix.size {
+                    for x in 0..matrix.size {
+                        if matrix.get(x, y) {
+                            let rx = (x + quiet) as f32 * cell;
+                            let ry = (y + quiet) as f32 * cell;
+                            p.rect(Rect::new(rx, ry, cell, cell), black);
+                        }
+                    }
+                }
+            });
+        });
 }
 
 fn str_of(map: &serde_json::Map<String, Value>, key: &str) -> String {

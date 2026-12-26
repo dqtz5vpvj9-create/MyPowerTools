@@ -61,7 +61,24 @@ const CANCEL_ALLOWED_KEYS: &[&str] = &["planId"];
 const ROLLBACK_APPLY_ALLOWED_KEYS: &[&str] = &["rollbackId", "confirmed"];
 
 pub async fn execute(root: &Path, command: &str, args: Value) -> Result<Value> {
-    execute_inner(root, command, args, None).await
+    #[cfg(windows)]
+    let gateway: Option<Arc<dyn BrokerGateway>> = {
+        let request_base = mpt_broker::protected::local_app_data_dir()
+            .map(|d| d.join("MyPowerTools").join("broker-requests"))
+            .unwrap_or_else(|| root.join("broker-requests"));
+        let audit_path = root
+            .join("state")
+            .join("tools")
+            .join(TOOL_ID)
+            .join("broker-audit.jsonl");
+        Some(Arc::new(crate::broker_bridge::MptBrokerGateway::for_current_host(
+            request_base,
+            audit_path,
+        )))
+    };
+    #[cfg(not(windows))]
+    let gateway: Option<Arc<dyn BrokerGateway>> = None;
+    execute_inner(root, command, args, gateway).await
 }
 
 /// Executes a command using an injected typed `mpt-broker` gateway for elevated service
@@ -256,7 +273,7 @@ async fn execute_inner_with_provider(
             let rollback_id = required_hex_str(args_obj, "rollbackId", 32)?;
             let confirmed = optional_bool(args_obj, "confirmed")?;
             coordinator
-                .apply_rollback_with_confirmation(&rollback_id, confirmed, &cancel)
+                .apply_rollback_with_broker(&rollback_id, confirmed, broker_gateway, &cancel)
                 .await
         }
         _ => anyhow::bail!("[command.not-found] 未知命令 '{command}'。"),
@@ -616,7 +633,7 @@ fn persist_elevated_file_handles(
         if attr.requires_kernel_driver {
             "现存 PID 4 句柄的单体路径需要受信任内核驱动或内核调试器；继续使用卷实例、Pool Tag 与 Minifilter ETW 定位创建链。"
         } else if attr.requires_administrator {
-            "当前进程不会自动提权；请以管理员权限启动宿主后重试。"
+            "请点击「管理员 File 归因」通过 UAC 提权执行，或以管理员权限启动宿主后重试。"
         } else {
             "将占比最高的卷和目录与过滤器实例、容器状态及文件 I/O 事件对照。"
         },

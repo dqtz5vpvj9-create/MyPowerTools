@@ -12,7 +12,7 @@ const TABS: [(usize, &str); 4] = [
     (0, "任务与画面"),
     (1, "服务与标记"),
     (2, "连接与密钥"),
-    (3, "进程与日志"),
+    (3, "运行与日志"),
 ];
 
 /// Stateful UI page rendered by the host shell.
@@ -26,9 +26,7 @@ pub struct Page {
     system_prompt: String,
     show_system_prompt: bool,
     auto_start_enabled: bool,
-    persisted_auto_start: bool,
-    pending_task_approval: bool,
-    pending_auto_start_approval: bool,
+    auto_start_triggered: bool,
     overlay_x: i32,
     overlay_y: i32,
     overlay_duration_ms: i32,
@@ -64,9 +62,7 @@ impl Default for Page {
             system_prompt: String::new(),
             show_system_prompt: false,
             auto_start_enabled: false,
-            persisted_auto_start: false,
-            pending_task_approval: false,
-            pending_auto_start_approval: false,
+            auto_start_triggered: false,
             overlay_x: 0,
             overlay_y: 0,
             overlay_duration_ms: DEFAULT_OVERLAY_DURATION_MS,
@@ -105,15 +101,16 @@ impl Page {
         self.ingest_snapshot(snapshot, last_command);
 
         let mut emitted: Option<(String, Value)> = None;
-        // Safe read-only local query on initial empty snapshot (no network, no writes).
-        if !self.initial_query_sent
-            && !busy
-            && error.is_none()
-            && self.cached_status.is_none()
-            && last_command.is_none()
-        {
+        let has_checked_in_cache = self
+            .cached_status
+            .as_ref()
+            .and_then(|s| s.get("checkedAt"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty());
+        // Trigger a live status refresh on initial page open so controls are ready immediately.
+        if !self.initial_query_sent && !busy && error.is_none() && !has_checked_in_cache {
             self.initial_query_sent = true;
-            emitted = Some(("doubao-agent.snapshot.local".to_string(), json!({})));
+            emitted = Some(("doubao-agent.refresh".to_string(), json!({})));
         }
 
         let snapshot_data = self.cached_status.as_ref().unwrap_or(snapshot).clone();
@@ -191,7 +188,7 @@ impl Page {
             .get("security")
             .and_then(|s| s.get("detail"))
             .and_then(Value::as_str)
-            .unwrap_or("尚未读取本机服务端口状态。");
+            .unwrap_or("尚未检测本机服务状态。");
         let online_count = source
             .get("onlineServiceCount")
             .and_then(Value::as_u64)
@@ -206,7 +203,7 @@ impl Page {
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty());
         let has_checked_once = raw_checked_at.is_some();
-        let checked_at = raw_checked_at.unwrap_or("尚未探测");
+        let checked_at = raw_checked_at.unwrap_or("尚未检测");
         let action_message = snapshot
             .get("actionMessage")
             .and_then(Value::as_str)
@@ -264,6 +261,22 @@ impl Page {
             && !task_running
             && tool_online;
 
+        // If user enabled auto-start and initial live refresh shows services offline, start automatically.
+        if emitted.is_none()
+            && !self.auto_start_triggered
+            && has_checked_once
+            && self.auto_start_enabled
+            && runtime_installed
+            && !any_online
+            && security_safe
+            && !busy
+            && !task_running
+            && error.is_none()
+        {
+            self.auto_start_triggered = true;
+            emitted = Some(("doubao-agent.runtime.start".to_string(), json!({})));
+        }
+
         let t = ui.theme();
         ui.scroll().w_fill().h_fill().children(|ui| {
             ui.column().w_fill().p(16).gap(12).children(|ui| {
@@ -297,7 +310,7 @@ impl Page {
                                     }
                                 });
                                 ui.text(banner.status_detail).text_sm().muted();
-                                ui.text(format!("上次探测：{checked_at}")).text_sm().muted();
+                                ui.text(format!("上次检测：{checked_at}")).text_sm().muted();
                             });
 
                             ui.flow().gap(8).children(|ui| {
@@ -330,10 +343,8 @@ impl Page {
                                     .disabled(!can_start)
                                     .clicked()
                                 {
-                                    emitted = Some((
-                                        "doubao-agent.runtime.start".to_string(),
-                                        json!({ "userApproved": true }),
-                                    ));
+                                    emitted =
+                                        Some(("doubao-agent.runtime.start".to_string(), json!({})));
                                 }
                                 if ui
                                     .button("停止")
@@ -341,11 +352,8 @@ impl Page {
                                     .disabled(!can_stop)
                                     .clicked()
                                 {
-                                    self.pending_task_approval = false;
-                                    emitted = Some((
-                                        "doubao-agent.runtime.stop".to_string(),
-                                        json!({ "userApproved": true }),
-                                    ));
+                                    emitted =
+                                        Some(("doubao-agent.runtime.stop".to_string(), json!({})));
                                 }
                                 if ui
                                     .button("重新启动")
@@ -353,10 +361,9 @@ impl Page {
                                     .disabled(!can_restart)
                                     .clicked()
                                 {
-                                    self.pending_task_approval = false;
                                     emitted = Some((
                                         "doubao-agent.runtime.restart".to_string(),
-                                        json!({ "userApproved": true }),
+                                        json!({}),
                                     ));
                                 }
                             });
@@ -374,7 +381,7 @@ impl Page {
                 }
 
                 if has_snapshot && !runtime_installed {
-                    ui.alert("当前还无法直接启动本地运行环境。可先在下方查看并保存本地设置，点击“重新检查”再次识别随附组件。")
+                    ui.alert("本地组件尚未就绪，可点击“重新检查”重试，或在下方查看本地设置。")
                         .warning();
                     ui.flow().gap(8).children(|ui| {
                         if ui
@@ -392,7 +399,7 @@ impl Page {
                     });
                 }
                 if has_snapshot && !secret_configured {
-                    ui.alert("尚未填写模型密钥。可先一键启动本地服务或调整下方本地设置；执行任务前请在“连接与密钥”填写 ARK_API_KEY（已保存密钥不会回显）。")
+                    ui.alert("尚未填写模型密钥，执行任务前请先在“连接与密钥”中填写 ARK_API_KEY。")
                         .warning();
                     ui.flow().gap(8).children(|ui| {
                         if ui.button("配置模型密钥").small().outline().clicked() {
@@ -448,12 +455,12 @@ impl Page {
                                 .text(format!("{runtime_root}（{source_label}）"));
                             list.item("Python 环境").text(python_summary);
                             list.item("本地地址")
-                                .text("127.0.0.1:38189 / 38102 / 38080（仅本机回环，无需管理员权限）");
+                                .text("仅限本机访问（端口 38189 / 38102 / 38080）");
                             list.item("模型接口").text(api_base);
                             list.item("密钥状态").text(format!(
-                                "ARK_API_KEY：{}；本地鉴权：{}",
+                                "模型密钥：{}；本地验证：{}",
                                 if secret_configured { "已配置" } else { "待填写" },
-                                if auth_configured { "已配置" } else { "默认继承" }
+                                if auth_configured { "已配置" } else { "默认" }
                             ));
                             list.item("偏好文件").text(settings_path);
                         });
@@ -543,7 +550,7 @@ impl Page {
             && let Some(redact) = values.get("redactSensitiveOutput").and_then(Value::as_bool)
         {
             self.redact_sensitive_output = redact;
-            self.module_settings_feedback = "模块脱敏设置已应用并保存。".to_string();
+            self.module_settings_feedback = "隐私保护设置已保存。".to_string();
             if let Some(cached) = self.cached_status.as_mut()
                 && let Some(map) = cached.as_object_mut()
             {
@@ -565,13 +572,6 @@ impl Page {
                                 | "doubao-agent.snapshot.local"
                         )
                     ));
-            if snapshot
-                .get("taskRunning")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-            {
-                self.pending_task_approval = false;
-            }
             if is_initial || rev_changed {
                 if should_rehydrate_session && let Some(session) = snapshot.get("session") {
                     self.selected_model = session
@@ -593,13 +593,10 @@ impl Page {
                         .get("showSystemPrompt")
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
-                    let saved_auto_start = session
+                    self.auto_start_enabled = session
                         .get("autoStartEnabled")
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
-                    self.auto_start_enabled = saved_auto_start;
-                    self.persisted_auto_start = saved_auto_start;
-                    self.pending_auto_start_approval = false;
                     self.overlay_x = session
                         .get("overlayX")
                         .and_then(Value::as_i64)
@@ -704,7 +701,7 @@ impl Page {
         ui.grid_cols(4).gap(10).children(|ui| {
             metric_tile(ui, "截图", screenshot_count.to_string());
             metric_tile(ui, "动作", action_count.to_string());
-            metric_tile(ui, "Grounding", grounding_count.to_string());
+            metric_tile(ui, "定位次数", grounding_count.to_string());
             metric_tile(ui, "用时", format!("{duration_secs} 秒"));
         });
 
@@ -735,11 +732,11 @@ impl Page {
                 });
                 ui.field("任务描述").children(|ui| {
                     ui.textarea(&mut self.instruction)
-                        .placeholder("描述你希望代理在电脑上完成的操作")
+                        .placeholder("输入你想让助手在电脑上完成的操作")
                         .multiline(4)
                         .max_length(MAX_INSTRUCTION_CHARS);
                 });
-                ui.checkbox(&mut self.auto_start_enabled, "打开时自动启动本地服务（需显式保存）");
+                ui.checkbox(&mut self.auto_start_enabled, "打开时自动启动本地服务");
                 ui.collapsible("高级指令")
                     .open(&mut self.show_system_prompt)
                     .children(|ui| {
@@ -755,7 +752,14 @@ impl Page {
                         .disabled(!can_run_task)
                         .clicked()
                     {
-                        self.pending_task_approval = true;
+                        emitted = Some((
+                            "doubao-agent.task.run".to_string(),
+                            json!({
+                                "instruction": self.instruction,
+                                "modelName": self.selected_model,
+                                "systemPrompt": self.system_prompt,
+                            }),
+                        ));
                     }
                     if ui
                         .button("停止任务")
@@ -763,7 +767,6 @@ impl Page {
                         .disabled(!task_running)
                         .clicked()
                     {
-                        self.pending_task_approval = false;
                         emitted = Some(("doubao-agent.task.stop".to_string(), json!({})));
                     }
                     if ui
@@ -774,7 +777,6 @@ impl Page {
                     {
                         self.report_text.clear();
                         self.selected_trace_index = None;
-                        self.pending_task_approval = false;
                         emitted = Some(("doubao-agent.trace.clear".to_string(), json!({})));
                     }
                     if ui
@@ -783,26 +785,21 @@ impl Page {
                         .disabled(busy)
                         .clicked()
                     {
-                        if self.auto_start_enabled && !self.persisted_auto_start {
-                            self.pending_auto_start_approval = true;
-                        } else {
-                            self.pending_auto_start_approval = false;
-                            emitted = Some((
-                                "doubao-agent.session.save".to_string(),
-                                json!({
-                                    "autoStartEnabled": self.auto_start_enabled,
-                                    "selectedModelName": self.selected_model,
-                                    "instruction": self.instruction,
-                                    "systemPrompt": self.system_prompt,
-                                    "showSystemPrompt": self.show_system_prompt,
-                                    "overlayX": self.overlay_x,
-                                    "overlayY": self.overlay_y,
-                                    "overlayDurationMs": self.overlay_duration_ms,
-                                    "overlayRadius": self.overlay_radius,
-                                    "plannerApiBaseUrl": self.planner_api_base_url,
-                                }),
-                            ));
-                        }
+                        emitted = Some((
+                            "doubao-agent.session.save".to_string(),
+                            json!({
+                                "autoStartEnabled": self.auto_start_enabled,
+                                "selectedModelName": self.selected_model,
+                                "instruction": self.instruction,
+                                "systemPrompt": self.system_prompt,
+                                "showSystemPrompt": self.show_system_prompt,
+                                "overlayX": self.overlay_x,
+                                "overlayY": self.overlay_y,
+                                "overlayDurationMs": self.overlay_duration_ms,
+                                "overlayRadius": self.overlay_radius,
+                                "plannerApiBaseUrl": self.planner_api_base_url,
+                            }),
+                        ));
                     }
                     if ui
                         .button("加载报告")
@@ -813,74 +810,6 @@ impl Page {
                         emitted = Some(("doubao-agent.report.get".to_string(), json!({})));
                     }
                 });
-
-                if self.pending_task_approval && can_run_task {
-                    ui.card().gap(8).children(|ui| {
-                        ui.badge("等待明确确认").tone(Tone::Warning);
-                        ui.text(format!("即将使用模型 {} 观察屏幕并执行本机任务。遇到账户、安全、支付、验证码、删除或安装器确认时将请求用户介入。", self.selected_model))
-                            .text_sm();
-                        ui.flow().gap(8).children(|ui| {
-                            if ui
-                                .button("确认执行")
-                                .primary()
-                                .disabled(busy)
-                                .clicked()
-                            {
-                                self.pending_task_approval = false;
-                                emitted = Some((
-                                    "doubao-agent.task.run".to_string(),
-                                    json!({
-                                        "instruction": self.instruction,
-                                        "modelName": self.selected_model,
-                                        "systemPrompt": self.system_prompt,
-                                        "userApproved": true,
-                                    }),
-                                ));
-                            }
-                            if ui.button("取消").outline().clicked() {
-                                self.pending_task_approval = false;
-                            }
-                        });
-                    });
-                }
-
-                if self.pending_auto_start_approval {
-                    ui.card().gap(8).children(|ui| {
-                        ui.badge("确认自动启动").tone(Tone::Warning);
-                        ui.text("启用后，在执行任务且本地服务未就绪时将允许自动启动受控运行时。")
-                            .text_sm();
-                        ui.flow().gap(8).children(|ui| {
-                            if ui
-                                .button("确认启用并保存")
-                                .primary()
-                                .disabled(busy)
-                                .clicked()
-                            {
-                                self.pending_auto_start_approval = false;
-                                emitted = Some((
-                                    "doubao-agent.session.save".to_string(),
-                                    json!({
-                                        "autoStartEnabled": true,
-                                        "selectedModelName": self.selected_model,
-                                        "instruction": self.instruction,
-                                        "systemPrompt": self.system_prompt,
-                                        "showSystemPrompt": self.show_system_prompt,
-                                        "overlayX": self.overlay_x,
-                                        "overlayY": self.overlay_y,
-                                        "overlayDurationMs": self.overlay_duration_ms,
-                                        "overlayRadius": self.overlay_radius,
-                                        "plannerApiBaseUrl": self.planner_api_base_url,
-                                        "userApproved": true,
-                                    }),
-                                ));
-                            }
-                            if ui.button("取消").outline().clicked() {
-                                self.pending_auto_start_approval = false;
-                                self.auto_start_enabled = self.persisted_auto_start;
-                            }
-                        });
-                    });
-                }
 
                 if !self.report_text.is_empty() {
                     ui.separator();
@@ -1071,7 +1000,7 @@ impl Page {
                 if let Some(list) = listeners
                     && !list.is_empty()
                 {
-                    ui.text("监听进程").text_sm().font_semibold();
+                    ui.text("占用端口的程序").text_sm().font_semibold();
                     for l in list {
                         let addr = l.get("address").and_then(Value::as_str).unwrap_or("");
                         let port = l.get("port").and_then(Value::as_u64).unwrap_or(0);
@@ -1090,7 +1019,7 @@ impl Page {
                         .unwrap_or("doubao-agent.controller.service");
                     ui.text(unit).text_sm().mono().muted();
                     if ui
-                        .button("查询控制服务")
+                        .button("检查后台服务")
                         .small()
                         .outline()
                         .disabled(busy)
@@ -1110,7 +1039,7 @@ impl Page {
             });
 
             ui.card().gap(10).children(|ui| {
-                ui.text("屏幕标记调试（Overlay）").font_semibold();
+                ui.text("屏幕点击标记").font_semibold();
                 let overlay = source.get("overlay");
                 let running = overlay
                     .and_then(|o| o.get("isRunning"))
@@ -1139,7 +1068,7 @@ impl Page {
                     } else {
                         "未运行"
                     });
-                    list.item("捕获排除").text(method);
+                    list.item("防截屏方式").text(method);
                 });
 
                 ui.grid_cols(2).gap(8).children(|ui| {
@@ -1298,12 +1227,12 @@ impl Page {
         ui.grid(320).gap(12).children(|ui| {
             ui.card().gap(10).children(|ui| {
                 ui.text("连接与密钥").font_semibold();
-                ui.text("密钥保存在隔离数据目录的私有环境文件中。留空保留已有值，页面永远不会回显已保存密钥。")
+                ui.text("密钥仅保存在本机。留空表示保持原有设置，不修改。")
                     .text_sm()
                     .muted();
 
                 ui.field(format!(
-                    "ARK_API_KEY（{}）",
+                    "模型密钥 · ARK_API_KEY（{}）",
                     if ark_configured { "已配置" } else { "未配置" }
                 ))
                 .children(|ui| {
@@ -1314,7 +1243,7 @@ impl Page {
                         .placeholder("输入新密钥；留空保留");
                 });
                 ui.field(format!(
-                    "AUTH_KEY · Tool Server（{}）",
+                    "工具服务密钥（{}）",
                     if auth_configured { "已配置" } else { "未配置" }
                 ))
                 .children(|ui| {
@@ -1325,7 +1254,7 @@ impl Page {
                         .placeholder("输入新密钥；留空保留");
                 });
                 ui.field(format!(
-                    "AUTH_API_KEY · MCP Server（{}）",
+                    "扩展服务密钥（{}）",
                     if auth_api_configured { "已配置" } else { "未配置" }
                 ))
                 .children(|ui| {
@@ -1335,7 +1264,7 @@ impl Page {
                         .max_length(MAX_SECRET_CHARS)
                         .placeholder("输入新密钥；留空保留");
                 });
-                ui.field("模型 API Base URL").children(|ui| {
+                ui.field("模型接口地址").children(|ui| {
                     ui.text_input(&mut self.planner_api_base_url)
                         .placeholder("https://ark.cn-beijing.volces.com/api/v3")
                         .max_length(2048);
@@ -1385,16 +1314,16 @@ impl Page {
             });
 
             ui.card().gap(10).children(|ui| {
-                ui.text("固定本地端点策略（只读）").font_semibold();
+                ui.text("本地服务地址").font_semibold();
                 ui.description_list().children(|list| {
-                    list.item("Planner").text("http://127.0.0.1:38189/health");
-                    list.item("Tool Server").text("http://127.0.0.1:38102/config");
-                    list.item("MCP Server").text("http://127.0.0.1:38080/sse");
+                    list.item("规划服务").text("http://127.0.0.1:38189/health");
+                    list.item("操作服务").text("http://127.0.0.1:38102/config");
+                    list.item("扩展服务").text("http://127.0.0.1:38080/sse");
                 });
                 ui.separator();
-                ui.checkbox(&mut self.redact_sensitive_output, "对敏感输出执行脱敏");
+                ui.checkbox(&mut self.redact_sensitive_output, "自动隐藏日志中的敏感信息");
                 if ui
-                    .button("应用模块脱敏设置")
+                    .button("保存隐私设置")
                     .outline()
                     .disabled(busy)
                     .clicked()
@@ -1426,7 +1355,7 @@ impl Page {
         let mut emitted = None;
         ui.card().gap(10).children(|ui| {
             ui.row().w_fill().justify_between().items_center().flex_wrap().gap(8).children(|ui| {
-                ui.text("受控进程与诊断").font_semibold();
+                ui.text("后台程序与检查").font_semibold();
                 ui.flow().gap(8).children(|ui| {
                     if ui
                         .button("运行自检")
@@ -1464,7 +1393,7 @@ impl Page {
                 } else {
                     ui.card().gap(6).children(|ui| {
                         ui.row().gap(8).items_center().flex_wrap().children(|ui| {
-                            ui.badge("待宿主发布").tone(Tone::Neutral);
+                            ui.badge("等待主程序发送").tone(Tone::Neutral);
                             if !self.notification_event_id.is_empty() {
                                 ui.text(&self.notification_event_id)
                                     .text_sm()
@@ -1509,7 +1438,7 @@ impl Page {
                     });
                 }
             } else {
-                ui.text("没有已通过身份验证的 MyPowerTools 进程。外部或旧启动链进程仅显示在服务监听状态中。")
+                ui.text("当前没有正在运行的后台程序。")
                     .text_sm()
                     .muted();
             }
@@ -1558,7 +1487,7 @@ impl Page {
                     });
                 }
             } else {
-                ui.text("运行时尚未生成日志。").text_sm().muted();
+                ui.text("暂时还没有运行日志。").text_sm().muted();
             }
 
             if !self.log_tail_text.is_empty() {
@@ -1579,7 +1508,7 @@ impl Page {
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
             {
-                ui.collapsible("运行时诊断").children(|ui| {
+                ui.collapsible("详细诊断信息").children(|ui| {
                     let mut ro = diag.to_string();
                     ui.textarea(&mut ro).multiline(5).mono().read_only();
                 });
@@ -1625,7 +1554,7 @@ fn compute_runtime_banner<'a>(input: RuntimeBannerInput<'a>) -> RuntimeBanner<'a
         return RuntimeBanner {
             status_text: if input.busy { "读取中" } else { "等待查询" },
             status_tone: Tone::Neutral,
-            status_detail: "正在读取本地设置与运行环境。",
+            status_detail: "正在读取本地设置与状态。",
         };
     }
     if input.has_checked_once && !input.security_safe {
@@ -1642,7 +1571,7 @@ fn compute_runtime_banner<'a>(input: RuntimeBannerInput<'a>) -> RuntimeBanner<'a
             status_detail: if !input.python_path_detail.is_empty() {
                 input.python_path_detail
             } else {
-                "随附运行组件尚未就绪，可点击“重新检查”重试，并在下方查看本地目录与设置。"
+                "内置组件尚未就绪，可点击“重新检查”重试。"
             },
         };
     }
@@ -1650,7 +1579,7 @@ fn compute_runtime_banner<'a>(input: RuntimeBannerInput<'a>) -> RuntimeBanner<'a
         return RuntimeBanner {
             status_text: "可以执行任务",
             status_tone: Tone::Success,
-            status_detail: "Planner、Tool Server 与 MCP Server 均已连接。",
+            status_detail: "全部本地服务均已连接，可以开始使用。",
         };
     }
     if input.all_online {
@@ -1678,19 +1607,19 @@ fn compute_runtime_banner<'a>(input: RuntimeBannerInput<'a>) -> RuntimeBanner<'a
         return RuntimeBanner {
             status_text: "可一键启动",
             status_tone: Tone::Accent,
-            status_detail: "已识别随附本地运行环境，点击“启动本地服务”即可完成检查并启动（无需管理员权限）。",
+            status_detail: "已准备就绪，点击“启动本地服务”即可开始。",
         };
     }
     RuntimeBanner {
         status_text: "服务已停止",
         status_tone: Tone::Neutral,
-        status_detail: "点击“启动本地服务”即可在本地启动（无需管理员权限）。",
+        status_detail: "点击“启动本地服务”即可启动。",
     }
 }
 
 fn runtime_source_label(source: &str) -> &'static str {
     match source {
-        "bundled" => "随附目录（自动识别）",
+        "bundled" => "内置目录（自动识别）",
         "data-root" => "用户数据目录",
         "env" => "环境变量指定",
         "custom" => "自定义目录",
@@ -1712,15 +1641,15 @@ fn format_python_summary(
         } else if !python_path_detail.is_empty() {
             format!("{path}（{python_path_detail}）")
         } else {
-            format!("{path}（待校验）")
+            format!("{path}（待检查）")
         }
     } else if !python_path_detail.is_empty() {
         python_path_detail.to_string()
     } else {
-        "待识别随附 Runtimes/Python312".to_string()
+        "待识别内置 Python 组件".to_string()
     };
     if runtime_protected && python_path_valid {
-        text.push_str("（只读保护，不修改安装目录）");
+        text.push_str("（内置组件）");
     }
     text
 }
@@ -1827,7 +1756,7 @@ mod tests {
         page.ingest_snapshot(&initial, Some("doubao-agent.snapshot.local"));
         assert_eq!(page.selected_model, "model-a");
         assert_eq!(page.overlay_duration_ms, 1800);
-        assert!(!page.persisted_auto_start);
+        assert!(!page.auto_start_enabled);
 
         // Simulate user typing unsaved local edits; unrelated refresh must not clobber them.
         page.instruction = "local draft".to_string();
@@ -1869,8 +1798,6 @@ mod tests {
         assert_eq!(page.overlay_duration_ms, 200);
         assert_eq!(page.overlay_radius, 8);
         assert!(page.auto_start_enabled);
-        assert!(page.persisted_auto_start);
-        assert!(!page.pending_auto_start_approval);
 
         // After module.settings.apply returns { values }, redact_sensitive_output rehydrates.
         let applied = json!({
@@ -1948,6 +1875,6 @@ mod tests {
             "ok",
             true,
         )
-        .contains("只读保护"));
+        .contains("内置组件"));
     }
 }

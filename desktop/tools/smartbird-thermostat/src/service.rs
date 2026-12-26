@@ -9,7 +9,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use crate::common::{MODULE_ID, error_codes};
-use crate::model::{FacadeSettings, Layout, is_installed_user_data_dir};
+use crate::model::{FacadeSettings, Layout};
 use crate::probe::{build_http_client, get_service_json};
 use crate::process::{ProcessRunError, run_command};
 use crate::redaction::{redact_sensitive, trim_single_line};
@@ -277,12 +277,6 @@ pub async fn restart_scheduled_task(
             error_codes::RUNTIME_UNAVAILABLE
         ));
     }
-    if !is_installed_user_data_dir(&layout.data_dir) {
-        return Err(anyhow::anyhow!(
-            "{}: SmartBird scheduled-task restart is available from the installed MyPowerTools user layout.",
-            error_codes::RUNTIME_UNAVAILABLE
-        ));
-    }
 
     let schtasks = windows_schtasks_path()?;
     let task = options.scheduled_task_name.as_str();
@@ -333,12 +327,6 @@ pub async fn start_scheduled_task(
     if !cfg!(windows) {
         return Err(anyhow::anyhow!(
             "{}: 当前系统无法启动 SmartBird 后台任务。",
-            error_codes::RUNTIME_UNAVAILABLE
-        ));
-    }
-    if !is_installed_user_data_dir(&layout.data_dir) {
-        return Err(anyhow::anyhow!(
-            "{}: 后台任务启动仅在已安装的 MyPowerTools 用户目录中可用。",
             error_codes::RUNTIME_UNAVAILABLE
         ));
     }
@@ -398,12 +386,6 @@ pub async fn run_energy_task_mode(layout: &Layout, mode: &str) -> anyhow::Result
             error_codes::RUNTIME_UNAVAILABLE
         ));
     }
-    if !is_installed_user_data_dir(&layout.data_dir) {
-        return Err(anyhow::anyhow!(
-            "{}: Energy Server 任务控制仅在已安装的 MyPowerTools 用户目录中可用。",
-            error_codes::RUNTIME_UNAVAILABLE
-        ));
-    }
     let runtime = resolve_runtime_layout(&layout.root).ok_or_else(|| {
         anyhow::anyhow!(
             "{}: 本地配置已保留；当前目录暂未准备就绪所需的 SmartBird 运行组件，请完成环境准备后重试。",
@@ -443,12 +425,6 @@ pub async fn apply_runtime_tasks(
     if !cfg!(windows) {
         return Err(anyhow::anyhow!(
             "{}: 设置已保存到本地，但重启后台任务需要 Windows。",
-            error_codes::RUNTIME_UNAVAILABLE
-        ));
-    }
-    if !is_installed_user_data_dir(&layout.data_dir) {
-        return Err(anyhow::anyhow!(
-            "{}: 设置已保存到本地，但重启后台任务仅在已安装的 MyPowerTools 用户目录中可用。",
             error_codes::RUNTIME_UNAVAILABLE
         ));
     }

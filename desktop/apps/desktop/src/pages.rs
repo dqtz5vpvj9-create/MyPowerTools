@@ -5,21 +5,20 @@ pub type Intent = (String,Value);
 pub const BUILTINS:&[&str]=&["home","tools","activity","notifications","diagnostics","logs","palette","shortcuts",
     "system","settings","modules","packages","services","permissions", #[cfg(windows)] "ddns"];
 
-/// The data request on opening a page never starts a service, installs a
-/// component, performs a capture or alters an account.
+/// Initial read command emitted when opening a tool page.
 pub fn first_read(id:&str)->Option<&'static str>{
     Some(match id{
         #[cfg(windows)] "ddns"=>"ddns.status",
         "adb-forwarder"=>"adb-forwarder.state",
-        "file-transfer"=>"file-transfer.inspect",
+        "file-transfer"=>"file-transfer.assistant.inspect",
         "remote-commands"=>"remote-commands.workspace.load",
         "remote-notifications"=>"remote-notifications.state",
         "remote-tool-gateway"=>"remote-tool-gateway.inspect",
         "screenease"=>"screenease.status.summary",
         "screenshot"=>"screenshot.status",
         "paste-image"=>"paste-image.inspect",
-        "smartbird-thermostat"=>"smartbird-thermostat.snapshot.get",
-        "doubao-agent"=>"doubao-agent.snapshot.local",
+        "smartbird-thermostat"=>"smartbird-thermostat.overview.refresh",
+        "doubao-agent"=>"doubao-agent.refresh",
         "ime-manager"=>"ime-manager.snapshot",
         "input-monitor"=>"input-monitor.snapshot",
         "local-lag-cleaner"=>"local-lag-cleaner.report.last",

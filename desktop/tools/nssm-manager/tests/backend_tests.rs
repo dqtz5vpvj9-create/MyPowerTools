@@ -123,6 +123,7 @@ struct FakeBrokerTransport {
     broker_hash: String,
     request_root: PathBuf,
     recorded_requests: Arc<Mutex<Vec<(String, Value, Option<String>)>>>,
+    recorded_passwords: Arc<Mutex<Vec<Option<Vec<u8>>>>>,
     response_payload: Value,
     exit_code: i32,
     write_result: bool,
@@ -142,6 +143,7 @@ impl FakeBrokerTransport {
             broker_hash,
             request_root,
             recorded_requests: Arc::new(Mutex::new(Vec::new())),
+            recorded_passwords: Arc::new(Mutex::new(Vec::new())),
             response_payload: json!({ "ok": true }),
             exit_code: 0,
             write_result: true,
@@ -163,7 +165,7 @@ impl BrokerTransport for FakeBrokerTransport {
     fn launch_and_wait(
         &self,
         request: &BrokerLaunchRequest,
-        _password: Option<&SecretBytes>,
+        password: Option<&SecretBytes>,
         _cancel: CancellationToken,
     ) -> Result<i32> {
         let raw = fs::read(&request.request_path)?;
@@ -180,6 +182,10 @@ impl BrokerTransport for FakeBrokerTransport {
             parsed,
             request.password_pipe.clone(),
         ));
+        self.recorded_passwords
+            .lock()
+            .unwrap()
+            .push(password.map(|s| s.as_bytes().to_vec()));
         if self.write_result {
             if let Some(msg) = &self.fail_message {
                 let mut payload = json!({ "exceptionType": "System.InvalidOperationException" });
@@ -802,13 +808,32 @@ async fn execute_dispatches_all_commands_through_fake_backends_and_enforces_secu
     assert_eq!(val["valid"], true);
     assert_eq!(val["preview"]["requiresRiskConfirmation"], true);
 
-    // Plain password rejected
+    // Nested plain password inside configuration and password on non-install/apply commands remain rejected.
     assert!(
         execute_with_backends(
             temp.path(),
             "nssm-manager.apply",
             json!({
-                "configuration": { "name": "DemoSvc", "application": "C:\\demo\\demo.exe" },
+                "configuration": {
+                    "name": "DemoSvc",
+                    "application": "C:\\demo\\demo.exe",
+                    "servicePassword": "secret"
+                }
+            }),
+            &reader,
+            Some(Arc::clone(&transport) as Arc<dyn BrokerTransport>),
+            CancellationToken::new(),
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        execute_with_backends(
+            temp.path(),
+            "nssm-manager.control",
+            json!({
+                "serviceName": "DemoSvc",
+                "action": "stop",
                 "password": "secret"
             }),
             &reader,
@@ -837,6 +862,36 @@ async fn execute_dispatches_all_commands_through_fake_backends_and_enforces_secu
         .is_err()
     );
     assert!(recorded.lock().unwrap().is_empty());
+
+    // Custom service-account password on apply routes exclusively via SecretBytes + passwordPipe (never in JSON).
+    let custom_pw_out = execute_with_backends(
+        temp.path(),
+        "nssm-manager.apply",
+        json!({
+            "configuration": {
+                "name": "DemoSvc",
+                "application": "C:\\demo\\demo.exe",
+                "serviceAccount": "DOMAIN\\svc-user"
+            },
+            "password": "top-secret-password"
+        }),
+        &reader,
+        Some(Arc::clone(&transport) as Arc<dyn BrokerTransport>),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(custom_pw_out["ok"], true);
+    {
+        let reqs = recorded.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        let (op, env_json, pipe) = &reqs[0];
+        assert_eq!(op, "nssm-manager.apply");
+        assert!(pipe.as_deref().is_some_and(|p| p.starts_with("mpt-nssm-secret-")));
+        assert!(!env_json.to_string().contains("top-secret-password"));
+    }
+    assert!(transport.recorded_passwords.lock().unwrap()[0].is_some());
+    recorded.lock().unwrap().clear();
 
     // Valid control, install, apply, remove, migrate, rollback all route via broker.
     for (cmd, args) in [

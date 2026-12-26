@@ -839,7 +839,8 @@ impl<B: HotkeyBackend> Drop for MacHotkeySync<B> {
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 fn read_store_snapshot(core: &crate::Core) -> Result<(Value, HashSet<String>), String> {
     let mut config = crate::desktop::shortcuts(&core.store).map_err(|err| err.to_string())?;
-    if std::env::var_os("MPT_RUST_DEV").is_some()
+    if (std::env::var("MPT_DISABLE_GLOBAL_HOTKEYS").as_deref() == Ok("1")
+        || std::env::var("MPT_SKIP_DEV_HOTKEYS").as_deref() == Ok("1"))
         && let Some(rows) = config["shortcuts"].as_array_mut() {
         rows.retain(|row|row["isUser"]==true);
     }

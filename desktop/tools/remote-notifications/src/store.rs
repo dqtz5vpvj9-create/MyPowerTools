@@ -8,6 +8,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -21,10 +22,22 @@ use crate::model::{
 };
 use crate::settings::{
     LegacyImportReport, LegacyRegistrySnapshot, SettingsStore, atomic_write_private,
-    harden_private_permissions,
+    harden_private_permissions, read_windows_legacy_registry_opt_in,
 };
 
 const LOCK_TIMEOUT: Duration = Duration::from_secs(10);
+pub const SKIP_LEGACY_IMPORT_ENV: &str = "MPT_REMOTE_NOTIFICATIONS_SKIP_LEGACY_IMPORT";
+
+type LegacyRegistryReader =
+    Arc<dyn Fn() -> Result<Option<LegacyRegistrySnapshot>, String> + Send + Sync>;
+
+fn should_skip_legacy_import_value(raw: Option<&str>) -> bool {
+    raw == Some("1")
+}
+
+fn should_skip_legacy_import() -> bool {
+    should_skip_legacy_import_value(std::env::var(SKIP_LEGACY_IMPORT_ENV).ok().as_deref())
+}
 
 fn deserialize_vec_skip_null<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
 where
@@ -134,10 +147,24 @@ pub struct HistoryStore {
     settings: Arc<SettingsStore>,
     process_gate: Mutex<()>,
     cache: Mutex<Option<CachedInbox>>,
+    legacy_registry_reader: LegacyRegistryReader,
+    legacy_import_attempted: AtomicBool,
 }
 
 impl HistoryStore {
     pub fn for_root(root: &Path, settings: Arc<SettingsStore>) -> Self {
+        Self::for_root_with_legacy_reader(
+            root,
+            settings,
+            Arc::new(read_windows_legacy_registry_opt_in),
+        )
+    }
+
+    pub fn for_root_with_legacy_reader(
+        root: &Path,
+        settings: Arc<SettingsStore>,
+        legacy_registry_reader: LegacyRegistryReader,
+    ) -> Self {
         Self {
             root: root.to_path_buf(),
             history_path: root.join("history.json"),
@@ -145,6 +172,8 @@ impl HistoryStore {
             settings,
             process_gate: Mutex::new(()),
             cache: Mutex::new(None),
+            legacy_registry_reader,
+            legacy_import_attempted: AtomicBool::new(false),
         }
     }
 
@@ -189,6 +218,29 @@ impl HistoryStore {
                 }
 
                 let snapshot = Arc::new(to_snapshot(&state, product_settings.keep_windows_banners));
+                if let Some(stamp) = self.stamp()
+                    && let Ok(mut guard) = self.cache.lock()
+                {
+                    *guard = Some(CachedInbox {
+                        stamp,
+                        snapshot: Arc::clone(&snapshot),
+                    });
+                }
+                return Ok(snapshot);
+            }
+
+            if !self.legacy_import_attempted.swap(true, Ordering::SeqCst)
+                && !should_skip_legacy_import()
+                && let Ok(Some(legacy)) = (self.legacy_registry_reader)()
+                && !legacy.is_empty()
+            {
+                let (state, report) = self.apply_legacy_registry_snapshot_locked(&legacy, false)?;
+                let keep_banners = if report.imported_settings {
+                    self.settings.load().keep_windows_banners
+                } else {
+                    product_settings.keep_windows_banners
+                };
+                let snapshot = Arc::new(to_snapshot(&state, keep_banners));
                 if let Some(stamp) = self.stamp()
                     && let Ok(mut guard) = self.cache.lock()
                 {
@@ -352,14 +404,23 @@ impl HistoryStore {
         })
     }
 
-    /// Opt-in migration of a [`LegacyRegistrySnapshot`] (`HKCU\Software\AndroidTools\Page1`)
+    /// Migrates a [`LegacyRegistrySnapshot`] (`HKCU\Software\AndroidTools\Page1`)
     /// matching desktop `RemoteNotificationsLegacyStore.LoadRegistry` semantics.
-    /// Never accesses the live Windows registry and never writes secrets.
     pub fn import_legacy_registry_snapshot(
         &self,
         snapshot: &LegacyRegistrySnapshot,
         overwrite_settings: bool,
     ) -> Result<LegacyImportReport, String> {
+        let (_, report) =
+            self.with_lock(|| self.apply_legacy_registry_snapshot_locked(snapshot, overwrite_settings))?;
+        Ok(report)
+    }
+
+    fn apply_legacy_registry_snapshot_locked(
+        &self,
+        snapshot: &LegacyRegistrySnapshot,
+        overwrite_settings: bool,
+    ) -> Result<(PersistedState, LegacyImportReport), String> {
         let mut parsed_messages: Vec<RemoteNotificationRecord> = snapshot
             .messages_json
             .as_deref()
@@ -444,53 +505,51 @@ impl HistoryStore {
             imported_settings = true;
         }
 
-        let report = self.with_lock(|| {
-            let mut state = self.read_state_unsafe()?;
-            let mut by_stable: Vec<(String, RemoteNotificationRecord)> = Vec::new();
-            let mut idx_map = std::collections::HashMap::<String, usize>::new();
-            for rec in cleaned_messages.iter().chain(state.messages.iter()) {
-                let id = rec.stable_id();
-                if let Some(&idx) = idx_map.get(&id) {
-                    by_stable[idx].1 = rec.clone();
-                } else {
-                    idx_map.insert(id.clone(), by_stable.len());
-                    by_stable.push((id, rec.clone()));
-                }
+        let mut state = self.read_state_unsafe()?;
+        let mut by_stable: Vec<(String, RemoteNotificationRecord)> = Vec::new();
+        let mut idx_map = std::collections::HashMap::<String, usize>::new();
+        for rec in cleaned_messages.iter().chain(state.messages.iter()) {
+            let id = rec.stable_id();
+            if let Some(&idx) = idx_map.get(&id) {
+                by_stable[idx].1 = rec.clone();
+            } else {
+                idx_map.insert(id.clone(), by_stable.len());
+                by_stable.push((id, rec.clone()));
             }
-            let mut merged: Vec<RemoteNotificationRecord> =
-                by_stable.into_iter().map(|(_, r)| r).collect();
-            merged.sort_by_key(|m| parse_timestamp_epoch_ms(m.sort_timestamp()).unwrap_or(i64::MIN));
-            merged = cleanup_claude_stop_noise(&merged);
-            if merged.len() > MAXIMUM_MESSAGES {
-                merged = merged.split_off(merged.len() - MAXIMUM_MESSAGES);
-            }
+        }
+        let mut merged: Vec<RemoteNotificationRecord> =
+            by_stable.into_iter().map(|(_, r)| r).collect();
+        merged.sort_by_key(|m| parse_timestamp_epoch_ms(m.sort_timestamp()).unwrap_or(i64::MIN));
+        merged = cleanup_claude_stop_noise(&merged);
+        if merged.len() > MAXIMUM_MESSAGES {
+            merged = merged.split_off(merged.len() - MAXIMUM_MESSAGES);
+        }
 
-            let mut all_labels = state.known_labels.clone();
-            for l in labels.iter().rev() {
-                all_labels.retain(|e| e != l);
-                all_labels.insert(0, l.clone());
-            }
+        let mut all_labels = state.known_labels.clone();
+        for l in labels.iter().rev() {
+            all_labels.retain(|e| e != l);
+            all_labels.insert(0, l.clone());
+        }
 
-            let mut all_seen = state.seen_message_ids.clone();
-            all_seen.extend(merged_seen.iter().cloned());
-            state.seen_message_ids = merge_seen_ids(&all_seen, &merged);
-            state.messages = merged;
-            state.known_labels = dedup_preserve_order(&all_labels);
-            if state.filter_label.is_none() {
-                state.filter_label = imported_filter.clone();
-            }
-            self.write_state_unsafe(&state)?;
-            Ok(LegacyImportReport {
-                imported_settings,
-                imported_messages: cleaned_messages.len(),
-                imported_labels: labels.len(),
-                imported_seen_ids: merged_seen.len(),
-                skipped_test_inject,
-                filter_label: state.filter_label.clone(),
-                keep_windows_banners: reminder_flag,
-            })
-        })?;
-        Ok(report)
+        let mut all_seen = state.seen_message_ids.clone();
+        all_seen.extend(merged_seen.iter().cloned());
+        state.seen_message_ids = merge_seen_ids(&all_seen, &merged);
+        state.messages = merged;
+        state.known_labels = dedup_preserve_order(&all_labels);
+        if state.filter_label.is_none() {
+            state.filter_label = imported_filter.clone();
+        }
+        self.write_state_unsafe(&state)?;
+        let report = LegacyImportReport {
+            imported_settings,
+            imported_messages: cleaned_messages.len(),
+            imported_labels: labels.len(),
+            imported_seen_ids: merged_seen.len(),
+            skipped_test_inject,
+            filter_label: state.filter_label.clone(),
+            keep_windows_banners: reminder_flag,
+        };
+        Ok((state, report))
     }
 
     fn with_lock<T>(&self, action: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
@@ -1065,5 +1124,61 @@ mod tests {
                 .ends_with("Task completed")
         );
         assert!(snap.seen_message_ids.contains(&sem_key));
+    }
+
+    #[test]
+    fn first_load_auto_imports_legacy_registry_once_and_respects_skip_opt_out() {
+        use std::sync::atomic::AtomicUsize;
+
+        assert!(should_skip_legacy_import_value(Some("1")));
+        assert!(!should_skip_legacy_import_value(Some("0")));
+        assert!(!should_skip_legacy_import_value(None));
+
+        let tmp = TempDir::new("auto_legacy_import");
+        let settings = Arc::new(SettingsStore::for_root(tmp.path()));
+        let reader_calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&reader_calls);
+        let store = HistoryStore::for_root_with_legacy_reader(
+            tmp.path(),
+            Arc::clone(&settings),
+            Arc::new(move || {
+                calls_ref.fetch_add(1, Ordering::SeqCst);
+                Ok(Some(LegacyRegistrySnapshot {
+                    messages_json: Some(
+                        r#"[{"id":"legacy-1","message":"[Migrated] from registry","timestamp":"2026-01-01T10:00:00Z"}]"#
+                            .to_owned(),
+                    ),
+                    windows_toast_reminder: Some("true".to_owned()),
+                    ..Default::default()
+                }))
+            }),
+        );
+
+        let first = store.load().unwrap();
+        assert_eq!(reader_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(first.messages_oldest_first.len(), 1);
+        assert_eq!(first.messages_oldest_first[0].id, "legacy-1");
+        assert!(first.persistent_windows_toasts);
+        assert!(store.history_path().is_file());
+
+        // Subsequent loads read history.json and never re-import from legacy registry.
+        let second = store.load().unwrap();
+        assert_eq!(reader_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(second.messages_oldest_first.len(), 1);
+
+        // Fresh store pointed at existing history.json never touches the legacy reader.
+        let reader_calls_existing = Arc::new(AtomicUsize::new(0));
+        let calls_existing_ref = Arc::clone(&reader_calls_existing);
+        let store2 = HistoryStore::for_root_with_legacy_reader(
+            tmp.path(),
+            settings,
+            Arc::new(move || {
+                calls_existing_ref.fetch_add(1, Ordering::SeqCst);
+                Ok(None)
+            }),
+        );
+        let reloaded = store2.load().unwrap();
+        assert_eq!(reader_calls_existing.load(Ordering::SeqCst), 0);
+        assert_eq!(reloaded.messages_oldest_first.len(), 1);
     }
 }

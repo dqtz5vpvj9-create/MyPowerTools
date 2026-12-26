@@ -736,11 +736,59 @@ fn build_embedded_python_args(
     args
 }
 
+/// Repairs a relocated `.venv/pyvenv.cfg` `home` entry to point at `bundled_home`
+/// (matching legacy `ConfigureBundledPythonHome`). Returns `Ok(true)` if updated,
+/// `Ok(false)` if already up to date or `pyvenv.cfg` is absent.
+pub fn repair_bundled_pyvenv_home(runtime_root: &Path, bundled_home: &Path) -> Result<bool, String> {
+    let cfg_path = runtime_root.join(".venv").join("pyvenv.cfg");
+    if !cfg_path.is_file() {
+        return Ok(false);
+    }
+    let validated = validate_python_home(bundled_home)?;
+    let target_home = validated.clean_home.to_string_lossy().into_owned();
+    let content = std::fs::read_to_string(&cfg_path)
+        .map_err(|err| format!("无法读取 pyvenv.cfg：{err}"))?;
+
+    if let Ok(Some(current_home)) = parse_pyvenv_home(&cfg_path)
+        && crate::settings::paths_equal_os(&current_home, &validated.canon_home)
+    {
+        return Ok(false);
+    }
+
+    let mut replaced = false;
+    let mut lines: Vec<String> = Vec::new();
+    for line in content.lines() {
+        if let Some((key, _)) = line.split_once('=')
+            && key.trim().eq_ignore_ascii_case("home")
+        {
+            lines.push(format!("home = {target_home}"));
+            replaced = true;
+        } else {
+            lines.push(line.to_string());
+        }
+    }
+    if !replaced {
+        lines.insert(0, format!("home = {target_home}"));
+    }
+    let updated = format!("{}\n", lines.join("\n"));
+    crate::settings::write_text_atomic(&cfg_path, &updated, false)
+        .map_err(|err| format!("无法更新 pyvenv.cfg：{err}"))?;
+    Ok(true)
+}
+
 fn validate_runtime_launch_for_start(
     paths: &ResolvedPaths,
 ) -> Result<ResolvedPythonLaunch, String> {
     let exe_dir = crate::settings::current_exe_dir();
-    let resolved = resolve_python_launch_internal(&paths.runtime_root, exe_dir.as_deref())?;
+    let mut resolved = resolve_python_launch_internal(&paths.runtime_root, exe_dir.as_deref())?;
+    if !resolved.embedded_pth
+        && let Some(ref bundled_home) = resolved.plan.bundled_python_home
+        && let Ok(true) = repair_bundled_pyvenv_home(&paths.runtime_root, bundled_home)
+    {
+        if let Ok(refreshed) = resolve_python_launch_internal(&paths.runtime_root, exe_dir.as_deref()) {
+            resolved = refreshed;
+        }
+    }
     if resolved.embedded_pth {
         let canon_runtime = std::fs::canonicalize(&paths.runtime_root)
             .map_err(|_| "无法解析豆包运行时目录真实路径。".to_string())?;
@@ -3221,5 +3269,31 @@ n127.0.0.1:38189
         assert!(
             resolve_python_launch_with_exe_dir(&incomplete_doubao, Some(&incomplete_dir)).is_err()
         );
+    }
+
+    #[test]
+    fn repair_bundled_pyvenv_home_updates_relocated_cfg_and_is_idempotent() {
+        let root = std::env::temp_dir().join(format!(
+            "mpt-doubao-pyvenv-repair-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let stale = if cfg!(windows) {
+            r"C:\BuildMachine\OldPython312"
+        } else {
+            "/opt/build-machine/old-python312"
+        };
+        let (doubao_dir, python_dir, _, _, pyvenv_cfg) =
+            create_embedded_install_fixture(&root, stale, false);
+
+        assert_eq!(repair_bundled_pyvenv_home(&doubao_dir, &python_dir), Ok(true));
+        let updated = std::fs::read_to_string(&pyvenv_cfg).unwrap();
+        assert!(updated.contains("include-system-site-packages = false"));
+        let parsed = parse_pyvenv_home(&pyvenv_cfg).unwrap().unwrap();
+        assert!(crate::settings::paths_equal_os(&parsed, &python_dir));
+        // Second call is a clean no-op.
+        assert_eq!(repair_bundled_pyvenv_home(&doubao_dir, &python_dir), Ok(false));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

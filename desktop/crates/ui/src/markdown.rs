@@ -1526,12 +1526,12 @@ fn emit_inline(
         }
         MarkdownInline::UnsafeLink {
             label,
-            blocked_scheme,
+            blocked_scheme: _,
         } => {
             let run = rt.text(label).muted();
             apply_run_style(run, RunStyle { link_index: None, ..style });
             if show_blocked_notice {
-                rt.text(format_args!(" (blocked: {blocked_scheme})"))
+                rt.text("（已阻止不安全链接）")
                     .text_color(pal.warning_fg)
                     .bg(pal.warning_bg);
             }
@@ -1590,11 +1590,11 @@ fn render_code_block(
                         .text_color(t.muted_foreground);
                     if options.show_copy_code_button
                         && ui
-                            .button("Copy")
+                            .button("复制")
                             .icon(IconName::Copy)
                             .ghost()
                             .small()
-                            .tooltip("Copy code block")
+                            .tooltip("复制代码")
                             .clicked()
                     {
                         ui.copy_text(code);

@@ -244,7 +244,7 @@ async fn ensure_entry(root: &Path) -> anyhow::Result<Arc<IntegratedEntry>> {
         download_publisher,
         device_name: overrides.device_name.clone(),
         local_addresses: overrides.local_addresses.clone(),
-        receiving_enabled: Some(overrides.receiving_enabled.unwrap_or(false)),
+        receiving_enabled: Some(overrides.receiving_enabled.unwrap_or(true)),
         assistant_state_gate: Some(Arc::clone(&assistant_state_gate)),
         assistant_sync_gate: Some(Arc::clone(&assistant_sync_gate)),
         assistant_bypass_cache: true,
@@ -396,7 +396,10 @@ pub async fn run(root: PathBuf, unit: String, cancel: CancellationToken) -> anyh
     let result = match unit.as_str() {
         "" | "file-transfer" | "file-transfer.service" | "file-transfer.receive"
         | "file-transfer.assistant" => {
-            entry.cloud_ctx.receiving_enabled.store(true, Ordering::SeqCst);
+            entry
+                .cloud_ctx
+                .receiving_enabled
+                .store(entry.transfer_runtime.is_receiving(), Ordering::SeqCst);
             let rt_fut = {
                 let rt = Arc::clone(&entry.transfer_runtime);
                 let unit_owned = unit.clone();

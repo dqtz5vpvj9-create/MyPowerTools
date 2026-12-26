@@ -9,6 +9,7 @@ use std::path::Path;
 use chrono::Utc;
 use serde_json::{Value, json};
 
+use crate::common::MODULE_ID;
 use crate::model::{
     AMAP_SECRET_NAME, FacadeSettings, Layout, RuntimeSettings, SMTP_SECRET_NAME,
     check_raw_runtime_settings_json, validate_runtime_settings,
@@ -67,10 +68,9 @@ pub fn load_runtime_settings_state(layout: &Layout) -> anyhow::Result<RuntimeSet
         RuntimeSettings::default()
     };
 
-    let map = load_secret_map(layout);
     let secrets = SecretPresence {
-        has_amap_key: map.get(AMAP_SECRET_NAME).is_some_and(|v| !v.is_empty()),
-        has_smtp_password: map.get(SMTP_SECRET_NAME).is_some_and(|v| !v.is_empty()),
+        has_amap_key: read_secret(layout, AMAP_SECRET_NAME).is_some(),
+        has_smtp_password: read_secret(layout, SMTP_SECRET_NAME).is_some(),
     };
 
     Ok(RuntimeSettingsState {
@@ -110,19 +110,65 @@ pub fn save_runtime_settings(
 
     if amap_key.is_some() || smtp_password.is_some() {
         layout.ensure_module_dirs()?;
-        let mut map = load_secret_map(layout);
-        apply_secret_patch(&mut map, AMAP_SECRET_NAME, amap_key);
-        apply_secret_patch(&mut map, SMTP_SECRET_NAME, smtp_password);
-        save_secret_map(layout, &map)?;
+        save_or_delete_secret(layout, AMAP_SECRET_NAME, amap_key)?;
+        save_or_delete_secret(layout, SMTP_SECRET_NAME, smtp_password)?;
     }
 
     load_runtime_settings_state(layout)
 }
 
+/// Returns the Windows Credential Manager target name matching
+/// `SmartBirdThermostatSettingsService.cs` (`MyPowerTools/smartbird-thermostat/{name}`).
+pub fn credential_target_name(name: &str) -> String {
+    format!("MyPowerTools/{MODULE_ID}/{name}")
+}
+
 pub fn read_secret(layout: &Layout, name: &str) -> Option<String> {
+    #[cfg(all(windows, not(test)))]
+    {
+        let target = credential_target_name(name);
+        if let Ok(Some(value)) = win_cred::read_secret(&target)
+            && !value.is_empty()
+        {
+            return Some(value);
+        }
+    }
     load_secret_map(layout)
         .remove(name)
         .filter(|v| !v.is_empty())
+}
+
+fn save_or_delete_secret(
+    layout: &Layout,
+    name: &str,
+    value: Option<&str>,
+) -> anyhow::Result<()> {
+    let Some(val) = value else {
+        return Ok(());
+    };
+
+    #[cfg(all(windows, not(test)))]
+    {
+        let target = credential_target_name(name);
+        let win_result = if val.is_empty() {
+            win_cred::delete_secret(&target)
+        } else {
+            win_cred::save_secret(&target, val)
+        };
+        if win_result.is_ok() {
+            // Clear any stale fallback copy when Credential Manager succeeded.
+            let mut map = load_secret_map(layout);
+            if map.remove(name).is_some() {
+                let _ = save_secret_map(layout, &map);
+            }
+            return Ok(());
+        }
+    }
+
+    let mut map = load_secret_map(layout);
+    apply_secret_patch(&mut map, name, Some(val));
+    save_secret_map(layout, &map)?;
+    Ok(())
 }
 
 pub fn append_module_log(layout: &Layout, log_lock: &std::sync::Mutex<()>, message: &str) {
@@ -295,4 +341,133 @@ fn write_atomic(path: &Path, bytes: &[u8], restricted: bool) -> std::io::Result<
     let _ = restricted;
 
     fs::rename(&tmp, path)
+}
+
+#[cfg(windows)]
+#[cfg_attr(test, allow(dead_code))]
+mod win_cred {
+    use std::ffi::c_void;
+    use std::ptr;
+
+    use anyhow::{Result, bail};
+
+    const CRED_TYPE_GENERIC: u32 = 1;
+    const CRED_PERSIST_LOCAL_MACHINE: u32 = 2;
+    const ERROR_NOT_FOUND: i32 = 1168;
+
+    #[repr(C)]
+    struct FileTime {
+        low_date_time: u32,
+        high_date_time: u32,
+    }
+
+    #[repr(C)]
+    struct CredentialW {
+        flags: u32,
+        cred_type: u32,
+        target_name: *mut u16,
+        comment: *mut u16,
+        last_written: FileTime,
+        credential_blob_size: u32,
+        credential_blob: *mut u8,
+        persist: u32,
+        attribute_count: u32,
+        attributes: *mut c_void,
+        target_alias: *mut u16,
+        user_name: *mut u16,
+    }
+
+    #[link(name = "advapi32")]
+    unsafe extern "C" {
+        fn CredWriteW(credential: *const CredentialW, flags: u32) -> i32;
+        fn CredReadW(
+            target_name: *const u16,
+            cred_type: u32,
+            flags: u32,
+            credential: *mut *mut CredentialW,
+        ) -> i32;
+        fn CredDeleteW(target_name: *const u16, cred_type: u32, flags: u32) -> i32;
+        fn CredFree(buffer: *mut c_void);
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "C" {
+        fn GetLastError() -> u32;
+    }
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    pub fn read_secret(target: &str) -> Result<Option<String>> {
+        let wide = to_wide(target);
+        let mut cred_ptr: *mut CredentialW = ptr::null_mut();
+        let ok = unsafe { CredReadW(wide.as_ptr(), CRED_TYPE_GENERIC, 0, &mut cred_ptr) };
+        if ok == 0 {
+            let err = unsafe { GetLastError() } as i32;
+            if err == ERROR_NOT_FOUND {
+                return Ok(None);
+            }
+            bail!("CredReadW failed with Win32 error {err}");
+        }
+        let bytes = unsafe {
+            let cred = &*cred_ptr;
+            let data = if cred.credential_blob.is_null() || cred.credential_blob_size == 0 {
+                Vec::new()
+            } else {
+                std::slice::from_raw_parts(cred.credential_blob, cred.credential_blob_size as usize)
+                    .to_vec()
+            };
+            CredFree(cred_ptr.cast());
+            data
+        };
+        let text = String::from_utf8(bytes)?;
+        Ok(Some(text))
+    }
+
+    pub fn save_secret(target: &str, value: &str) -> Result<()> {
+        let mut wide_target = to_wide(target);
+        let mut wide_user = to_wide("MyPowerTools");
+        let mut blob = value.as_bytes().to_vec();
+        let cred = CredentialW {
+            flags: 0,
+            cred_type: CRED_TYPE_GENERIC,
+            target_name: wide_target.as_mut_ptr(),
+            comment: ptr::null_mut(),
+            last_written: FileTime {
+                low_date_time: 0,
+                high_date_time: 0,
+            },
+            credential_blob_size: u32::try_from(blob.len())?,
+            credential_blob: if blob.is_empty() {
+                ptr::null_mut()
+            } else {
+                blob.as_mut_ptr()
+            },
+            persist: CRED_PERSIST_LOCAL_MACHINE,
+            attribute_count: 0,
+            attributes: ptr::null_mut(),
+            target_alias: ptr::null_mut(),
+            user_name: wide_user.as_mut_ptr(),
+        };
+        let ok = unsafe { CredWriteW(&cred, 0) };
+        if ok == 0 {
+            let err = unsafe { GetLastError() };
+            bail!("CredWriteW failed with Win32 error {err}");
+        }
+        Ok(())
+    }
+
+    pub fn delete_secret(target: &str) -> Result<()> {
+        let wide = to_wide(target);
+        let ok = unsafe { CredDeleteW(wide.as_ptr(), CRED_TYPE_GENERIC, 0) };
+        if ok == 0 {
+            let err = unsafe { GetLastError() } as i32;
+            if err == ERROR_NOT_FOUND {
+                return Ok(());
+            }
+            bail!("CredDeleteW failed with Win32 error {err}");
+        }
+        Ok(())
+    }
 }

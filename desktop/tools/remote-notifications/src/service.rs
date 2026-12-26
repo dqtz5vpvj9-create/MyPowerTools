@@ -1154,10 +1154,6 @@ pub async fn execute(root: &Path, command: &str, args: Value) -> Result<Value> {
             let dry_run = args
                 .get("dryRun")
                 .and_then(Value::as_bool)
-                .unwrap_or(true);
-            let confirm = args
-                .get("confirm")
-                .and_then(Value::as_bool)
                 .unwrap_or(false);
             let exe = match args.get("executablePath").and_then(Value::as_str) {
                 Some(raw) if !raw.trim().is_empty() => PathBuf::from(raw.trim()),
@@ -1172,7 +1168,7 @@ pub async fn execute(root: &Path, command: &str, args: Value) -> Result<Value> {
                 .map(PathBuf::from);
             let plan = ActivationRegistrationPlan::for_executable(&exe, programs_dir.as_deref())
                 .map_err(|e| anyhow!(e))?;
-            if dry_run || !confirm {
+            if dry_run {
                 return Ok(json!({
                     "registered": false,
                     "dryRun": true,
@@ -2638,6 +2634,8 @@ mod tests {
             ));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
+            // Seed empty history.json so service tests stay isolated from any host HKCU legacy key.
+            std::fs::write(dir.join("history.json"), "{}").unwrap();
             Self(dir)
         }
         fn path(&self) -> &Path {

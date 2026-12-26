@@ -1,7 +1,7 @@
-//! Narrowly scoped non-privileged host client library for launching the protected sibling
-//! `mpt-broker.exe` binary per request with the current process token
-//! (`std::process::Command`, verb-free, GUI subsystem only, `CREATE_NO_WINDOW`,
-//! verified parent `current_dir`).
+//! Narrowly scoped host client library for launching the protected sibling
+//! `mpt-broker.exe` binary per request with Windows UAC elevation (`ShellExecuteExW`
+//! `runas`, GUI subsystem only, `SW_HIDE`) when not already elevated, or direct
+//! `std::process::Command` (`CREATE_NO_WINDOW`) when already elevated.
 //!
 //! Security properties:
 //! - NO arbitrary command execution: only strongly typed request enums are accepted.
@@ -138,7 +138,7 @@ impl From<BrokerLaunchError> for BrokerClientError {
     }
 }
 
-/// Injectable broker launch backend (uses same-token `std::process::Command` in production).
+/// Injectable UAC launch backend (uses `ShellExecuteExW` `runas` in production when not already elevated).
 pub trait BrokerLauncher: Send + Sync {
     fn launch_elevated_gui(
         &self,
@@ -147,10 +147,9 @@ pub trait BrokerLauncher: Send + Sync {
     ) -> Result<i32, BrokerLaunchError>;
 }
 
-/// Production Windows launcher: spawns only the prevalidated fixed Rust `mpt-broker.exe`
-/// GUI PE binary with the current process token via verb-free `std::process::Command`,
-/// `CREATE_NO_WINDOW`, and `current_dir` verified to equal its exact parent directory.
-/// Never invokes elevated shell verbs or requests Windows elevation.
+/// Production Windows launcher: launches only the prevalidated fixed Rust `mpt-broker.exe`
+/// GUI PE binary via `ShellExecuteExW` (`Verb = "runas"`, `SW_HIDE`) when not already
+/// elevated, or direct `std::process::Command` (`CREATE_NO_WINDOW`) when already elevated.
 #[derive(Debug, Default)]
 pub struct WindowsShellExecuteLauncher;
 
@@ -2244,29 +2243,16 @@ mod tests {
     }
 
     #[test]
-    fn broker_daily_launch_uses_current_token() {
+    fn broker_launch_supports_uac_runas_and_elevated_fast_path() {
         let win_src = include_str!("win_native.rs");
-        assert!(!win_src.contains("ShellExecuteExW"));
-        assert!(!win_src.contains("SHELLEXECUTEINFOW"));
-        assert!(!win_src.contains("to_wide(\"runas\")"));
-        assert!(!win_src.contains("SW_HIDE"));
+        assert!(win_src.contains("ShellExecuteExW"));
+        assert!(win_src.contains("SHELLEXECUTEINFOW"));
+        assert!(win_src.contains("to_wide(\"runas\")"));
+        assert!(win_src.contains("SW_HIDE"));
+        assert!(win_src.contains("is_current_process_elevated()"));
         assert!(win_src.contains("std::process::Command::new"));
         assert!(win_src.contains("0x0800_0000"));
         assert!(win_src.contains("current_dir(verified_parent)"));
-
-        let client_prod = include_str!("client.rs")
-            .split("#[cfg(test)]")
-            .next()
-            .expect("client production source");
-        assert!(!client_prod.contains("ShellExecuteExW"));
-        assert!(!client_prod.contains("\"runas\""));
-        assert!(!client_prod.contains("SW_HIDE"));
-        assert!(!client_prod.contains("with UAC approval"));
-        assert!(!client_prod.contains("via UAC"));
-
-        let fh_src = include_str!("file_handles.rs");
-        assert!(!fh_src.contains("ShellExecuteExW"));
-        assert!(!fh_src.contains("(`runas`)"));
 
         let temp = TempDirGuard::new("current-token");
         let broker_dir = temp.0.join("Broker");

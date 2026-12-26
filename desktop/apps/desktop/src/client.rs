@@ -38,10 +38,14 @@ impl Client {
         Ok(Self{host,service})
     }
 
-    async fn execute(&self,command:&str,args:&Value)->Result<Value>{
-        let reply=self.host.clone().execute_command(h::ExecuteCommandRequest{
+    async fn execute_raw(&self,command:&str,args:&Value)->Result<h::CommandExecutionResponse>{
+        Ok(self.host.clone().execute_command(h::ExecuteCommandRequest{
             command_id:command.into(),invocation_id:uuid::Uuid::new_v4().to_string(),args:Some(json_to_struct(args))
-        }).await?.into_inner();
+        }).await?.into_inner())
+    }
+
+    async fn execute(&self,command:&str,args:&Value)->Result<Value>{
+        let reply=self.execute_raw(command,args).await?;
         ensure!(reply.state=="succeeded","{}",
           if reply.error_message.is_empty(){reply.summary.as_str()}else{&reply.error_message});
         Ok(serde_json::from_str(&reply.summary).unwrap_or_else(|_|json!({"summary":reply.summary})))
@@ -229,6 +233,51 @@ impl Client {
                 return crate::external::run("xbrd","web.open",&data).await;
             }
             "web.open"|"ota.check"|"ota.apply"=>return crate::external::run(&a.route,&a.command,args).await,
+            "remote-tool-gateway.confirmation.claim"=>{
+                let claimed=self.execute("remote-tool-gateway.confirmation.claim",args).await?;
+                let invocation_id=claimed["invocationId"].as_str().unwrap_or_default();
+                let command_id=claimed["commandId"].as_str().unwrap_or_default();
+                if invocation_id.is_empty()||command_id.is_empty(){
+                    return Ok(claimed);
+                }
+                let exec_args=if claimed["args"].is_object(){
+                    claimed["args"].clone()
+                }else{
+                    json!({})
+                };
+                let resolution=match self.execute_raw(command_id,&exec_args).await{
+                    Ok(reply)=>{
+                        let state=match reply.state.as_str(){
+                            "succeeded"=>"succeeded",
+                            "cancelled"|"canceled"=>"cancelled",
+                            "permission-required"=>"permission-required",
+                            _=>"failed",
+                        };
+                        let retryable=reply.retryable
+                            ||state=="permission-required"
+                            ||reply.error_code.eq_ignore_ascii_case("timeout");
+                        json!({
+                            "invocationId":invocation_id,
+                            "accepted":true,
+                            "state":state,
+                            "summary":reply.summary,
+                            "errorCode":reply.error_code,
+                            "errorMessage":reply.error_message,
+                            "retryable":retryable,
+                        })
+                    }
+                    Err(err)=>json!({
+                        "invocationId":invocation_id,
+                        "accepted":true,
+                        "state":"failed",
+                        "summary":"",
+                        "errorCode":"execution-failed",
+                        "errorMessage":format!("{err:#}"),
+                        "retryable":false,
+                    }),
+                };
+                return self.execute("remote-tool-gateway.confirmation.resolve",&resolution).await;
+            }
             "file-transfer.cloud.accounts.authorize.begin"=>{
                 let mut login=args.clone();
                 login["nativeAuthorizationAvailable"]=json!(crate::external::sibling("mpt-web").is_ok());

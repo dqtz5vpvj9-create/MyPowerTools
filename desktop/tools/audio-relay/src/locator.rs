@@ -329,8 +329,8 @@ pub fn classify_install_source(executable_path: &str, roots: &WindowsSearchRoots
     "registered"
 }
 
-/// Returns `true` when `path` is a local absolute Windows executable path
-/// targeting `AudioRelay.exe` without traversal segments, quotes, or UNC hosts.
+/// Returns `true` when `path` is a local absolute Windows `.exe` path
+/// without traversal segments, quotes, alternate data streams, or UNC hosts.
 pub fn is_safe_windows_audiorelay_exe(path: &str) -> bool {
     let trimmed = path.trim();
     if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c == '"') {
@@ -370,9 +370,9 @@ pub fn is_safe_windows_audiorelay_exe(path: &str) -> bool {
         return false;
     }
 
-    segments
-        .last()
-        .is_some_and(|name| name.eq_ignore_ascii_case("audiorelay.exe"))
+    segments.last().is_some_and(|name| {
+        name.len() > 4 && name[name.len() - 4..].eq_ignore_ascii_case(".exe")
+    })
 }
 
 fn is_usable_root(dir: &Path) -> bool {

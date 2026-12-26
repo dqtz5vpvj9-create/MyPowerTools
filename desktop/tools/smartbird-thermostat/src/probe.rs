@@ -13,7 +13,7 @@ use crate::model::{
     read_i32, read_str, safe_uri_string,
 };
 use crate::process::{ProcessRunError, run_command};
-use crate::redaction::{redact_adb_output, redact_json_value, redact_mpt, redact_sensitive, trim_single_line};
+use crate::redaction::{redact_json_credentials, redact_mpt, trim_single_line};
 
 #[derive(Debug, Clone)]
 pub struct CheckResult {
@@ -144,12 +144,12 @@ pub async fn get_service_json(
         }
     };
 
-    let redacted_text = redact_sensitive(&raw_text);
+    let redacted_text = redact_mpt(&raw_text);
     let parsed_json = if redacted_text.trim().is_empty() {
         None
     } else {
         match serde_json::from_str::<Value>(&redacted_text) {
-            Ok(v) => Some(redact_json_value(&v)),
+            Ok(v) => Some(redact_json_credentials(&v)),
             Err(_) => Some(json!({ "text": trim_single_line(&redacted_text, 600) })),
         }
     };
@@ -281,7 +281,7 @@ pub async fn check_adb(options: &FacadeSettings) -> CheckResult {
 
     match run_command(&options.adb_path, &["devices"], Duration::from_secs(3)).await {
         Ok(out) => {
-            let stdout = trim_single_line(&redact_adb_output(&out.stdout), 600);
+            let stdout = trim_single_line(&redact_mpt(&out.stdout), 600);
             let stderr = trim_single_line(&redact_mpt(&out.stderr), 600);
             let ok = out.exit_code == 0;
             let message = if ok {

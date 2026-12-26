@@ -2,12 +2,17 @@
 
 use cpui::{IconName, Tone, Ui};
 use serde_json::{Value, json};
+use std::time::{Duration, Instant};
+
+const RUNNING_POLL_INTERVAL: Duration = Duration::from_secs(3);
 
 /// Stateful UI page rendered by the host shell.
 #[derive(Default)]
 pub struct Page {
     initial_query_sent: bool,
     cached_status: Option<Value>,
+    last_revision: Option<u64>,
+    last_status_poll: Option<Instant>,
 }
 
 impl Page {
@@ -23,6 +28,11 @@ impl Page {
             .and_then(Value::as_str)
             .filter(|text| !text.trim().is_empty());
         let last_command = snapshot.get("_command").and_then(Value::as_str);
+        let revision = snapshot.get("_revision").and_then(Value::as_u64);
+        let revision_changed = revision.is_some() && revision != self.last_revision;
+        if revision_changed {
+            self.last_revision = revision;
+        }
 
         if snapshot.get("platform").is_some() || snapshot.get("installed").is_some() {
             self.cached_status = Some(snapshot.clone());
@@ -73,11 +83,11 @@ impl Page {
             .unwrap_or("—");
         let install_source_label = match status_source.get("installSource").and_then(Value::as_str)
         {
-            Some("bundled-runtime") => "内置便携组件",
+            Some("bundled-runtime") => "内置组件",
             Some("per-user") => "当前用户目录",
             Some("portable") => "便携目录",
             Some("standard") => "标准安装目录",
-            Some("registered") => "已注册安装",
+            Some("registered") => "已安装程序",
             _ => "自动识别",
         };
         let process_ids: Vec<String> = status_source
@@ -100,6 +110,26 @@ impl Page {
             .and_then(Value::as_bool)
             .unwrap_or(false);
 
+        // Automatically detect AudioRelay exit while running (or immediately after launch)
+        // so closing AudioRelay updates the UI without requiring a manual refresh click.
+        if running || launched {
+            if revision_changed || self.last_status_poll.is_none() {
+                self.last_status_poll = Some(Instant::now());
+            }
+            if !busy
+                && emitted.is_none()
+                && self
+                    .last_status_poll
+                    .is_some_and(|t| t.elapsed() >= RUNNING_POLL_INTERVAL)
+            {
+                self.last_status_poll = Some(Instant::now());
+                emitted = Some(("audio-relay.snapshot".to_string(), json!({})));
+            }
+            ui.request_repaint_after(RUNNING_POLL_INTERVAL);
+        } else {
+            self.last_status_poll = None;
+        }
+
         let (badge_text, badge_tone, summary_text) = if !has_status {
             (
                 if busy { "检测中" } else { "等待查询" },
@@ -116,13 +146,13 @@ impl Page {
             (
                 "本机音频可用",
                 Tone::Success,
-                "可直接打开 Windows 声音输出或蓝牙配对设置，无需管理员权限。需要电脑与手机互传声音时，再按需启用可选的 AudioRelay。",
+                "可直接打开 Windows 声音输出或蓝牙配对设置；需要电脑与手机互传声音时，可安装并启动 AudioRelay。",
             )
         } else if !installed {
             (
-                "按需启用",
+                "未检测到",
                 Tone::Neutral,
-                "AudioRelay 为可选第三方应用；准备就绪后点击“刷新状态”即可自动识别并启动。",
+                "安装 AudioRelay 后，点击“刷新状态”即可自动识别并启动。",
             )
         } else if running {
             (
@@ -134,7 +164,7 @@ impl Page {
             (
                 "已就绪",
                 Tone::Neutral,
-                "已自动识别本机 AudioRelay，点击“启动 AudioRelay”前会重新检测。",
+                "已找到本机 AudioRelay，点击即可启动。",
             )
         };
 
@@ -259,11 +289,10 @@ impl Page {
                                     ui.text(executable_path).mono().selectable().w_fill();
                                 });
                             } else if local_settings_supported {
-                                list.item("日常音频").text("系统自带，立即可用");
-                                list.item("可选应用").text("AudioRelay（按需启用）");
-                                list.item("权限需求").text("无需管理员权限");
+                                list.item("本机音频").text("系统自带，可直接使用");
+                                list.item("无线传声").text("未检测到 AudioRelay");
                             } else {
-                                list.item("可选应用").text("AudioRelay（按需启用）");
+                                list.item("无线传声").text("未检测到 AudioRelay");
                             }
                         });
                         if local_settings_supported {
@@ -294,7 +323,7 @@ impl Page {
                                 ));
                             }
                             ui.text(
-                                "可先在声音输出设置里切换扬声器或耳机，或在蓝牙设置里完成设备配对，普通用户即可直接操作。",
+                                "可直接打开系统设置切换扬声器、耳机，或连接蓝牙音频设备。",
                             )
                             .text_sm()
                             .muted();
@@ -302,7 +331,7 @@ impl Page {
                         if installed {
                             ui.separator();
                             ui.text(
-                                "MyPowerTools 仅在点击启动时检测并拉起 AudioRelay；音频源、手机连接与延迟参数仍由 AudioRelay 管理。",
+                                "音频源、手机连接与延迟等参数可在 AudioRelay 界面中直接调整。",
                             )
                             .text_sm()
                             .muted();
@@ -310,15 +339,15 @@ impl Page {
                     });
 
                     ui.card().gap(10).children(|ui| {
-                        ui.text("可选扩展：AudioRelay").font_semibold();
+                        ui.text("无线音频互通：AudioRelay").font_semibold();
                         ui.text(
-                            "AudioRelay 是可选的第三方应用，用于把电脑声音传到手机或把手机用作电脑麦克风。不启用也不影响 Windows 本机声音与蓝牙功能。",
+                            "用于把电脑声音传到手机，或把手机当作电脑麦克风使用。",
                         )
                         .text_sm()
                         .muted();
                         if !installed {
                             ui.text(
-                                "打开或刷新时会自动检测内置组件、当前用户目录、便携目录和标准安装目录；准备就绪后点击“刷新状态”即可启动。",
+                                "安装后点击“刷新状态”，会自动找到本机 AudioRelay 并支持一键启动。",
                             )
                             .text_sm()
                             .muted();
@@ -363,9 +392,9 @@ impl Page {
                         }
                         ui.separator();
                         ui.text(if local_settings_supported {
-                            "移除方式：可随时在 Windows“设置 → 应用”中卸载（便携版或内置组件删除对应文件夹即可），不会保留后台常驻服务。"
+                            "如需卸载，可在 Windows“设置 → 应用”中直接卸载（便携版删除对应文件夹即可）。"
                         } else {
-                            "移除方式：可随时删除对应应用或文件夹，不会保留后台常驻服务。"
+                            "如需移除，直接删除对应应用或文件夹即可。"
                         })
                         .text_sm()
                         .muted();

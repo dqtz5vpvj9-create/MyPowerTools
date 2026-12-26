@@ -18,7 +18,7 @@ use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tokio_util::sync::CancellationToken;
 
 use crate::broker::{
-    BrokerLaunchResolver, BrokerLauncher, DisabledBrokerLauncher, InstalledBrokerLaunchResolver,
+    BrokerLaunchResolver, BrokerLauncher, InstalledBrokerLaunchResolver, SystemBrokerLauncher,
     probe_broker_availability,
 };
 use crate::config::{
@@ -92,17 +92,18 @@ pub struct RuntimeHooks {
 
 impl Default for RuntimeHooks {
     fn default() -> Self {
+        let resolved_ssh = crate::process::resolve_ssh_path("ssh", cfg!(windows));
         Self {
             runner: Arc::new(SystemProcessRunner),
             tcp: Arc::new(SystemTcpProber),
             clock: Arc::new(SystemClock::default()),
             broker_launch_resolver: Arc::new(InstalledBrokerLaunchResolver),
-            broker_launcher: Arc::new(DisabledBrokerLauncher),
+            broker_launcher: Arc::new(SystemBrokerLauncher),
             log_policy: LogRotationPolicy::default(),
             is_windows: cfg!(windows),
             is_macos: cfg!(target_os = "macos"),
-            ssh_path: "ssh".to_string(),
-            ssh_forward_path: "ssh".to_string(),
+            ssh_path: resolved_ssh.clone(),
+            ssh_forward_path: resolved_ssh,
             interval: Duration::from_millis(DEFAULT_INTERVAL_MS),
             workflow_state_key: None,
         }

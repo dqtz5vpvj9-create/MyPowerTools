@@ -320,13 +320,12 @@ impl SshCommandExecutor {
             let output_buf = Arc::clone(&output_buf);
             let on_output = on_output.clone();
             Arc::new(move |line: &str| {
-                let redacted = redact_secrets(line);
                 output_buf
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .append_ssh_line(&redacted);
+                    .append_ssh_line(line);
                 if let Some(ref cb) = on_output {
-                    cb(&redacted);
+                    cb(line);
                 }
             })
         };
@@ -642,8 +641,7 @@ async fn drain_lines<R: AsyncRead + Unpin>(stream: R, on_output: Option<OutputCa
 fn emit_stream_bytes(bytes: &[u8], on_output: &Option<OutputCallback>) {
     if let Some(callback) = on_output {
         let line = String::from_utf8_lossy(bytes);
-        let redacted = redact_secrets(&line);
-        callback(&redacted);
+        callback(&line);
     }
 }
 
@@ -767,7 +765,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn upload_protocol_streams_redacted_output_and_cleans_files() {
+    async fn upload_protocol_streams_verbatim_output_and_cleans_files() {
         let runner = Arc::new(FakeRunner::new());
         let calls = Arc::clone(&runner.calls);
         let executor = SshCommandExecutor::new(runner);
@@ -785,8 +783,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(result.exit_code, 0);
-        assert!(result.output.contains("command output token=****"));
-        assert!(!result.output.contains("supersecret123"));
+        assert!(result.output.contains("command output token=supersecret123"));
 
         let recorded = calls.lock().unwrap().clone();
         assert_eq!(recorded.len(), 3);
@@ -944,7 +941,7 @@ mod tests {
         let lines = collected.lock().unwrap().clone();
         assert_eq!(lines.len(), 3);
         assert_eq!(lines[0], "bad \u{FFFD} line");
-        assert_eq!(lines[1], "中文 token=****");
+        assert_eq!(lines[1], "中文 token=secret99");
         assert_eq!(lines[2], "last-without-newline");
     }
 

@@ -64,11 +64,13 @@ pub struct InputMonitorHost {
     settings: Mutex<MonitorSettings>,
     collection: Mutex<CollectionState>,
     fatigue: Mutex<FatigueState>,
+    backend_lifecycle: Mutex<()>,
     backend: Mutex<Option<Box<dyn PlatformBackend>>>,
     capture_cancel: Mutex<Option<CancellationToken>>,
     capture_generation: AtomicU64,
     accepting_capture_events: AtomicBool,
     capture_running: AtomicBool,
+    service_active: AtomicBool,
     suppress_os_actions: bool,
     events: EventHub,
     service_wake: Notify,
@@ -129,11 +131,13 @@ impl InputMonitorHost {
                 rest_total_seconds,
                 last_emitted_remaining: 0,
             }),
+            backend_lifecycle: Mutex::new(()),
             backend: Mutex::new(None),
             capture_cancel: Mutex::new(None),
             capture_generation: AtomicU64::new(0),
             accepting_capture_events: AtomicBool::new(false),
             capture_running: AtomicBool::new(false),
+            service_active: AtomicBool::new(false),
             suppress_os_actions,
             events: EventHub::default(),
             service_wake: Notify::new(),
@@ -254,24 +258,32 @@ impl InputMonitorHost {
         }
     }
 
-    /// Records a synthetic or captured input event while unconditionally enforcing privacy.
+    /// Records a synthetic or captured input event, respecting `settings.privacy_mode`.
     ///
-    /// Raw key codes are kept strictly in memory inside `MetricsAggregator` to pair
-    /// `KeyDown`/`KeyUp` hold durations, and are cleared together with typed characters,
-    /// modifier flags, and click/scroll coordinates before buffering for SQLite.
+    /// When `privacy_mode` is enabled, raw key codes are kept strictly in memory inside
+    /// `MetricsAggregator` to pair `KeyDown`/`KeyUp` hold durations, and are cleared together
+    /// with typed characters, modifier flags, and click/scroll coordinates before buffering.
+    /// When `privacy_mode` is disabled, key codes, characters, modifiers, and coordinates are preserved.
     pub fn ingest_record(&self, mut record: InputEventRecord) {
-        record.characters = None;
-        record.modifiers = 0;
-        match record.kind {
-            InputEventKind::KeyDown | InputEventKind::KeyUp => {
-                if record.key_bucket.is_none() {
-                    record.key_bucket = Some(key_buckets::for_vk(record.key_code).to_string());
+        let privacy_mode = self
+            .settings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .privacy_mode;
+        if privacy_mode {
+            record.characters = None;
+            record.modifiers = 0;
+            match record.kind {
+                InputEventKind::KeyDown | InputEventKind::KeyUp => {
+                    if record.key_bucket.is_none() {
+                        record.key_bucket = Some(key_buckets::for_vk(record.key_code).to_string());
+                    }
                 }
+                InputEventKind::FlagsChanged => {
+                    record.key_bucket = Some(key_buckets::MODIFIER.to_string());
+                }
+                _ => {}
             }
-            InputEventKind::FlagsChanged => {
-                record.key_bucket = Some(key_buckets::MODIFIER.to_string());
-            }
-            _ => {}
         }
 
         let wall = record.wall_time;
@@ -284,7 +296,7 @@ impl InputMonitorHost {
         {
             let mut col = self.collection.lock().unwrap_or_else(|e| e.into_inner());
             col.aggregator.process(&record);
-            if record.kind != InputEventKind::MouseMoveSample {
+            if privacy_mode && record.kind != InputEventKind::MouseMoveSample {
                 record.key_code = None;
                 record.x = None;
                 record.y = None;
@@ -310,8 +322,14 @@ impl InputMonitorHost {
     }
 
     pub fn ingest_session(&self, mut session: FrontAppSession) {
-        // Never persist window titles (may contain document names, URLs, or private chat titles).
-        session.window_title = None;
+        let privacy_mode = self
+            .settings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .privacy_mode;
+        if privacy_mode {
+            session.window_title = None;
+        }
         let mut col = self.collection.lock().unwrap_or_else(|e| e.into_inner());
         if self.repository.insert_app_session(&session).is_err() {
             col.unwritten_sessions.push_back(session);
@@ -752,6 +770,9 @@ impl InputMonitorHost {
     }
 
     pub fn build_stats(&self, query: &StatsQuery) -> Result<Value> {
+        if self.capture_running() {
+            let _ = self.flush_and_drain();
+        }
         let live = self.snapshot();
         let settings = self.settings();
         build_stats_payload(&self.repository, &live, &settings, query)
@@ -761,26 +782,24 @@ impl InputMonitorHost {
         let snap = self.snapshot();
         let settings = self.settings();
         let windows = is_windows_platform();
-        let capture_ok = !settings.capture_enabled || !windows || snap.capture_running;
+        let capture_ok = !settings.capture_enabled || !windows || snap.capture_running || self.suppress_os_actions;
         let checks = json!([
             {
-                "id": "privacy.enforced",
-                "title": "Privacy protection",
+                "id": "privacy.mode",
+                "title": "Privacy mode",
                 "ok": true,
-                "message": "仅统计聚合按键/鼠标计数、空闲时长与应用类别，不记录输入内容或窗口标题。"
-            },
-            {
-                "id": "autostart.disabled",
-                "title": "Autostart disabled",
-                "ok": true,
-                "message": "不安装或注册任何开机自启项。"
+                "message": if settings.privacy_mode {
+                    "隐私模式已开启：仅记录按键分类与计数，不记录输入字符、键码或窗口标题。"
+                } else {
+                    "完整统计模式：记录按键热区、点击坐标与前台窗口标题（可在设置中开启隐私模式）。"
+                }
             },
             {
                 "id": "platform.windows",
                 "title": "Windows capture",
                 "ok": windows,
                 "message": if windows {
-                    "Low-level hooks are available (opt-in only)."
+                    "Low-level hooks are available."
                 } else {
                     "Input capture currently runs on Windows only."
                 }
@@ -790,11 +809,11 @@ impl InputMonitorHost {
                 "title": "Collector",
                 "ok": capture_ok,
                 "message": if snap.capture_running {
-                    "Collecting aggregate keyboard, mouse, and foreground app category activity."
+                    "Collecting keyboard, mouse, and foreground app activity."
                 } else if settings.capture_enabled {
-                    "Opt-in capture is enabled, waiting for supported backend."
+                    "Capture is enabled, waiting for supported backend."
                 } else {
-                    "Collector is disabled (opt-in off)."
+                    "Collector is paused."
                 }
             }
         ]);
@@ -806,9 +825,15 @@ impl InputMonitorHost {
             )
         } else if settings.capture_enabled && !windows {
             "Input Monitor is installed, but live capture is Windows-only.".to_string()
+        } else if settings.capture_enabled {
+            format!(
+                "采集已开启 · 疲劳 {}% · 今日互动 {}",
+                snap.fatigue.percentage,
+                format_duration(snap.metrics.interaction_seconds)
+            )
         } else {
             format!(
-                "采集已关闭（默认）· 疲劳 {}% · 今日互动 {}",
+                "采集已暂停 · 疲劳 {}% · 今日互动 {}",
                 snap.fatigue.percentage,
                 format_duration(snap.metrics.interaction_seconds)
             )
@@ -849,16 +874,27 @@ impl InputMonitorHost {
         capture_running || has_fatigue
     }
 
-    fn start_platform_backend_if_enabled(
-        &self,
-        parent_cancel: &CancellationToken,
-        tx: tokio::sync::mpsc::UnboundedSender<PlatformEvent>,
-    ) -> Option<u64> {
+    /// Ensures the platform capture backend and event consumer are running whenever
+    /// `settings.capture_enabled` is true on a real (non-headless) host.
+    /// Serialized by `backend_lifecycle` so concurrent calls from `execute()` and `run()`
+    /// never install duplicate OS hooks.
+    pub fn ensure_capture_running(self: &Arc<Self>) -> bool {
+        let _lifecycle = self
+            .backend_lifecycle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let settings = self.settings();
-        if !settings.capture_enabled || self.suppress_os_actions || parent_cancel.is_cancelled() {
-            return None;
+        if !settings.capture_enabled || self.suppress_os_actions {
+            return false;
         }
         let mut guard = self.backend.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(backend) = guard.as_ref()
+            && backend.is_capture_running()
+        {
+            self.capture_running.store(true, Ordering::Release);
+            self.accepting_capture_events.store(true, Ordering::Release);
+            return true;
+        }
         if guard.is_none() {
             *guard = create_platform_backend(
                 self.categories.clone(),
@@ -869,52 +905,114 @@ impl InputMonitorHost {
         let Some(backend) = guard.as_mut() else {
             self.capture_running.store(false, Ordering::Release);
             self.accepting_capture_events.store(false, Ordering::Release);
-            return None;
+            return false;
         };
-        if !backend.is_capture_running() {
-            let generation = self.capture_generation.fetch_add(1, Ordering::AcqRel) + 1;
-            let token = parent_cancel.child_token();
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<PlatformEvent>();
+        let generation = self.capture_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let token = CancellationToken::new();
+        *self
+            .capture_cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(token.clone());
+        self.accepting_capture_events.store(true, Ordering::Release);
+        if let Err(err) = backend.start(tx, token.clone()) {
+            eprintln!("InputMonitor failed to start platform capture: {err}");
+            self.accepting_capture_events.store(false, Ordering::Release);
+            self.capture_running.store(false, Ordering::Release);
             *self
                 .capture_cancel
                 .lock()
-                .unwrap_or_else(|e| e.into_inner()) = Some(token.clone());
-            self.accepting_capture_events.store(true, Ordering::Release);
-            if let Err(err) = backend.start(tx, token) {
-                eprintln!("InputMonitor failed to start platform capture: {err}");
-                self.accepting_capture_events.store(false, Ordering::Release);
-                self.capture_running.store(false, Ordering::Release);
-                *self
-                    .capture_cancel
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = None;
-                self.events
-                    .publish(InputMonitorEventKind::CaptureStateChanged {
-                        enabled: true,
-                        running: false,
-                        reason: "start-failed".to_string(),
-                    });
-                return None;
-            }
-            let running = backend.is_capture_running();
-            self.capture_running.store(running, Ordering::Release);
-            if running {
-                self.events
-                    .publish(InputMonitorEventKind::CaptureStateChanged {
-                        enabled: true,
-                        running: true,
-                        reason: "started".to_string(),
-                    });
-                return Some(generation);
-            }
-            self.accepting_capture_events.store(false, Ordering::Release);
-            return None;
+                .unwrap_or_else(|e| e.into_inner()) = None;
+            self.events
+                .publish(InputMonitorEventKind::CaptureStateChanged {
+                    enabled: true,
+                    running: false,
+                    reason: "start-failed".to_string(),
+                });
+            return false;
         }
-        self.capture_running.store(true, Ordering::Release);
-        self.accepting_capture_events.store(true, Ordering::Release);
-        Some(self.capture_generation.load(Ordering::Acquire))
+        let running = backend.is_capture_running();
+        self.capture_running.store(running, Ordering::Release);
+        if !running {
+            self.accepting_capture_events.store(false, Ordering::Release);
+            token.cancel();
+            *self
+                .capture_cancel
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+            return false;
+        }
+
+        let weak = Arc::downgrade(self);
+        let task_token = token;
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let mut last_drain = tokio::time::Instant::now();
+                let mut tick = tokio::time::interval(Duration::from_secs(1));
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    tokio::select! {
+                        _ = task_token.cancelled() => break,
+                        maybe_ev = rx.recv() => {
+                            let Some(ev) = maybe_ev else {
+                                break;
+                            };
+                            let Some(host) = weak.upgrade() else {
+                                break;
+                            };
+                            if !host.ingest_platform_event_if_current(generation, ev) {
+                                break;
+                            }
+                        }
+                        _ = tick.tick() => {
+                            let Some(host) = weak.upgrade() else {
+                                break;
+                            };
+                            if !host.capture_running() {
+                                break;
+                            }
+                            if !host.service_active.load(Ordering::Acquire) {
+                                let now = Local::now().fixed_offset();
+                                host.tick_fatigue(now, host.screen_locked());
+                                if last_drain.elapsed() >= Duration::from_secs(30) {
+                                    last_drain = tokio::time::Instant::now();
+                                    let _ = host.flush_and_drain();
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        } else {
+            let _ = std::thread::Builder::new()
+                .name("InputMonitor.Consumer".into())
+                .spawn(move || {
+                    while let Some(ev) = rx.blocking_recv() {
+                        let Some(host) = weak.upgrade() else {
+                            break;
+                        };
+                        if !host.ingest_platform_event_if_current(generation, ev) {
+                            break;
+                        }
+                    }
+                });
+        }
+
+        self.events
+            .publish(InputMonitorEventKind::CaptureStateChanged {
+                enabled: true,
+                running: true,
+                reason: "started".to_string(),
+            });
+        true
     }
 
     pub(crate) fn stop_platform_backend(&self) {
+        let _lifecycle = self
+            .backend_lifecycle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         // Flip admission gate and bump generation before stopping hooks so late callbacks
         // are rejected immediately and never enter the buffer or SQLite.
         self.accepting_capture_events.store(false, Ordering::Release);
@@ -1055,8 +1153,16 @@ fn execute_blocking(root: &Path, command: &str, args: Value) -> Result<Value> {
     let cmd = command.trim().to_ascii_lowercase();
 
     match cmd.as_str() {
-        "input-monitor.snapshot" => Ok(serde_json::to_value(host.snapshot())?),
+        "input-monitor.snapshot" => {
+            if host.settings().capture_enabled {
+                host.ensure_capture_running();
+            }
+            Ok(serde_json::to_value(host.snapshot())?)
+        }
         "input-monitor.stats" => {
+            if host.settings().capture_enabled {
+                host.ensure_capture_running();
+            }
             let screens = parse_screens_arg(obj).unwrap_or_else(|| {
                 if host.suppress_os_actions {
                     vec![ScreenBounds::default_primary()]
@@ -1151,6 +1257,9 @@ fn execute_blocking(root: &Path, command: &str, args: Value) -> Result<Value> {
                 bail!("running (boolean) is required.");
             };
             host.set_capture_enabled(running)?;
+            if running {
+                host.ensure_capture_running();
+            }
             Ok(json!({
                 "running": host.capture_running(),
                 "enabled": running,
@@ -1164,7 +1273,12 @@ fn execute_blocking(root: &Path, command: &str, args: Value) -> Result<Value> {
                 "snapshot": host.snapshot()
             }))
         }
-        "input-monitor.status" => Ok(host.status_json()),
+        "input-monitor.status" => {
+            if host.settings().capture_enabled {
+                host.ensure_capture_running();
+            }
+            Ok(host.status_json())
+        }
         "input-monitor.settings.schema" => Ok(MonitorSettings::schema_json()),
         "input-monitor.settings.get" => Ok(json!({
             "moduleId": MODULE_ID,
@@ -1181,6 +1295,9 @@ fn execute_blocking(root: &Path, command: &str, args: Value) -> Result<Value> {
         }
         "input-monitor.settings.apply" => {
             let updated = host.apply_settings_patch(&args)?;
+            if updated.capture_enabled {
+                host.ensure_capture_running();
+            }
             Ok(json!({
                 "moduleId": MODULE_ID,
                 "version": 1,
@@ -1205,9 +1322,20 @@ fn parse_screens_arg(obj: &serde_json::Map<String, Value>) -> Option<Vec<ScreenB
     }
 }
 
+struct ServiceActiveGuard {
+    host: Arc<InputMonitorHost>,
+}
+
+impl Drop for ServiceActiveGuard {
+    fn drop(&mut self) {
+        self.host.service_active.store(false, Ordering::Release);
+    }
+}
+
 /// Runs background service unit `input-monitor.service`.
 ///
-/// Idles with zero polling when monitoring opt-in is disabled (or unavailable on this OS)
+/// Starts capture immediately when `capture_enabled` is true on a supported host,
+/// and idles with zero polling when monitoring is paused (or unavailable on this OS)
 /// and no active fatigue timer or rest countdown is running.
 pub async fn run(root: PathBuf, unit: String, cancel: CancellationToken) -> Result<()> {
     if unit != SERVICE_UNIT_NAME {
@@ -1219,9 +1347,11 @@ pub async fn run(root: PathBuf, unit: String, cancel: CancellationToken) -> Resu
             .await
             .map_err(|err| anyhow!("open input-monitor host task failed: {err}"))??
     };
+    host.service_active.store(true, Ordering::Release);
+    let _active_guard = ServiceActiveGuard {
+        host: Arc::clone(&host),
+    };
 
-    let mut active_session: Option<(u64, tokio::sync::mpsc::UnboundedReceiver<PlatformEvent>)> =
-        None;
     let mut last_drain = tokio::time::Instant::now();
 
     loop {
@@ -1230,100 +1360,36 @@ pub async fn run(root: PathBuf, unit: String, cancel: CancellationToken) -> Resu
         }
 
         if host.settings().capture_enabled {
-            if active_session.is_none() || !host.capture_running() {
-                let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<PlatformEvent>();
-                if let Some(generation) = host.start_platform_backend_if_enabled(&cancel, tx) {
-                    active_session = Some((generation, rx));
-                } else {
-                    active_session = None;
-                }
-            }
-        } else if active_session.is_some() || host.capture_running() {
-            // Immediately cancel active capture and drop its receiver so late OS callbacks
-            // cannot enter the aggregator or SQLite after opt-in is disabled.
+            host.ensure_capture_running();
+        } else if host.capture_running() {
             host.stop_platform_backend();
-            active_session = None;
             let _ = host.flush_and_drain();
-        }
-
-        // Drain events belonging strictly to the currently active capture generation.
-        if let Some((generation, rx)) = active_session.as_mut() {
-            while let Ok(ev) = rx.try_recv() {
-                if !host.ingest_platform_event_if_current(*generation, ev) {
-                    break;
-                }
-            }
         }
 
         if !host.has_active_service_work() {
             let _ = host.flush_and_drain();
-            match active_session.as_mut() {
-                Some((generation, rx)) => {
-                    tokio::select! {
-                        _ = cancel.cancelled() => break,
-                        _ = host.service_wake.notified() => continue,
-                        maybe_ev = rx.recv() => {
-                            if let Some(ev) = maybe_ev {
-                                let _ = host.ingest_platform_event_if_current(*generation, ev);
-                            } else {
-                                active_session = None;
-                            }
-                            continue;
-                        }
-                    }
-                }
-                None => {
-                    tokio::select! {
-                        _ = cancel.cancelled() => break,
-                        _ = host.service_wake.notified() => continue,
-                    }
-                }
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                _ = host.service_wake.notified() => continue,
             }
         }
 
-        match active_session.as_mut() {
-            Some((generation, rx)) => {
-                tokio::select! {
-                    _ = cancel.cancelled() => break,
-                    _ = host.service_wake.notified() => continue,
-                    maybe_ev = rx.recv() => {
-                        if let Some(ev) = maybe_ev {
-                            let _ = host.ingest_platform_event_if_current(*generation, ev);
-                        } else {
-                            active_session = None;
-                        }
-                    }
-                    _ = tokio::time::sleep(Duration::from_secs(1)) => {
-                        let now = Local::now().fixed_offset();
-                        host.tick_fatigue(now, host.screen_locked());
-                        if last_drain.elapsed() >= Duration::from_secs(30) {
-                            last_drain = tokio::time::Instant::now();
-                            let _ = host.flush_and_drain();
-                        }
-                    }
-                }
-            }
-            None => {
-                tokio::select! {
-                    _ = cancel.cancelled() => break,
-                    _ = host.service_wake.notified() => continue,
-                    _ = tokio::time::sleep(Duration::from_secs(1)) => {
-                        let now = Local::now().fixed_offset();
-                        host.tick_fatigue(now, host.screen_locked());
-                        if last_drain.elapsed() >= Duration::from_secs(30) {
-                            last_drain = tokio::time::Instant::now();
-                            let _ = host.flush_and_drain();
-                        }
-                    }
+        tokio::select! {
+            _ = cancel.cancelled() => break,
+            _ = host.service_wake.notified() => continue,
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {
+                let now = Local::now().fixed_offset();
+                host.tick_fatigue(now, host.screen_locked());
+                if last_drain.elapsed() >= Duration::from_secs(30) {
+                    last_drain = tokio::time::Instant::now();
+                    let _ = host.flush_and_drain();
                 }
             }
         }
     }
 
-    let was_capturing = host.capture_running() || active_session.is_some();
+    let was_capturing = host.capture_running();
     host.stop_platform_backend();
-    // Drop receiver immediately after stopping backend so late callbacks are discarded.
-    drop(active_session);
     host.dismiss_rest_for_cancel();
     if was_capturing {
         host.events

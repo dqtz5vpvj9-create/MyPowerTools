@@ -371,7 +371,7 @@ fn diagnostics_restart_navigate_copy_json_and_disconnected_banner() {
     assert!(find_role_with_text(
         &ctx,
         Role::Alert,
-        "未能连接到后台核心进程"
+        "暂时无法连接到后台服务"
     ));
     click_button(&mut ctx, &mut target, &mut app, "重试连接");
     assert_eq!(app.commands.pop(), Some(("refresh".to_owned(), json!({}))));
@@ -388,7 +388,7 @@ fn diagnostics_restart_navigate_copy_json_and_disconnected_banner() {
         Some(("navigate".to_owned(), json!({ "id": "paste-image" })))
     );
 
-    let copy_out = click_button(&mut ctx, &mut target, &mut app, "复制诊断 JSON");
+    let copy_out = click_button(&mut ctx, &mut target, &mut app, "复制诊断信息");
     let copied = copy_out.clipboard.unwrap_or_default();
     assert!(copied.contains("\"version\": \"2.0.0\""));
 }
@@ -483,25 +483,25 @@ fn bounded_eviction_notices_only_appear_when_dropped_positive() {
     let mut ctx = Context::new(slate_theme(false));
     let mut app = Harness::new(sample_snapshot("logs"));
     render_once(&mut ctx, &mut target, &mut app);
-    assert!(!find_role_with_text(&ctx, Role::Alert, "已淘汰"));
+    assert!(!find_role_with_text(&ctx, Role::Alert, "已自动清理"));
 
     app.snapshot["logsDropped"] = json!(0);
     render_once(&mut ctx, &mut target, &mut app);
-    assert!(!find_role_with_text(&ctx, Role::Alert, "已淘汰"));
+    assert!(!find_role_with_text(&ctx, Role::Alert, "已自动清理"));
 
     app.snapshot["logsDropped"] = json!(120);
     render_once(&mut ctx, &mut target, &mut app);
-    assert!(find_role_with_text(&ctx, Role::Alert, "已淘汰 120 条较早日志"));
-    assert!(find_role_with_text(&ctx, Role::Label, "已淘汰 120 条"));
+    assert!(find_role_with_text(&ctx, Role::Alert, "较早的 120 条日志已自动清理"));
+    assert!(find_role_with_text(&ctx, Role::Label, "已清理 120 条"));
 
     app.snapshot["_route"] = json!("notifications");
     app.snapshot["notificationsDropped"] = json!(0);
     render_once(&mut ctx, &mut target, &mut app);
-    assert!(!find_role_with_text(&ctx, Role::Alert, "滚动通知历史"));
+    assert!(!find_role_with_text(&ctx, Role::Alert, "已自动清理"));
 
     app.snapshot["notificationsDropped"] = json!(45);
     render_once(&mut ctx, &mut target, &mut app);
-    assert!(find_role_with_text(&ctx, Role::Alert, "已移除 45 条较早通知"));
+    assert!(find_role_with_text(&ctx, Role::Alert, "较早的 45 条通知已自动清理"));
     assert!(find_role_with_text(&ctx, Role::Alert, "未读通知不会被自动标为已读"));
 }
 
@@ -551,11 +551,11 @@ fn diagnostics_broker_audit_tab_filters_details_and_navigation() {
     let mut app = Harness::new(snapshot);
     render_once(&mut ctx, &mut target, &mut app);
 
-    click_tab_prefix(&mut ctx, &mut target, &mut app, "提权审计 (2");
-    assert_eq!(count_buttons_with_prefix(&ctx, "查看审计详情："), 2);
+    click_tab_prefix(&mut ctx, &mut target, &mut app, "权限记录 (2");
+    assert_eq!(count_buttons_with_prefix(&ctx, "查看权限记录详情："), 2);
 
     click_radio(&mut ctx, &mut target, &mut app, "拒绝 (1)");
-    assert_eq!(count_buttons_with_prefix(&ctx, "查看审计详情："), 1);
+    assert_eq!(count_buttons_with_prefix(&ctx, "查看权限记录详情："), 1);
     assert!(find_role_with_text(
         &ctx,
         Role::Label,
@@ -589,7 +589,6 @@ fn diagnostics_processes_tab_is_readonly_sorts_and_copies() {
     render_once(&mut ctx, &mut target, &mut app);
 
     click_tab_prefix(&mut ctx, &mut target, &mut app, "进程 (2)");
-    assert!(find_role_with_text(&ctx, Role::Label, "只读视图"));
     assert!(!find_role_with_text(&ctx, Role::Button, "结束进程"));
     assert!(!find_role_with_text(&ctx, Role::Button, "终止"));
 
@@ -603,7 +602,7 @@ fn diagnostics_processes_tab_is_readonly_sorts_and_copies() {
 
     app.snapshot["processes"] = json!([]);
     render_once(&mut ctx, &mut target, &mut app);
-    assert!(find_role_with_text(&ctx, Role::Label, "禁用进程监控时不会启动额外轮询"));
+    assert!(find_role_with_text(&ctx, Role::Label, "暂无进程列表"));
 }
 
 #[test]
@@ -647,8 +646,8 @@ fn diagnostics_long_audit_and_process_lists_are_virtualized() {
         "expected virtualized subset of 2000 process rows, built {built_proc_rows}"
     );
 
-    click_tab_prefix(&mut ctx, &mut target, &mut app, "提权审计 (2000");
-    let built_audit_rows = count_buttons_with_prefix(&ctx, "查看审计详情：");
+    click_tab_prefix(&mut ctx, &mut target, &mut app, "权限记录 (2000");
+    let built_audit_rows = count_buttons_with_prefix(&ctx, "查看权限记录详情：");
     assert!(
         built_audit_rows > 0 && built_audit_rows < 40,
         "expected virtualized subset of 2000 audit rows, built {built_audit_rows}"

@@ -1193,12 +1193,12 @@ async fn broker_wire_contract_limits_conflicts_and_fail_closed_availability() {
     let broker = make_fake_broker(&tmp.path, b"MZ-contract-broker");
     resolver.set(Ok(broker.clone()));
 
-    // Check broker availability command (read-only, direct elevation disabled by default)
+    // Check broker availability command (SystemBrokerLauncher enabled on Windows by default)
     let avail = execute(&tmp.path, "adb-forwarder.broker.availability", json!({}))
         .await
         .unwrap();
     assert_eq!(avail["brokerAvailable"], true);
-    assert_eq!(avail["directElevationEnabled"], false);
+    assert_eq!(avail["directElevationEnabled"], cfg!(windows));
 
     // No-op apply (rule already matches SAMPLE_NETSH) creates zero broker requests
     let noop = execute(
@@ -1222,7 +1222,7 @@ async fn broker_wire_contract_limits_conflicts_and_fail_closed_availability() {
     assert_eq!(noop["data"]["noop"], true);
     assert!(list_broker_requests(&ToolPaths::from_root(&tmp.path), clock.now_unix_ms()).is_empty());
 
-    // >4 rules rejected (mpt-broker limit is 1..=4 unique listeners)
+    // 5 rules accepted (artificial 4-rule cap removed); >64 rules rejected
     let five: Vec<Value> = (0..5)
         .map(|i| {
             json!({
@@ -1236,10 +1236,34 @@ async fn broker_wire_contract_limits_conflicts_and_fail_closed_availability() {
             })
         })
         .collect();
-    let too_many = execute(
+    let five_ok = execute(
         &tmp.path,
         "adb-forwarder.portproxy.apply",
         json!({ "mappings": five }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(five_ok["state"], "permission-required");
+    let five_tok = five_ok["error"]["details"]["requestToken"].as_str().unwrap();
+    let _ = cancel_broker_request(&ToolPaths::from_root(&tmp.path), five_tok);
+
+    let too_many_list: Vec<Value> = (0..65)
+        .map(|i| {
+            json!({
+                "id": format!("m{i}"),
+                "name": format!("M{i}"),
+                "enabled": true,
+                "listenAddress": "0.0.0.0",
+                "listenPort": 17000 + i,
+                "connectAddress": "127.0.0.1",
+                "connectPort": 32000 + i
+            })
+        })
+        .collect();
+    let too_many = execute(
+        &tmp.path,
+        "adb-forwarder.portproxy.apply",
+        json!({ "mappings": too_many_list }),
     )
     .await
     .unwrap();
@@ -1769,9 +1793,14 @@ async fn log_rotation_preserves_history_redacts_secrets_and_reports_stats() {
 
 #[tokio::test]
 async fn strict_config_validation_atomic_save_and_platform_aware_module_status() {
-    // Reject corrupt devices.ini variants
+    // Reject corrupt devices.ini variants, while ignoring unknown sections and defaulting omitted Wi-Fi fields
     assert!(parse_devices_ini("orphan=1\n").is_err());
-    assert!(parse_devices_ini("[Unknown]\na=1\n").is_err());
+    assert!(parse_devices_ini("[Unknown]\na=1\n").is_ok());
+    let defaulted_wifi = parse_devices_ini("[WifiAdb:Home]\nusbSerial=U\nhost=1.2.3.4\n").unwrap();
+    assert_eq!(defaulted_wifi.wifi_devices.len(), 1);
+    assert!(defaulted_wifi.wifi_devices[0].enabled);
+    assert_eq!(defaulted_wifi.wifi_devices[0].port, 5555);
+    assert_eq!(defaulted_wifi.wifi_devices[0].interval_seconds, 60);
     assert!(parse_devices_ini("[ForwardDevices]\nUSB=50536\n").is_err());
     assert!(parse_devices_ini("[ForwardDevices]\nA=15555\nA=15556\n").is_err());
     assert!(parse_devices_ini("[ForwardDevices]\nA=15555\nB=15555\n").is_err());

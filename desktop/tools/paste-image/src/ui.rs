@@ -5,11 +5,11 @@
 
 use cpui::{Bitmap, ClipboardImage, FileDialog, FileDialogOutcome, Tone, Ui};
 use serde_json::{Value, json};
-use std::fs::OpenOptions;
+use std::fs::File;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
-const MAX_PREVIEW_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_PREVIEW_FILE_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_VISIBLE_HISTORY: usize = 20;
 const MAX_SAVE_IMAGE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_SAVE_IMAGE_DECODED_BYTES: u64 = 256 * 1024 * 1024;
@@ -298,7 +298,7 @@ impl Page {
                 {
                     self.feedback_tone = Tone::Warning;
                     self.feedback_text =
-                        "上传历史文件无法解析，已保留原文件未被覆盖。".to_string();
+                        "历史记录暂时无法读取，原文件已保留。".to_string();
                 }
             }
             "paste-image.upload" => {
@@ -352,7 +352,7 @@ impl Page {
                     .get("UsedNativePng")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                let source = if native { "原生 PNG" } else { "转换 PNG" };
+                let source = if native { "PNG 图片" } else { "已转为 PNG" };
                 self.feedback_tone = Tone::Accent;
                 self.last_uploaded_path.clear();
                 self.feedback_text =
@@ -503,7 +503,7 @@ impl Page {
                     );
                     return;
                 };
-                match write_png_exclusively(path, &image) {
+                match write_png_to_path(path, &image) {
                     Ok(saved_path) => {
                         let (width, height) = image.size();
                         self.set_local_save_feedback(
@@ -596,7 +596,7 @@ impl Page {
             self.after_upload_shortcut.clone()
         };
         let summary = if self.status_summary.is_empty() {
-            "点击“刷新状态”检查 OpenSSH、剪贴板与远程目标配置。".to_string()
+            "点击「刷新状态」检查网络连接、剪贴板和保存目录。".to_string()
         } else {
             self.status_summary.clone()
         };
@@ -625,7 +625,7 @@ impl Page {
                 });
                 ui.text(&summary).line_clamp(2).w_fill();
                 if !self.enabled {
-                    ui.badge("插件已禁用").warning();
+                    ui.badge("功能已暂停").warning();
                 }
             });
         };
@@ -659,12 +659,12 @@ impl Page {
             if ui
                 .button("保存剪贴板图片")
                 .outline()
-                .tooltip("仅在点击时读取剪贴板，通过系统保存对话框导出 PNG")
+                .tooltip("将剪贴板中的图片保存到本地电脑")
                 .clicked()
             {
                 self.request_local_save(ui);
             }
-            if ui.button("探测剪贴板").outline().disabled(busy).clicked() {
+            if ui.button("检查剪贴板").outline().disabled(busy).clicked() {
                 emit(emitted, "paste-image.clipboard.probe", json!({}));
             }
             if ui.button("刷新状态").outline().disabled(busy).clicked() {
@@ -707,13 +707,13 @@ impl Page {
                     emit(emitted, "paste-image.settings.get", json!({}));
                 }
             });
-            ui.text("OpenSSH 认证沿用本机 SSH 配置，自动以 BatchMode 上传；自动粘贴留空即禁用。")
+            ui.text("连接方式沿用本机 SSH 配置；上传后粘贴快捷键留空则不自动粘贴。")
                 .text_sm()
                 .muted();
             ui.separator();
 
             ui.field("SSH 主机")
-                .description("OpenSSH 配置别名、主机名或 user@host")
+                .description("填写 SSH 主机别名、IP 或 用户名@主机")
                 .children(|ui| {
                     ui.text_input(&mut self.draft_host)
                         .placeholder("chris")
@@ -722,7 +722,7 @@ impl Page {
                 });
 
             ui.field("远端目录")
-                .description("绝对 POSIX 路径，不含 .. 或空格")
+                .description("填写远程保存文件夹路径，例如 /tmp")
                 .children(|ui| {
                     ui.text_input(&mut self.draft_dir)
                         .placeholder("/tmp")
@@ -743,7 +743,7 @@ impl Page {
 
             ui.grid_cols(2).gap(10).children(|ui| {
                 ui.field("上传快捷键")
-                    .description("由宿主注册全局热键")
+                    .description("全局快捷键，可在任意窗口触发上传")
                     .children(|ui| {
                         ui.text_input(&mut self.draft_upload_shortcut)
                             .placeholder("Ctrl+Alt+V")
@@ -945,7 +945,7 @@ impl Page {
 fn validate_save_image(image: ClipboardImage) -> Result<ClipboardImage, String> {
     check_save_image_bounds(image.size(), image.png().len())?;
     let validated = ClipboardImage::from_png(image.into_png())
-        .ok_or_else(|| "剪贴板图片不是有效的 PNG 数据，无法保存。".to_string())?;
+        .ok_or_else(|| "剪贴板中的图片格式无法识别，无法保存。".to_string())?;
     check_save_image_bounds(validated.size(), validated.png().len())?;
     Ok(validated)
 }
@@ -968,10 +968,10 @@ fn check_save_image_bounds((width, height): (u32, u32), png_len: usize) -> Resul
 
 fn normalize_png_save_path(path: &Path) -> Result<PathBuf, String> {
     if path.as_os_str().is_empty() || path.file_name().is_none() {
-        return Err("保存路径无效，未写入文件。".to_string());
+        return Err("保存路径无效，请重新选择。".to_string());
     }
     if path.is_dir() {
-        return Err("保存路径是文件夹，未写入文件。".to_string());
+        return Err("不能选择文件夹，请填写具体文件名。".to_string());
     }
     let has_png_ext = path
         .extension()
@@ -988,43 +988,39 @@ fn normalize_png_save_path(path: &Path) -> Result<PathBuf, String> {
     normalized.push(".png");
     let target = PathBuf::from(normalized);
     if target.is_dir() {
-        return Err("保存路径是文件夹，未写入文件。".to_string());
+        return Err("不能选择文件夹，请填写具体文件名。".to_string());
     }
     Ok(target)
 }
 
-fn write_png_exclusively(path: &Path, image: &ClipboardImage) -> Result<PathBuf, String> {
+fn write_png_to_path(path: &Path, image: &ClipboardImage) -> Result<PathBuf, String> {
     check_save_image_bounds(image.size(), image.png().len())?;
     let target = normalize_png_save_path(path)?;
-    let mut file = match OpenOptions::new().write(true).create_new(true).open(&target) {
+    let mut file = match File::create(&target) {
         Ok(file) => file,
-        Err(err) if err.kind() == ErrorKind::AlreadyExists => {
-            return Err("目标文件已存在，未覆盖原文件，请选择新的文件名。".to_string());
-        }
         Err(err) if err.kind() == ErrorKind::NotFound => {
-            return Err("保存目录不存在，未写入文件。".to_string());
+            return Err("所选文件夹不存在，请重新选择。".to_string());
         }
         Err(err) if err.kind() == ErrorKind::PermissionDenied => {
-            return Err("没有写入该位置的权限，未写入文件。".to_string());
+            return Err("没有该位置的写入权限，请换一个文件夹保存。".to_string());
         }
         Err(err) => return Err(format!("无法创建文件：{err}")),
     };
     if let Err(err) = file.write_all(image.png()).and_then(|()| file.sync_all()) {
         drop(file);
-        let _ = std::fs::remove_file(&target);
-        return Err(format!("写入 PNG 文件失败：{err}"));
+        return Err(format!("保存图片失败：{err}"));
     }
     Ok(target)
 }
 
 fn load_local_png_preview(path: &str) -> Result<Bitmap, String> {
     let p = Path::new(path);
-    let meta = std::fs::metadata(p).map_err(|_| "这张图片的本地预览已经不在，无法显示。".to_string())?;
+    let meta = std::fs::metadata(p).map_err(|_| "原预览图片已被清理，无法显示。".to_string())?;
     if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_PREVIEW_FILE_BYTES {
         return Err("本地预览文件无效或过大，无法显示。".to_string());
     }
     let bytes = std::fs::read(p).map_err(|_| "无法读取本地预览文件。".to_string())?;
-    Bitmap::from_png(&bytes).map_err(|_| "本地预览文件不是有效的 PNG 图片。".to_string())
+    Bitmap::from_png(&bytes).map_err(|_| "预览图片已损坏，无法显示。".to_string())
 }
 
 fn fit_box(width: u32, height: u32, max_w: f32, max_h: f32) -> (f32, f32) {
@@ -1244,7 +1240,7 @@ mod tests {
         assert!(check_save_image_bounds((u32::MAX, u32::MAX), ONE_BY_ONE_PNG.len()).is_err());
         assert!(check_save_image_bounds((1, 1), 0).is_err());
         assert!(check_save_image_bounds((1, 1), MAX_SAVE_IMAGE_BYTES + 1).is_err());
-        assert!(write_png_exclusively(dir.path(), &sample).is_err());
+        assert!(write_png_to_path(dir.path(), &sample).is_err());
 
         let mut harness = LocalSaveHarness {
             page: Page::default(),
@@ -1320,21 +1316,21 @@ mod tests {
         assert!(msg.contains("已取消"));
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
 
-        // Existing file is never silently overwritten.
+        // Existing file explicitly chosen in the Save dialog is overwritten cleanly.
         let existing = dir.path().join("existing.png");
-        std::fs::write(&existing, b"keep-me").unwrap();
+        std::fs::write(&existing, b"old-content").unwrap();
         let (dialog_id, _) = click_button(&mut ctx, &mut target, &mut harness, "保存剪贴板图片")
             .file_dialog
             .expect("save dialog should open for overwrite check");
         ctx.input.file_dialog = Some((dialog_id, vec![existing.clone()]));
         ctx.frame(&mut target, &mut harness);
-        assert_eq!(std::fs::read(&existing).unwrap(), b"keep-me");
+        assert_eq!(std::fs::read(&existing).unwrap(), ONE_BY_ONE_PNG);
         assert!(harness.page.pending_local_save.is_none());
         let Some((tone, msg)) = &harness.page.local_save_feedback else {
-            panic!("expected overwrite refusal feedback");
+            panic!("expected overwrite success feedback");
         };
-        assert_eq!(*tone, Tone::Warning);
-        assert!(msg.contains("未覆盖原文件"));
+        assert_eq!(*tone, Tone::Success);
+        assert!(msg.contains("已保存到本地"));
 
         // Unavailable dialog reports failure without writing.
         let (dialog_id, _) = click_button(&mut ctx, &mut target, &mut harness, "保存剪贴板图片")

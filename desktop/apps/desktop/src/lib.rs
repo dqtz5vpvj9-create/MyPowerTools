@@ -14,9 +14,227 @@ use anyhow::{Result,Context};
 use clap::Parser;
 use cpui::{App,AppControl,Ui,Window};
 use pages::{Intent,Pages};
+use serde::{Deserialize,Serialize};
 use serde_json::{Value,json};
-use std::{collections::{HashMap,VecDeque},path::PathBuf,sync::{Arc,OnceLock,mpsc},time::Duration};
+use std::{collections::{HashMap,VecDeque},path::{Path,PathBuf},sync::{Arc,OnceLock,mpsc},time::{Duration,Instant}};
 use tokio::sync::mpsc as async_queue;
+
+const DEFAULT_WINDOW_WIDTH: f32 = 1180.0;
+const DEFAULT_WINDOW_HEIGHT: f32 = 760.0;
+const MIN_WINDOW_WIDTH: f32 = 760.0;
+const MIN_WINDOW_HEIGHT: f32 = 520.0;
+const MAX_WINDOW_DIM: f32 = 16_384.0;
+const MIN_VALID_COORD: f32 = -10_000.0;
+const MAX_VALID_COORD: f32 = 32_000.0;
+const MIN_VALID_WIDTH: f32 = 300.0;
+const MIN_VALID_HEIGHT: f32 = 200.0;
+const PLACEMENT_SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+struct WindowPlacement {
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    #[serde(default)]
+    maximized: bool,
+}
+
+impl WindowPlacement {
+    fn is_valid_geometry(x: f32, y: f32, width: f32, height: f32) -> bool {
+        x.is_finite()
+            && y.is_finite()
+            && width.is_finite()
+            && height.is_finite()
+            && (MIN_VALID_COORD..=MAX_VALID_COORD).contains(&x)
+            && (MIN_VALID_COORD..=MAX_VALID_COORD).contains(&y)
+            && (MIN_VALID_WIDTH..=MAX_WINDOW_DIM).contains(&width)
+            && (MIN_VALID_HEIGHT..=MAX_WINDOW_DIM).contains(&height)
+    }
+
+    fn validated(self) -> Option<Self> {
+        if !Self::is_valid_geometry(self.x, self.y, self.width, self.height) {
+            return None;
+        }
+        Some(Self {
+            x: self.x.round(),
+            y: self.y.round(),
+            width: self.width.round().clamp(MIN_WINDOW_WIDTH, MAX_WINDOW_DIM),
+            height: self.height.round().clamp(MIN_WINDOW_HEIGHT, MAX_WINDOW_DIM),
+            maximized: self.maximized,
+        })
+    }
+
+    fn path(root: &Path) -> PathBuf {
+        root.join("state").join("window-placement.json")
+    }
+
+    fn load(root: &Path) -> Option<Self> {
+        let raw = std::fs::read_to_string(Self::path(root)).ok()?;
+        serde_json::from_str::<Self>(&raw).ok()?.validated()
+    }
+
+    fn save(&self, root: &Path) -> Result<()> {
+        let valid = self.validated().context("拒绝保存无效的窗口位置")?;
+        let path = Self::path(root);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let tmp = path.with_extension("json.tmp");
+        let payload = serde_json::to_string_pretty(&valid)?;
+        std::fs::write(&tmp, payload)?;
+        std::fs::rename(&tmp, &path)?;
+        Ok(())
+    }
+}
+
+fn reposition_for_work_areas(
+    placement: WindowPlacement,
+    work_areas: &[(cpui::Rect, bool)],
+) -> Option<(f32, f32)> {
+    if work_areas.is_empty() {
+        return None;
+    }
+    if work_areas
+        .iter()
+        .any(|(area, _)| area.contains(placement.x, placement.y))
+    {
+        return None;
+    }
+    let target = work_areas
+        .iter()
+        .find(|(_, primary)| *primary)
+        .or_else(|| work_areas.first())
+        .map(|(area, _)| *area)?;
+    let margin = 40.0_f32;
+    let max_x = (target.right() - placement.width.min(target.w)).max(target.x);
+    let max_y = (target.bottom() - placement.height.min(target.h)).max(target.y);
+    let x = (target.x + margin).min(max_x).max(target.x).round();
+    let y = (target.y + margin).min(max_y).max(target.y).round();
+    Some((x, y))
+}
+
+#[derive(Default)]
+struct PlacementTracker {
+    root: Option<PathBuf>,
+    current: Option<WindowPlacement>,
+    last_saved: Option<WindowPlacement>,
+    dirty_since: Option<Instant>,
+    needs_monitor_check: bool,
+}
+
+impl PlacementTracker {
+    fn attach(&mut self, root: PathBuf, saved: Option<WindowPlacement>) {
+        self.root = Some(root);
+        self.current = saved;
+        self.last_saved = saved;
+        self.dirty_since = None;
+        self.needs_monitor_check = saved.is_some();
+    }
+
+    fn observe(&mut self, ui: &mut Ui<'_>) {
+        if self.needs_monitor_check {
+            let monitors = ui.monitors();
+            if !monitors.is_empty() {
+                self.needs_monitor_check = false;
+                if let Some(saved) = self.current {
+                    let areas: Vec<_> = monitors
+                        .iter()
+                        .map(|m| (m.work_area, m.primary))
+                        .collect();
+                    if let Some((nx, ny)) = reposition_for_work_areas(saved, &areas) {
+                        ui.set_window_position(nx, ny);
+                        self.current = Some(WindowPlacement {
+                            x: nx,
+                            y: ny,
+                            ..saved
+                        });
+                        if self.dirty_since.is_none() {
+                            self.dirty_since = Some(Instant::now());
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+        let maximized = ui.window_maximized();
+        let pos = ui.window_position();
+        let size = ui.window_size();
+        self.record_sample(pos, size, maximized, Instant::now());
+    }
+
+    fn record_sample(
+        &mut self,
+        pos: Option<(f32, f32)>,
+        size: (f32, f32),
+        maximized: bool,
+        now: Instant,
+    ) {
+        if let Some((x, y)) = pos {
+            if !WindowPlacement::is_valid_geometry(x, y, size.0, size.1) {
+                return;
+            }
+            if maximized {
+                self.current = match self.current {
+                    Some(prev) => Some(WindowPlacement {
+                        maximized: true,
+                        ..prev
+                    }),
+                    None => WindowPlacement {
+                        x,
+                        y,
+                        width: DEFAULT_WINDOW_WIDTH,
+                        height: DEFAULT_WINDOW_HEIGHT,
+                        maximized: true,
+                    }
+                    .validated(),
+                };
+            } else if let Some(valid) = (WindowPlacement {
+                x,
+                y,
+                width: size.0,
+                height: size.1,
+                maximized: false,
+            })
+            .validated()
+            {
+                self.current = Some(valid);
+            }
+        }
+
+        if self.current != self.last_saved {
+            match self.dirty_since {
+                None => self.dirty_since = Some(now),
+                Some(since) if now.saturating_duration_since(since) >= PLACEMENT_SAVE_DEBOUNCE => {
+                    self.flush();
+                }
+                Some(_) => {}
+            }
+        } else {
+            self.dirty_since = None;
+        }
+    }
+
+    fn flush(&mut self) {
+        let (Some(root), Some(placement)) = (&self.root, self.current) else {
+            return;
+        };
+        if self.last_saved == Some(placement) {
+            self.dirty_since = None;
+            return;
+        }
+        if placement.save(root).is_ok() {
+            self.last_saved = Some(placement);
+            self.dirty_since = None;
+        }
+    }
+}
+
+impl Drop for PlacementTracker {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
 
 #[derive(Clone)]
 struct Bus { send:mpsc::Sender<Message>, waker:Arc<OnceLock<cpui::Waker>> }
@@ -75,6 +293,7 @@ struct Desktop {
     closing:bool,
     focus:bool,
     event_seq:u64,
+    placement:PlacementTracker,
     #[cfg(windows)] rest:rest::Rest,
 }
 
@@ -89,7 +308,7 @@ impl Desktop {
         Self{#[cfg(windows)] rest,shell:Default::default(),pages:Default::default(),current:route,previous:Route::new("home",""),
             data:json!({"connected":false,"_busy":false,"theme":"system","logs":[],"moduleSettings":{}}),
             local:HashMap::new(),read_states:HashMap::new(),recent:VecDeque::new(),pending:HashMap::new(),serial:0,
-            rx,tx,bus,start:None,connected:false,closing:false,focus:false,event_seq:0}
+            rx,tx,bus,start:None,connected:false,closing:false,focus:false,event_seq:0,placement:PlacementTracker::default()}
     }
     fn key(&self)->&str{&self.current.id}
     fn tool(&self,key:&str)->Option<&Value>{
@@ -405,15 +624,22 @@ impl Desktop{
 impl App for Desktop{
     fn ui(&mut self,ui:&mut Ui<'_>){
         #[cfg(windows)] if self.rest_ui(ui){return;}
+        #[cfg(windows)] let track_main = ui.window() == Window::MAIN && !self.rest.only;
+        #[cfg(not(windows))] let track_main = ui.window() == Window::MAIN;
+        if track_main {
+            self.placement.observe(ui);
+        }
         match self.data["theme"].as_str(){
             Some("light")=>ui.with_theme(mpt_workspace::light_theme(),|ui|self.draw(ui)),
             Some("dark")=>ui.with_theme(mpt_workspace::dark_theme(),|ui|self.draw(ui)),
             _=>self.draw(ui),
         }
     }
-    #[cfg(windows)]
     fn close_requested(&mut self, window:Window)->bool{
-        self.rest_close(window);
+        #[cfg(windows)] self.rest_close(window);
+        if window == Window::MAIN {
+            self.placement.flush();
+        }
         true
     }
     fn update(&mut self,app:&mut AppControl<'_>){
@@ -428,6 +654,7 @@ impl App for Desktop{
         }
         #[cfg(windows)] self.rest.sync(app);
         if app.windows().is_empty()||self.closing{
+            self.placement.flush();
             app.quit();
         }else if std::mem::take(&mut self.focus){
             app.show_window(Window::MAIN);
@@ -443,16 +670,159 @@ pub fn run()->Result<()>{
     let (tx,requests)=async_queue::channel(48);
     let mut desktop=Desktop::new(route.clone(),tx);
     let Some(_instance)=activation::Instance::acquire(&root,&route,desktop.bus.clone())? else{return Ok(())};
+    let saved_placement=WindowPlacement::load(&root);
+    desktop.placement.attach(root.clone(),saved_placement);
     let runtime=tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all()
         .thread_name("desktop-io").build().context("无法初始化桌面通信")?;
     desktop.start=Some((root,requests,runtime.handle().clone()));
     let title=if std::env::var_os("MPT_RUST_DEV").is_some(){"MyPowerTools Dev"}else{"MyPowerTools"};
-    let settings=cpui::Options::new(title).size(1180,760).min_size(760,520)
+    let settings=cpui::Options::new(title).min_size(MIN_WINDOW_WIDTH,MIN_WINDOW_HEIGHT)
         .themes(mpt_workspace::light_theme(),mpt_workspace::dark_theme());
+    let settings=if let Some(p)=saved_placement{
+        settings.size(p.width,p.height).position(p.x,p.y).maximized(p.maximized)
+    }else{
+        settings.size(DEFAULT_WINDOW_WIDTH,DEFAULT_WINDOW_HEIGHT).centered()
+    };
     #[cfg(windows)] let settings=settings.visible(!desktop.rest.only);
     let result=cpui::run(settings,desktop).map_err(|e|anyhow::anyhow!("{e}"));
     runtime.shutdown_timeout(Duration::from_millis(250));
     result
+}
+
+#[cfg(test)]
+mod window_placement_tests {
+    use super::*;
+
+    #[test]
+    fn placement_round_trip_and_clamping() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let saved = WindowPlacement {
+            x: 120.4,
+            y: 85.6,
+            width: 500.0,
+            height: 300.0,
+            maximized: false,
+        };
+        saved.save(dir.path()).expect("save placement");
+        let loaded = WindowPlacement::load(dir.path()).expect("load placement");
+        assert_eq!(
+            loaded,
+            WindowPlacement {
+                x: 120.0,
+                y: 86.0,
+                width: MIN_WINDOW_WIDTH,
+                height: MIN_WINDOW_HEIGHT,
+                maximized: false,
+            }
+        );
+    }
+
+    #[test]
+    fn placement_rejects_minimized_and_invalid_geometry() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Windows minimized bogus position (-32000, -32000).
+        assert!(
+            WindowPlacement {
+                x: -32_000.0,
+                y: -32_000.0,
+                width: 1180.0,
+                height: 760.0,
+                maximized: false,
+            }
+            .validated()
+            .is_none()
+        );
+        // Tiny collapsed size.
+        assert!(
+            WindowPlacement {
+                x: 100.0,
+                y: 100.0,
+                width: 160.0,
+                height: 28.0,
+                maximized: false,
+            }
+            .validated()
+            .is_none()
+        );
+        // Non-finite values.
+        assert!(
+            WindowPlacement {
+                x: f32::NAN,
+                y: 100.0,
+                width: 1180.0,
+                height: 760.0,
+                maximized: false,
+            }
+            .validated()
+            .is_none()
+        );
+
+        let state_dir = dir.path().join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::write(
+            state_dir.join("window-placement.json"),
+            r#"{"x":-32000,"y":-32000,"width":1000,"height":700,"maximized":false}"#,
+        )
+        .unwrap();
+        assert!(WindowPlacement::load(dir.path()).is_none());
+    }
+
+    #[test]
+    fn tracker_preserves_normal_geometry_when_maximized_or_minimized() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut tracker = PlacementTracker::default();
+        tracker.attach(dir.path().to_path_buf(), None);
+
+        let t0 = Instant::now();
+        tracker.record_sample(Some((140.0, 90.0)), (1280.0, 820.0), false, t0);
+        // Debounced: not written yet before 500ms.
+        assert!(WindowPlacement::load(dir.path()).is_none());
+
+        // Maximizing preserves normal geometry while flipping maximized=true.
+        let t1 = t0 + Duration::from_millis(600);
+        tracker.record_sample(Some((-8.0, -8.0)), (1920.0, 1040.0), true, t1);
+        let after_max = WindowPlacement::load(dir.path()).expect("saved after debounce");
+        assert_eq!(
+            after_max,
+            WindowPlacement {
+                x: 140.0,
+                y: 90.0,
+                width: 1280.0,
+                height: 820.0,
+                maximized: true,
+            }
+        );
+
+        // Minimized sample (-32000, -32000) must be ignored and must not corrupt saved geometry.
+        tracker.record_sample(Some((-32_000.0, -32_000.0)), (160.0, 28.0), false, t1 + Duration::from_secs(1));
+        tracker.flush();
+        assert_eq!(WindowPlacement::load(dir.path()), Some(after_max));
+    }
+
+    #[test]
+    fn reposition_moves_offscreen_window_into_primary_work_area() {
+        let primary = cpui::Rect::new(0.0, 0.0, 1920.0, 1040.0);
+        let secondary = cpui::Rect::new(1920.0, 0.0, 1920.0, 1040.0);
+
+        // Already inside secondary monitor -> no reposition needed.
+        let on_secondary = WindowPlacement {
+            x: 2100.0,
+            y: 120.0,
+            width: 1180.0,
+            height: 760.0,
+            maximized: false,
+        };
+        assert_eq!(
+            reposition_for_work_areas(on_secondary, &[(primary, true), (secondary, false)]),
+            None
+        );
+
+        // Secondary monitor disconnected -> move into primary work area.
+        let moved = reposition_for_work_areas(on_secondary, &[(primary, true)])
+            .expect("should reposition onto primary");
+        assert!(primary.contains(moved.0, moved.1));
+        assert_eq!(moved, (40.0, 40.0));
+    }
 }
 
 #[cfg(test)]

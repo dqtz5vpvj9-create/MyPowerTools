@@ -16,6 +16,7 @@ use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
 
 use crate::broker::{self, BrokerTransport, requires_elevation};
+use crate::crypto::SecretBytes;
 use crate::models::{NSSM_VERSION, NssmServiceConfiguration, NssmServiceSnapshot};
 use crate::preview::validate_and_preview;
 use crate::state::{list_migration_snapshots, migrations_dir, root_state};
@@ -183,9 +184,11 @@ pub async fn execute_with_backends(
     let state = root_state(root);
 
     if requires_elevation(command) {
-        reject_plain_password_fields(&obj)
+        let mut sanitized_obj = obj.clone();
+        let password_secret = extract_service_password(command, &mut sanitized_obj)?;
+        reject_plain_password_fields(&sanitized_obj)
             .map_err(|msg| anyhow::anyhow!("validation.failed: {msg}"))?;
-        let broker_args = build_broker_arguments(command, &obj, reader)?;
+        let broker_args = build_broker_arguments(command, &sanitized_obj, reader)?;
         // Enforce strict case-sensitive allowlist and typed payload rules before staging.
         broker::validate_operation_payload(command, &broker_args)?;
         let result = match broker_transport {
@@ -194,12 +197,15 @@ pub async fn execute_with_backends(
                     transport,
                     command,
                     &broker_args,
-                    None,
+                    password_secret.as_ref(),
                     cancel,
                 )
                 .await
             }
-            None => broker::execute_elevated(command, &broker_args, None, cancel).await,
+            None => {
+                broker::execute_elevated(command, &broker_args, password_secret.as_ref(), cancel)
+                    .await
+            }
         }?;
         return Ok(result);
     }
@@ -379,6 +385,31 @@ fn checked_expected_image_path(
         }
     }
     Ok(expected)
+}
+
+fn extract_service_password(
+    command: &str,
+    obj: &mut Map<String, Value>,
+) -> Result<Option<SecretBytes>> {
+    if !matches!(command, "nssm-manager.install" | "nssm-manager.apply") {
+        return Ok(None);
+    }
+    let Some(val) = obj.remove("password") else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let Some(raw) = val.as_str() else {
+        bail!("validation.failed: password must be a string.");
+    };
+    if raw.contains('\0') {
+        bail!("validation.failed: password contains NUL character.");
+    }
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(SecretBytes::from_utf8_secret(raw.to_string())))
 }
 
 fn read_configuration_arg(obj: &Map<String, Value>) -> Result<NssmServiceConfiguration> {

@@ -138,7 +138,7 @@ pub fn show(
                     ui.badge(format!("{warn_count} 警告")).warning();
                 }
                 if let Some(n) = dropped {
-                    ui.badge(format!("已淘汰 {n} 条")).warning();
+                    ui.badge(format!("已清理 {n} 条")).warning();
                 }
             });
             ui.spacer();
@@ -270,7 +270,7 @@ pub fn show(
         } else {
             ui.empty("暂无日志")
                 .icon(IconName::FileText)
-                .description("核心与模块产生的运行日志会在此处实时汇聚。")
+                .description("后台服务和各工具的运行日志会显示在这里。")
                 .children(|ui| {
                     if ui
                         .button("刷新")
@@ -453,7 +453,7 @@ fn render_log_row(
                         .w(128)
                         .truncate();
                     render_severity_badge(ui, item.severity, false);
-                    ui.text(fallback(&item.module, "core"))
+                    ui.text(fallback(&item.module, "后台服务"))
                         .text_sm()
                         .mono()
                         .muted()
@@ -600,7 +600,7 @@ fn render_log_detail(
                         .w_fill();
                 });
                 list.item("模块").children(|ui| {
-                    ui.text(fallback(&item.module, "core"))
+                    ui.text(fallback(&item.module, "后台服务"))
                         .text_sm()
                         .mono()
                         .selectable()
@@ -651,10 +651,10 @@ fn render_export_dialog(
 ) {
     let description = match dropped {
         Some(n) => format!(
-            "将请求导出当前筛选结果（{filtered_count} / {total_count} 行）到指定文件路径。另有 {n} 条较早日志已淘汰，不包含在导出结果中。"
+            "将当前筛选出的 {filtered_count} / {total_count} 行日志导出到指定文件（较早自动清理的 {n} 条不包含在内）。"
         ),
         None => format!(
-            "将请求导出当前筛选结果（{filtered_count} / {total_count} 行）到指定文件路径。"
+            "将当前筛选出的 {filtered_count} / {total_count} 行日志导出到指定文件。"
         ),
     };
     let outcome = ui

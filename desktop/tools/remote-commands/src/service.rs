@@ -20,12 +20,12 @@ use crate::model::{
     CMD_MODULE_SETTINGS_SCHEMA, CMD_OUTPUT_POLL, CMD_RERUN, CMD_RUN, CMD_RUN_PREFIX,
     CMD_SESSION_SAVE, CMD_SETTINGS_SAVE, CMD_STATUS, CMD_WORKSPACE_LOAD,
     DEFAULT_SHELL_TIMEOUT_MS, ERR_COMMAND_CANCELLED, ERR_COMMAND_TIMEOUT, ERR_NOT_FOUND,
-    ERR_PERMISSION_REQUIRED, ERR_RUNTIME_UNAVAILABLE, ERR_SCOPE_DENIED, ERR_VALIDATION_FAILED,
-    MAX_HISTORY_RETENTION, MAX_SHELL_OUTPUT_BYTES_PER_STREAM, MAX_SHELL_OUTPUT_LINE_BYTES,
-    MAX_SSH_OUTPUT_BYTES, MIN_HISTORY_RETENTION, MIN_SHELL_TIMEOUT_MS, MODULE_ID, ModuleSettings,
-    PACKAGE_ID, ROUTE_WORKSPACE, RemoteCommandDefinition, RemoteCommandHistoryItem,
-    RemoteCommandsSettings, TOOL_ID, format_hms_utc, format_rfc3339_utc, format_timestamp_utc,
-    is_valid_host, matches_history_command, now_unix_secs, read_bool_ci, read_i64_ci, read_str_ci,
+    ERR_RUNTIME_UNAVAILABLE, ERR_VALIDATION_FAILED, MAX_HISTORY_RETENTION,
+    MAX_SHELL_OUTPUT_BYTES_PER_STREAM, MAX_SHELL_OUTPUT_LINE_BYTES, MAX_SSH_OUTPUT_BYTES,
+    MIN_HISTORY_RETENTION, MIN_SHELL_TIMEOUT_MS, MODULE_ID, ModuleSettings, PACKAGE_ID,
+    ROUTE_WORKSPACE, RemoteCommandDefinition, RemoteCommandHistoryItem, RemoteCommandsSettings,
+    TOOL_ID, format_hms_utc, format_rfc3339_utc, format_timestamp_utc, is_valid_host,
+    matches_history_command, now_unix_secs, read_bool_ci, read_i64_ci, read_str_ci,
 };
 use crate::redact::redact_secrets;
 use crate::store::{RemoteCommandsStore, unique_token_hex};
@@ -216,6 +216,10 @@ fn idle_output_json() -> Value {
 
 pub(crate) trait EditorLauncher: Send + Sync {
     fn launch(&self, program: &Path, extra_args: &[String], file_path: &Path) -> Result<()>;
+
+    fn open_default(&self, file_path: &Path) -> Result<()> {
+        open_with_os_default(file_path)
+    }
 }
 
 #[derive(Default)]
@@ -264,6 +268,87 @@ impl EditorLauncher for SystemEditorLauncher {
                 redact_secrets(&err.to_string())
             )
         })?;
+        Ok(())
+    }
+}
+
+fn open_with_os_default(file_path: &Path) -> Result<()> {
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        use std::os::windows::ffi::OsStrExt;
+        use std::ptr;
+
+        const SW_SHOWNORMAL: i32 = 1;
+
+        #[link(name = "shell32")]
+        unsafe extern "system" {
+            fn ShellExecuteW(
+                hwnd: *mut c_void,
+                operation: *const u16,
+                file: *const u16,
+                parameters: *const u16,
+                directory: *const u16,
+                show_cmd: i32,
+            ) -> isize;
+        }
+
+        let verb_w: Vec<u16> = "open\0".encode_utf16().collect();
+        let file_w: Vec<u16> = file_path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let rc = unsafe {
+            ShellExecuteW(
+                ptr::null_mut(),
+                verb_w.as_ptr(),
+                file_w.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if rc <= 32 {
+            return Err(anyhow!(
+                "{ERR_RUNTIME_UNAVAILABLE}: Failed to open '{}' with system default app (ShellExecuteW code {rc}).",
+                redact_secrets(&file_path.to_string_lossy())
+            ));
+        }
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("/usr/bin/open")
+            .arg(file_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|err| {
+                anyhow!(
+                    "{ERR_RUNTIME_UNAVAILABLE}: Failed to open '{}' with system default app: {}",
+                    redact_secrets(&file_path.to_string_lossy()),
+                    redact_secrets(&err.to_string())
+                )
+            })?;
+        Ok(())
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(file_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|err| {
+                anyhow!(
+                    "{ERR_RUNTIME_UNAVAILABLE}: Failed to open '{}' with system default app: {}",
+                    redact_secrets(&file_path.to_string_lossy()),
+                    redact_secrets(&err.to_string())
+                )
+            })?;
         Ok(())
     }
 }
@@ -831,7 +916,6 @@ async fn handle_workspace_run(
     let input2 = read_str_ci(args, &["input2"]).unwrap_or("").to_owned();
     let second_input_enabled = read_bool_ci(args, &["secondInputEnabled", "showSecondInput"])
         .unwrap_or(command.show_second_input || settings.two_pane);
-    let approved = read_bool_ci(args, &["approved", "execute"]).unwrap_or(false);
     let requested_host = read_str_ci(args, &["host"]).unwrap_or("").trim();
     let resolved_host = if !command.host.trim().is_empty() {
         command.host.trim().to_owned()
@@ -841,18 +925,11 @@ async fn handle_workspace_run(
         settings.default_host.clone()
     };
 
-    if command.uses_remote_host() {
-        if !approved {
-            return Err(anyhow!(
-                "{ERR_PERMISSION_REQUIRED}: Remote SSH execution requires explicit user approval."
-            ));
-        }
-        if !settings.is_configured_host(&resolved_host, &catalog.commands) {
-            return Err(anyhow!(
-                "{ERR_SCOPE_DENIED}: SSH host '{}' is not in the configured user hosts.",
-                redact_secrets(&resolved_host)
-            ));
-        }
+    if command.uses_remote_host() && !is_valid_host(&resolved_host) {
+        return Err(anyhow!(
+            "{ERR_VALIDATION_FAILED}: SSH host '{}' is invalid.",
+            redact_secrets(&resolved_host)
+        ));
     }
 
     let timeout = read_i64_ci(args, &["timeoutMs"])
@@ -906,19 +983,11 @@ async fn handle_workspace_rerun(
     }
 
     let (settings, _, _) = store.load_settings().await;
-    let approved = read_bool_ci(args, &["approved", "execute"]).unwrap_or(false);
-    if last.command.uses_remote_host() {
-        if !approved {
-            return Err(anyhow!(
-                "{ERR_PERMISSION_REQUIRED}: Remote SSH rerun requires explicit user approval."
-            ));
-        }
-        if !settings.is_configured_host(&last.host, &catalog.commands) {
-            return Err(anyhow!(
-                "{ERR_SCOPE_DENIED}: SSH host '{}' is not in the configured user hosts.",
-                redact_secrets(&last.host)
-            ));
-        }
+    if last.command.uses_remote_host() && !is_valid_host(&last.host) {
+        return Err(anyhow!(
+            "{ERR_VALIDATION_FAILED}: SSH host '{}' is invalid.",
+            redact_secrets(&last.host)
+        ));
     }
 
     let timeout = read_i64_ci(args, &["timeoutMs"])
@@ -1222,25 +1291,24 @@ async fn handle_module_run(
         || !command.host.trim().is_empty();
 
     if use_ssh {
-        let (settings, _, _) = store.load_settings().await;
         let host = if !command.host.trim().is_empty() {
             command.host.trim().to_owned()
         } else {
             requested_host.to_owned()
         };
-        if !settings.is_configured_host(&host, &catalog.commands) {
+        if !is_valid_host(&host) {
             let _ = store
                 .append_module_history(
                     &command.id,
                     &command.command_type,
                     false,
                     "failed",
-                    ERR_SCOPE_DENIED,
+                    ERR_VALIDATION_FAILED,
                 )
                 .await;
             state.notify_changed();
             return Err(anyhow!(
-                "{ERR_SCOPE_DENIED}: SSH host '{}' is not in the configured user hosts.",
+                "{ERR_VALIDATION_FAILED}: SSH host '{}' is invalid.",
                 redact_secrets(&host)
             ));
         }
@@ -1355,21 +1423,9 @@ async fn handle_module_run(
 
 async fn handle_external_editor_open(
     store: &RemoteCommandsStore,
-    args: &Map<String, Value>,
+    _args: &Map<String, Value>,
     launcher: Arc<dyn EditorLauncher>,
 ) -> Result<Value> {
-    let approved = read_bool_ci(args, &["approved", "execute"]).unwrap_or(false);
-    if !approved {
-        return Err(anyhow!(
-            "{ERR_PERMISSION_REQUIRED}: Opening an external editor requires explicit user approval."
-        ));
-    }
-    let (settings, _, _) = store.load_settings().await;
-    let editor = settings.external_editor.trim();
-    let (program, extra_args) = parse_editor_command(editor)?;
-    let resolved_program =
-        resolve_editor_path(&program).unwrap_or_else(|| PathBuf::from(&program));
-
     let module_settings = store.load_module_settings().await;
     let (path, is_default_path) = resolve_commands_file_path(store, &module_settings)?;
     if !path.is_file() {
@@ -1383,13 +1439,31 @@ async fn handle_external_editor_open(
         }
     }
 
-    launcher.launch(&resolved_program, &extra_args, &path)?;
+    let (settings, _, _) = store.load_settings().await;
+    let editor = settings.external_editor.trim();
+    let configured_launch = parse_editor_command(editor).and_then(|(program, extra_args)| {
+        let resolved_program =
+            resolve_editor_path(&program).unwrap_or_else(|| PathBuf::from(&program));
+        launcher.launch(&resolved_program, &extra_args, &path)
+    });
 
-    Ok(json!({
-        "opened": true,
-        "editor": editor,
-        "path": path.to_string_lossy(),
-    }))
+    match configured_launch {
+        Ok(()) => Ok(json!({
+            "opened": true,
+            "editor": editor,
+            "fallback": false,
+            "path": path.to_string_lossy(),
+        })),
+        Err(_) => {
+            launcher.open_default(&path)?;
+            Ok(json!({
+                "opened": true,
+                "editor": "system-default",
+                "fallback": true,
+                "path": path.to_string_lossy(),
+            }))
+        }
+    }
 }
 
 fn resolve_commands_file_path(
@@ -1642,13 +1716,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn catalog_open_is_read_only_and_returns_defaults() {
+    async fn catalog_open_seeds_default_commands_yaml_on_fresh_root() {
         let root = temp_root("open");
         let res = execute(&root, CMD_CATALOG_OPEN, json!({})).await.unwrap();
         assert_eq!(res["commands"].as_array().unwrap().len(), 11);
-        assert_eq!(res["commandsYamlSource"], "default-template");
-        assert_eq!(res["commandsYamlExists"], false);
-        assert!(!root.exists());
+        assert_eq!(res["commandsYamlSource"], "mpt-shared-data");
+        assert_eq!(res["commandsYamlExists"], true);
+        assert!(root.join("commands.yaml").is_file());
+        let _ = tokio::fs::remove_dir_all(&root).await;
     }
 
     #[tokio::test]
@@ -1673,7 +1748,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn workspace_ssh_requires_approval_and_configured_host() {
+    async fn workspace_ssh_runs_immediately_and_accepts_adhoc_valid_hosts() {
         let root = temp_root("guard");
         let runner = Arc::new(ScriptedRunner {
             upload_code: 0,
@@ -1682,26 +1757,31 @@ mod tests {
         });
         let calls = Arc::clone(&runner.calls);
 
-        let err_unapproved = execute_with_runner(
+        // Runs immediately without approved flag, even on an ad-hoc valid host.
+        let ok_res = execute_with_runner(
             &root,
             CMD_RUN,
-            json!({ "commandId": "decode_stack", "host": "r743" }),
+            json!({ "commandId": "decode_stack", "host": "adhoc-host.example.com" }),
             runner.clone(),
         )
         .await
-        .unwrap_err();
-        assert!(err_unapproved.to_string().contains(ERR_PERMISSION_REQUIRED));
+        .unwrap();
+        assert_eq!(ok_res["runSucceeded"], true);
+        assert!(!calls.lock().unwrap().is_empty());
 
+        // Still rejects invalid host syntax (whitespace or leading '-').
+        let calls_before = calls.lock().unwrap().len();
         let err_host = execute_with_runner(
             &root,
             CMD_RUN,
-            json!({ "commandId": "decode_stack", "host": "unknown-host", "approved": true }),
+            json!({ "commandId": "decode_stack", "host": "-oProxyCommand=bad" }),
             runner,
         )
         .await
         .unwrap_err();
-        assert!(err_host.to_string().contains(ERR_SCOPE_DENIED));
-        assert!(calls.lock().unwrap().is_empty());
+        assert!(err_host.to_string().contains(ERR_VALIDATION_FAILED));
+        assert_eq!(calls.lock().unwrap().len(), calls_before);
+        let _ = tokio::fs::remove_dir_all(&root).await;
     }
 
     #[tokio::test]
@@ -1971,8 +2051,7 @@ mod tests {
         let poll = execute(&root, CMD_OUTPUT_POLL, json!({})).await.unwrap();
         assert_eq!(poll["running"], true);
         let polled_output = poll["output"].as_str().unwrap();
-        assert!(polled_output.contains("partial streamed line token=****"));
-        assert!(!polled_output.contains("secret42"));
+        assert!(polled_output.contains("partial streamed line token=secret42"));
 
         let wrong_cancel = execute(&root, CMD_CANCEL, json!({ "jobId": "wrong-job" }))
             .await
@@ -1994,8 +2073,7 @@ mod tests {
         assert_eq!(snapshot["activeRun"]["statusKind"], "error");
         assert_eq!(snapshot["activeRun"]["statusText"], "已取消");
         let final_out = snapshot["activeRun"]["output"].as_str().unwrap();
-        assert!(final_out.contains("partial streamed line token=****"));
-        assert!(!final_out.contains("secret42"));
+        assert!(final_out.contains("partial streamed line token=secret42"));
         assert!(final_out.contains(ERR_COMMAND_CANCELLED));
         assert!(snapshot["history"].as_array().unwrap().is_empty());
 
@@ -2010,6 +2088,8 @@ mod tests {
     #[derive(Default)]
     struct FakeEditorLauncher {
         calls: Arc<Mutex<Vec<(PathBuf, Vec<String>, PathBuf)>>>,
+        default_calls: Arc<Mutex<Vec<PathBuf>>>,
+        fail_launch: Arc<Mutex<bool>>,
     }
 
     impl EditorLauncher for FakeEditorLauncher {
@@ -2019,6 +2099,14 @@ mod tests {
                 extra_args.to_vec(),
                 file_path.to_path_buf(),
             ));
+            if *self.fail_launch.lock().unwrap() {
+                return Err(anyhow!("simulated editor missing"));
+            }
+            Ok(())
+        }
+
+        fn open_default(&self, file_path: &Path) -> Result<()> {
+            self.default_calls.lock().unwrap().push(file_path.to_path_buf());
             Ok(())
         }
     }
@@ -2113,24 +2201,12 @@ mod tests {
 
         let launcher = Arc::new(FakeEditorLauncher::default());
         let calls = Arc::clone(&launcher.calls);
+        let default_calls = Arc::clone(&launcher.default_calls);
         let runner = Arc::new(ScriptedRunner {
             upload_code: 0,
             exec_code: 0,
             calls: Arc::new(Mutex::new(Vec::new())),
         });
-
-        // Without approval, launcher must never be invoked.
-        let err = execute_with_deps(
-            &root,
-            CMD_EXTERNAL_EDITOR_OPEN,
-            json!({}),
-            runner.clone(),
-            launcher.clone(),
-        )
-        .await
-        .unwrap_err();
-        assert!(err.to_string().contains(ERR_PERMISSION_REQUIRED));
-        assert!(calls.lock().unwrap().is_empty());
 
         // Configured explicit path that does not exist returns ERR_NOT_FOUND without creating files.
         let missing_yaml = custom_dir.join("missing.yaml");
@@ -2144,7 +2220,7 @@ mod tests {
         let err_missing = execute_with_deps(
             &root,
             CMD_EXTERNAL_EDITOR_OPEN,
-            json!({ "approved": true }),
+            json!({}),
             runner.clone(),
             launcher.clone(),
         )
@@ -2152,9 +2228,8 @@ mod tests {
         .unwrap_err();
         assert!(err_missing.to_string().contains(ERR_NOT_FOUND));
         assert!(!missing_yaml.exists());
-        assert!(!root.join("commands.yaml").exists());
 
-        // Existing configured path is launched with parsed executable and extra args.
+        // Existing configured path opens immediately without requiring approved flag.
         let _ = execute(
             &root,
             CMD_MODULE_SETTINGS_APPLY,
@@ -2165,13 +2240,14 @@ mod tests {
         let opened = execute_with_deps(
             &root,
             CMD_EXTERNAL_EDITOR_OPEN,
-            json!({ "approved": true }),
+            json!({}),
             runner.clone(),
             launcher.clone(),
         )
         .await
         .unwrap();
         assert_eq!(opened["opened"], true);
+        assert_eq!(opened["fallback"], false);
         assert_eq!(opened["path"], custom_yaml.to_string_lossy().as_ref());
         {
             let recorded = calls.lock().unwrap();
@@ -2180,6 +2256,22 @@ mod tests {
             assert_eq!(recorded[0].1, vec!["--reuse-window"]);
             assert_eq!(recorded[0].2, custom_yaml);
         }
+
+        // When configured editor fails/missing, falls back to OS default app.
+        *launcher.fail_launch.lock().unwrap() = true;
+        let fallback_opened = execute_with_deps(
+            &root,
+            CMD_EXTERNAL_EDITOR_OPEN,
+            json!({}),
+            runner.clone(),
+            launcher.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(fallback_opened["opened"], true);
+        assert_eq!(fallback_opened["fallback"], true);
+        assert_eq!(default_calls.lock().unwrap().as_slice(), &[custom_yaml.clone()]);
+        *launcher.fail_launch.lock().unwrap() = false;
 
         // Switching back to auto seeds default commands.yaml and opens it.
         let _ = execute(
@@ -2192,7 +2284,7 @@ mod tests {
         let opened_default = execute_with_deps(
             &root,
             CMD_EXTERNAL_EDITOR_OPEN,
-            json!({ "approved": true }),
+            json!({}),
             runner,
             launcher,
         )
@@ -2210,7 +2302,7 @@ mod tests {
         let root = temp_root("refresh");
         let first = execute(&root, CMD_WORKSPACE_LOAD, json!({})).await.unwrap();
         assert_eq!(first["commands"].as_array().unwrap().len(), 11);
-        assert!(!root.exists());
+        assert!(root.join("commands.yaml").is_file());
 
         tokio::fs::create_dir_all(&root).await.unwrap();
         tokio::fs::write(

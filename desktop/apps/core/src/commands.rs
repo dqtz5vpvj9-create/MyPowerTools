@@ -142,8 +142,7 @@ impl Commands{
                 }
                 if let Some(record)=t.history.iter_mut().rev().find(|h|h.invocation_id==id&&h.state=="running"){
                     record.state=state.clone();
-                    // Output can contain private text, files, tokens or notifications.
-                    record.summary=reply.error_code.clone();
+                    record.summary=history_summary(&reply);
                     record.original_bytes=bytes as u64;
                     record.retained_bytes=record.encoded_len() as u64;
                 }
@@ -166,6 +165,26 @@ fn error(id:&str,state:&str,code:&str,message:String)->Reply{
     Reply{invocation_id:id.to_owned(),state:state.into(),summary:message.clone(),error_code:code.into(),error_message:message,..Default::default()}
 }
 
+fn history_summary(reply:&Reply)->String{
+    const MAX_HISTORY_SUMMARY_CHARS:usize=240;
+    if reply.state!="succeeded"{
+        let raw=if !reply.error_message.is_empty(){reply.error_message.as_str()}else{reply.error_code.as_str()};
+        return raw.chars().take(MAX_HISTORY_SUMMARY_CHARS).collect();
+    }
+    let trimmed=reply.summary.trim();
+    if trimmed.is_empty(){
+        return "已完成".to_owned();
+    }
+    if let Ok(Value::Object(map))=serde_json::from_str::<Value>(trimmed){
+        for key in ["message","Message","summary","Summary","detail","Detail","status","Status","state","State"]{
+            if let Some(text)=map.get(key).and_then(Value::as_str).map(str::trim).filter(|s|!s.is_empty()){
+                return text.chars().take(MAX_HISTORY_SUMMARY_CHARS).collect();
+            }
+        }
+    }
+    trimmed.chars().take(MAX_HISTORY_SUMMARY_CHARS).collect()
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;
@@ -182,7 +201,7 @@ mod tests{
         assert!(start(&c,"id","y",async{Ok(Value::Null)}).is_err());
         let (history,stats)=c.history();
         assert_eq!(stats.added_count,1);
-        assert!(history[0].summary.is_empty());
+        assert!(!history[0].summary.is_empty());
     }
     #[tokio::test]
     async fn cancellation_reaches_backend_before_acknowledgement(){

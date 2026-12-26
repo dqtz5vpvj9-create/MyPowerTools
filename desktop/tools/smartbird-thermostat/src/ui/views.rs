@@ -3,20 +3,19 @@
 use cpui::{Align, IconName, TableColumn, Ui};
 use serde_json::{Value, json};
 
-use crate::common::{CANONICAL_SCHEDULED_TASK_NAME, MODULE_ID, cooling_label, mode_label};
+use crate::common::{MODULE_ID, cooling_label, mode_label};
 use super::chart::draw_temperature_chart;
 use super::state::{
-    CheckItem, ConfigSection, LogViewMode, PageState, PendingConfirm, Tab, format_uptime,
-    present_status_banner,
+    CheckItem, ConfigSection, LogViewMode, PageState, Tab, format_uptime, present_status_banner,
 };
 
 const CONFIG_SECTIONS: &[(ConfigSection, &str)] = &[
-    (ConfigSection::Runtime, "运行时环境 (settings.json)"),
-    (ConfigSection::Facade, "门面策略 (smartbird-settings.json)"),
+    (ConfigSection::Runtime, "温控与运行设置"),
+    (ConfigSection::Facade, "连接与基本设置"),
 ];
 const LOG_MODES: &[(LogViewMode, &str)] = &[
-    (LogViewMode::Service, "原始服务日志"),
-    (LogViewMode::Module, "模块运行日志"),
+    (LogViewMode::Service, "后台服务日志"),
+    (LogViewMode::Module, "程序日志"),
 ];
 const ENERGY_BACKENDS: &[(&str, &str)] = &[("hid", "HID"), ("uia", "UIA")];
 const METER_SELECTORS: &[(&str, &str)] = &[
@@ -31,7 +30,6 @@ pub fn draw_overview(
     state: &mut PageState,
     busy: bool,
     emitted: &mut Option<(String, Value)>,
-    requested_confirm: &mut Option<PendingConfirm>,
 ) {
     ui.scroll().w_fill().h_fill().gap(10).children(|ui| {
         if !state.has_status {
@@ -39,24 +37,24 @@ pub fn draw_overview(
             let runtime_ready = state.runtime.ready;
             let runtime_summary = state.runtime.summary.clone();
             let offline_desc = if runtime_ready {
-                "打开页面不会主动联网或启动后台服务。您可先查看下方已保存的温控计划与设置，或点击“重试连接”检查实时状态。"
+                "当前未连接后台服务，您可以先查看下方的温控设置，或点击“重试连接”。"
                     .to_string()
             } else if !runtime_summary.is_empty() {
                 runtime_summary
             } else {
-                "打开页面不会主动联网或启动后台服务。您现在即可查看和调整温控计划与环境设置，准备就绪后点击“重试连接”。"
+                "当前未连接后台服务，您可以先查看或修改温控设置，准备好后点击“重试连接”。"
                     .to_string()
             };
 
             ui.card().children(|ui| {
                 ui.row().w_fill().gap(8).items_center().children(|ui| {
-                    ui.text("本地离线概览").font_bold();
+                    ui.text("当前状态").font_bold();
                     if runtime_ready {
-                        ui.badge("运行组件已就绪").success().icon(IconName::Success);
+                        ui.badge("组件已就绪").success().icon(IconName::Success);
                     } else if runtime_known {
-                        ui.badge("运行组件待准备").warning().icon(IconName::Info);
+                        ui.badge("组件待准备").warning().icon(IconName::Info);
                     } else {
-                        ui.badge("正在读取本地信息").icon(IconName::Info);
+                        ui.badge("正在读取信息").icon(IconName::Info);
                     }
                 });
                 ui.text(&offline_desc).text_sm().muted();
@@ -72,7 +70,7 @@ pub fn draw_overview(
                         *emitted = Some((format!("{MODULE_ID}.overview.refresh"), json!({})));
                     }
                     if ui
-                        .button("前往环境设置")
+                        .button("前往参数设置")
                         .outline()
                         .small()
                         .disabled(busy)
@@ -82,7 +80,7 @@ pub fn draw_overview(
                         state.tab = Tab::Config;
                     }
                     if ui
-                        .button("读取本地快照")
+                        .button("读取本地状态")
                         .outline()
                         .small()
                         .disabled(busy)
@@ -110,7 +108,7 @@ pub fn draw_overview(
                         *emitted = Some((format!("{MODULE_ID}.overview.refresh"), json!({})));
                     }
                     if ui
-                        .button("前往环境设置")
+                        .button("前往参数设置")
                         .outline()
                         .small()
                         .disabled(busy)
@@ -156,11 +154,11 @@ pub fn draw_overview(
                 );
                 metric_card(
                     ui,
-                    "Energy Server",
+                    "功耗监测服务",
                     match state.telemetry.energy_online {
                         Some(true) => "在线".to_string(),
                         Some(false) => "离线".to_string(),
-                        None => "未探测".to_string(),
+                        None => "等待连接".to_string(),
                     },
                     if state.telemetry.uptime_sec.is_some() {
                         format!(
@@ -202,10 +200,10 @@ pub fn draw_overview(
 
         // Native controls card.
         ui.card().children(|ui| {
-            ui.text("原生控制与操作").font_bold();
+            ui.text("常用操作").font_bold();
             ui.flow().w_fill().gap(8).items_center().children(|ui| {
                 if ui
-                    .button("探测状态")
+                    .button("检测状态")
                     .outline()
                     .small()
                     .disabled(busy)
@@ -215,7 +213,7 @@ pub fn draw_overview(
                     *emitted = Some((format!("{MODULE_ID}.status.fetch"), json!({})));
                 }
                 if ui
-                    .button("硬件诊断")
+                    .button("设备检查")
                     .outline()
                     .small()
                     .disabled(busy)
@@ -225,7 +223,7 @@ pub fn draw_overview(
                     *emitted = Some((format!("{MODULE_ID}.hardware.diagnostics"), json!({})));
                 }
                 if ui
-                    .button("门面自检")
+                    .button("一键自检")
                     .outline()
                     .small()
                     .disabled(busy)
@@ -241,56 +239,35 @@ pub fn draw_overview(
                     .disabled(busy)
                     .clicked()
                 {
-                    *requested_confirm = Some(PendingConfirm {
-                        command: format!("{MODULE_ID}.service.start"),
-                        args: json!({}),
-                        title: "确认启动 SmartBird 后台服务？".to_string(),
-                        description: format!(
-                            "将通过 Windows 计划任务 {CANONICAL_SCHEDULED_TASK_NAME} 启动本机温控服务。"
-                        ),
-                        confirm_label: "启动服务".to_string(),
-                        danger: false,
-                    });
+                    state.clear_notice();
+                    *emitted = Some((format!("{MODULE_ID}.service.start"), json!({})));
                 }
                 if ui
-                    .button("启动 Energy Server")
+                    .button("启动功耗监测")
                     .outline()
                     .small()
                     .disabled(busy)
                     .clicked()
                 {
-                    *requested_confirm = Some(PendingConfirm {
-                        command: format!("{MODULE_ID}.energy.start"),
-                        args: json!({}),
-                        title: "确认启动 Energy Server？".to_string(),
-                        description: "将调用已发布的 Energy Server 后台任务脚本启动采样服务。"
-                            .to_string(),
-                        confirm_label: "启动".to_string(),
-                        danger: false,
-                    });
+                    state.clear_notice();
+                    *emitted = Some((format!("{MODULE_ID}.energy.start"), json!({})));
                 }
                 if ui
-                    .button("停止 Energy Server")
+                    .button("停止功耗监测")
                     .outline()
                     .small()
                     .disabled(busy)
                     .clicked()
                 {
-                    *requested_confirm = Some(PendingConfirm {
-                        command: format!("{MODULE_ID}.energy.stop"),
-                        args: json!({}),
-                        title: "确认停止 Energy Server？".to_string(),
-                        description: "停止后能耗会话采样将中断。".to_string(),
-                        confirm_label: "停止".to_string(),
-                        danger: true,
-                    });
+                    state.clear_notice();
+                    *emitted = Some((format!("{MODULE_ID}.energy.stop"), json!({})));
                 }
                 if ui
-                    .button("在浏览器中打开控制台")
+                    .button("在浏览器中打开面板")
                     .link()
                     .small()
                     .disabled(busy)
-                    .tooltip("可选：交由主程序打开受信任的回环网页控制台")
+                    .tooltip("在浏览器中打开本机管理网页")
                     .clicked()
                 {
                     match state.validate_browser_url() {
@@ -300,7 +277,7 @@ pub fn draw_overview(
                         }
                         None => {
                             state.set_notice(
-                                "控制台地址不是合法的 http://127.0.0.1:<port>/ 回环地址，已拒绝打开。",
+                                "面板地址格式不正确，仅支持本机地址（http://127.0.0.1:端口/）。",
                                 true,
                             );
                         }
@@ -313,26 +290,21 @@ pub fn draw_overview(
                 ui.text("重启原因").text_sm().muted();
                 ui.text_input(&mut state.restart_reason)
                     .small()
-                    .placeholder("输入计划任务重启原因")
+                    .placeholder("填写重启备注（可选）")
                     .w_fill();
                 if ui
-                    .button("重启计划任务")
+                    .button("重启后台服务")
                     .danger()
                     .small()
                     .disabled(busy)
                     .clicked()
                 {
                     let reason = state.restart_reason.trim().to_string();
-                    *requested_confirm = Some(PendingConfirm {
-                        command: format!("{MODULE_ID}.service.restart"),
-                        args: json!({ "reason": reason }),
-                        title: "确认重启 SmartBird 计划任务？".to_string(),
-                        description: format!(
-                            "将结束并重新运行当前用户的 {CANONICAL_SCHEDULED_TASK_NAME} 计划任务。原因：{reason}"
-                        ),
-                        confirm_label: "确认重启".to_string(),
-                        danger: true,
-                    });
+                    state.clear_notice();
+                    *emitted = Some((
+                        format!("{MODULE_ID}.service.restart"),
+                        json!({ "reason": reason }),
+                    ));
                 }
             });
         });
@@ -340,20 +312,20 @@ pub fn draw_overview(
         // Dependency checks table.
         if !state.checks.is_empty() {
             ui.card().children(|ui| {
-                ui.text("健康与依赖检查").font_bold();
+                ui.text("连接与组件检查").font_bold();
                 draw_checks_list(ui, &state.checks);
             });
         }
 
         // Data sources card.
         ui.card().children(|ui| {
-            ui.text("数据源与端点").font_bold();
-            kv_row(ui, "控制台地址", &state.dashboard_url);
-            kv_row(ui, "状态接口", &state.source_runtime.status);
-            kv_row(ui, "事件接口", &state.source_runtime.events);
-            kv_row(ui, "Energy 状态", &state.source_runtime.energy_status);
-            kv_row(ui, "Energy Server", &state.source_runtime.energy_server);
-            kv_row(ui, "计划任务", &state.source_runtime.scheduled_task_name);
+            ui.text("服务地址与信息").font_bold();
+            kv_row(ui, "面板地址", &state.dashboard_url);
+            kv_row(ui, "状态地址", &state.source_runtime.status);
+            kv_row(ui, "记录地址", &state.source_runtime.events);
+            kv_row(ui, "功耗监测状态", &state.source_runtime.energy_status);
+            kv_row(ui, "功耗监测服务", &state.source_runtime.energy_server);
+            kv_row(ui, "后台任务", &state.source_runtime.scheduled_task_name);
             kv_row(ui, "服务日志", &state.source_runtime.service_log_path);
         });
     });
@@ -364,16 +336,15 @@ pub fn draw_charts(
     state: &mut PageState,
     busy: bool,
     emitted: &mut Option<(String, Value)>,
-    requested_confirm: &mut Option<PendingConfirm>,
 ) {
     ui.scroll().w_fill().h_fill().gap(10).children(|ui| {
         ui.card().children(|ui| {
             ui.flow().w_fill().gap(12).items_center().children(|ui| {
                 ui.text("温度与露点保护曲线").font_bold();
-                ui.badge(format!("{} 个真实采样点", state.history.len()));
+                ui.badge(format!("已记录 {} 条数据", state.history.len()));
                 ui.spacer();
                 if ui
-                    .button("采集新采样")
+                    .button("立即记录")
                     .primary()
                     .small()
                     .disabled(busy)
@@ -389,22 +360,14 @@ pub fn draw_charts(
                     .disabled(busy || state.history.is_empty())
                     .clicked()
                 {
-                    *requested_confirm = Some(PendingConfirm {
-                        command: format!("{MODULE_ID}.history.clear"),
-                        args: json!({}),
-                        title: "确认清空当前采样曲线？".to_string(),
-                        description: "仅清空内存中的历史采样点，不会删除设备数据或修改配置。"
-                            .to_string(),
-                        confirm_label: "清空".to_string(),
-                        danger: true,
-                    });
+                    *emitted = Some((format!("{MODULE_ID}.history.clear"), json!({})));
                 }
             });
 
             if state.history.is_empty() {
-                ui.empty("暂无温度采样数据")
+                ui.empty("暂无温度记录")
                     .icon(IconName::Info)
-                    .description("每次点击“刷新”或“采集新采样”时，将从本机 SmartBird 服务记录真实温度、露点与制冷状态。");
+                    .description("点击“刷新”或“立即记录”后，这里会显示实时温度、露点和制冷曲线。");
             } else {
                 ui.flow().gap(14).items_center().children(|ui| {
                     ui.checkbox(&mut state.show_surface, "表面温度");
@@ -454,7 +417,7 @@ pub fn draw_charts(
                         let avg = surfaces.iter().sum::<f64>() / surfaces.len() as f64;
                         format!("{avg:.1} °C")
                     },
-                    "基于当前已采集样本".to_string(),
+                    "基于已记录数据".to_string(),
                 );
                 metric_card(
                     ui,
@@ -472,7 +435,7 @@ pub fn draw_charts(
                     "制冷开启占比",
                     duty.map(|d| format!("{d:.0}%"))
                         .unwrap_or_else(|| "—".to_string()),
-                    format!("含制冷状态的样本：{}", known_cooling.len()),
+                    format!("已记录条数：{}", known_cooling.len()),
                 );
             });
         }
@@ -489,9 +452,9 @@ pub fn draw_events(
         ui.flow().w_fill().gap(8).items_center().children(|ui| {
             if state.has_events {
                 if state.events_source_ok {
-                    ui.badge("事件源就绪").success();
+                    ui.badge("记录已同步").success();
                 } else {
-                    ui.badge(format!("降级 HTTP {}", state.events_source_code))
+                    ui.badge(format!("连接异常（{}）", state.events_source_code))
                         .warning();
                 }
                 ui.badge(format!(
@@ -500,17 +463,17 @@ pub fn draw_events(
                     state.events_total
                 ));
                 if state.events_truncated {
-                    ui.badge(format!("按上限 {} 截断", state.events_limit))
+                    ui.badge(format!("仅显示最近 {} 条", state.events_limit))
                         .warning();
                 }
             }
             ui.text_input(&mut state.events_filter)
                 .small()
-                .placeholder("按关键字过滤事件")
+                .placeholder("搜索记录")
                 .w(220);
             ui.spacer();
             if ui
-                .button("刷新事件")
+                .button("刷新记录")
                 .primary()
                 .small()
                 .icon(IconName::Refresh)
@@ -526,7 +489,7 @@ pub fn draw_events(
                 "{}\n{}\n{}",
                 state.events_source_uri, state.events_source_message, state.events_next_action
             );
-            ui.alert(detail).title("事件源当前不可用（降级模式）").warning();
+            ui.alert(detail).title("暂时无法获取运行记录").warning();
         }
 
         let needle = state.events_filter.trim().to_ascii_lowercase();
@@ -546,14 +509,14 @@ pub fn draw_events(
 
         if filtered_indices.is_empty() {
             ui.empty(if state.has_events {
-                "没有匹配的事件"
+                "没有匹配的记录"
             } else {
-                "尚未读取事件流"
+                "暂无运行记录"
             })
             .icon(IconName::List)
-            .description("点击“刷新事件”调用 smartbird-thermostat.events.list。")
+            .description("点击“刷新记录”即可获取最新运行记录。")
             .children(|ui| {
-                if ui.button("读取事件").outline().disabled(busy).clicked() {
+                if ui.button("获取记录").outline().disabled(busy).clicked() {
                     *emitted = Some((format!("{MODULE_ID}.events.list"), json!({})));
                 }
             });
@@ -585,7 +548,7 @@ pub fn draw_events(
                 .and_then(|idx| state.events.get(idx))
             {
                 ui.card().children(|ui| {
-                    ui.text("选中事件详情").font_bold();
+                    ui.text("记录详情").font_bold();
                     let mut raw = ev.raw_pretty.clone();
                     ui.text_input(&mut raw)
                         .mono()
@@ -604,7 +567,6 @@ pub fn draw_config(
     state: &mut PageState,
     busy: bool,
     emitted: &mut Option<(String, Value)>,
-    requested_confirm: &mut Option<PendingConfirm>,
 ) {
     ui.scroll().w_fill().h_fill().gap(10).children(|ui| {
         ui.flow().w_fill().gap(8).items_center().children(|ui| {
@@ -628,10 +590,10 @@ pub fn draw_config(
 
         match state.config_section {
             ConfigSection::Facade => {
-                draw_facade_config(ui, state, busy, requested_confirm);
+                draw_facade_config(ui, state, busy, emitted);
             }
             ConfigSection::Runtime => {
-                draw_runtime_config(ui, state, busy, emitted, requested_confirm);
+                draw_runtime_config(ui, state, busy, emitted);
             }
         }
     });
@@ -641,15 +603,15 @@ fn draw_facade_config(
     ui: &mut Ui<'_>,
     state: &mut PageState,
     busy: bool,
-    requested_confirm: &mut Option<PendingConfirm>,
+    emitted: &mut Option<(String, Value)>,
 ) {
     ui.card().children(|ui| {
         ui.row().w_fill().gap(8).items_center().children(|ui| {
-            ui.text("SmartBird 门面策略").font_bold();
-            ui.badge("baseUrl / 计划任务为固定只读项").primary();
+            ui.text("连接与基本设置").font_bold();
+            ui.badge("面板地址随服务端口自动更新").primary();
             ui.spacer();
             if ui
-                .button("保存门面策略")
+                .button("保存设置")
                 .primary()
                 .small()
                 .disabled(busy)
@@ -658,25 +620,7 @@ fn draw_facade_config(
                 match state.build_facade_save_args() {
                     Ok(args) => {
                         state.clear_notice();
-                        let desc = format!(
-                            "目标温度：{} °C · 轮询周期：{} 秒 · 事件上限：{} 条 · 告警通知：{}",
-                            state.facade_draft.target_temperature_c,
-                            state.facade_draft.poll_interval_seconds,
-                            state.facade_draft.event_limit,
-                            if state.facade_draft.notify_on_alarm {
-                                "开启"
-                            } else {
-                                "关闭"
-                            }
-                        );
-                        *requested_confirm = Some(PendingConfirm {
-                            command: format!("{MODULE_ID}.config.save"),
-                            args,
-                            title: "确认保存门面策略？".to_string(),
-                            description: desc,
-                            confirm_label: "保存".to_string(),
-                            danger: false,
-                        });
+                        *emitted = Some((format!("{MODULE_ID}.config.save"), args));
                     }
                     Err(msg) => state.set_notice(msg, true),
                 }
@@ -685,10 +629,10 @@ fn draw_facade_config(
 
         let d = &mut state.facade_draft;
         ui.grid_cols(2).gap(10).children(|ui| {
-            ui.field("Base URL（固定只读）").children(|ui| {
+            ui.field("面板地址（自动生成）").children(|ui| {
                 ui.text_input(&mut d.base_url).mono().small().read_only();
             });
-            ui.field("计划任务名（固定只读）").children(|ui| {
+            ui.field("系统任务名称（固定）").children(|ui| {
                 ui.text_input(&mut d.scheduled_task_name)
                     .mono()
                     .small()
@@ -699,12 +643,12 @@ fn draw_facade_config(
                     state.facade_dirty = true;
                 }
             });
-            ui.field("事件路径").children(|ui| {
+            ui.field("记录路径").children(|ui| {
                 if ui.text_input(&mut d.events_path).mono().small().changed() {
                     state.facade_dirty = true;
                 }
             });
-            ui.field("Energy Server 基础 URL（仅回环 HTTP）")
+            ui.field("功耗监测服务地址（本机）")
                 .children(|ui| {
                     if ui
                         .text_input(&mut d.energy_server_base_url)
@@ -715,7 +659,7 @@ fn draw_facade_config(
                         state.facade_dirty = true;
                     }
                 });
-            ui.field("Energy 状态路径").children(|ui| {
+            ui.field("功耗状态路径").children(|ui| {
                 if ui
                     .text_input(&mut d.energy_status_path)
                     .mono()
@@ -730,7 +674,7 @@ fn draw_facade_config(
                     state.facade_dirty = true;
                 }
             });
-            ui.field("原始服务日志路径（留空自动解析）")
+            ui.field("服务日志路径（留空自动查找）")
                 .children(|ui| {
                     if ui
                         .text_input(&mut d.service_log_path)
@@ -753,7 +697,7 @@ fn draw_facade_config(
                     state.facade_dirty = true;
                 }
             });
-            ui.field("轮询周期 (秒, 5–3600)").children(|ui| {
+            ui.field("刷新间隔（秒，5–3600）").children(|ui| {
                 if ui
                     .text_input(&mut d.poll_interval_seconds)
                     .small()
@@ -762,7 +706,7 @@ fn draw_facade_config(
                     state.facade_dirty = true;
                 }
             });
-            ui.field("事件上限 (1–500)").children(|ui| {
+            ui.field("最多保留记录数（1–500）").children(|ui| {
                 if ui.text_input(&mut d.event_limit).small().changed() {
                     state.facade_dirty = true;
                 }
@@ -780,14 +724,13 @@ fn draw_runtime_config(
     state: &mut PageState,
     busy: bool,
     emitted: &mut Option<(String, Value)>,
-    requested_confirm: &mut Option<PendingConfirm>,
 ) {
     ui.card().children(|ui| {
         ui.flow().w_fill().gap(8).items_center().children(|ui| {
-            ui.text("运行时环境设置").font_bold();
+            ui.text("温控与运行设置").font_bold();
             ui.spacer();
             if ui
-                .button("测试环境")
+                .button("测试连接")
                 .outline()
                 .small()
                 .disabled(busy)
@@ -806,23 +749,13 @@ fn draw_runtime_config(
                 .outline()
                 .small()
                 .disabled(busy)
-                .tooltip("仅写入配置文件，不重启正在运行的温控任务")
+                .tooltip("仅保存设置，不重启正在运行的后台服务")
                 .clicked()
             {
                 match state.build_runtime_save_args() {
                     Ok(args) => {
                         state.clear_notice();
-                        let secret_note = state.secret_change_summary();
-                        *requested_confirm = Some(PendingConfirm {
-                            command: format!("{MODULE_ID}.settings.save"),
-                            args,
-                            title: "确认仅保存运行时配置？".to_string(),
-                            description: format!(
-                                "将原子更新 settings.json 与 notification_config.json（不重启服务）。密钥变更：{secret_note}。"
-                            ),
-                            confirm_label: "确认保存".to_string(),
-                            danger: false,
-                        });
+                        *emitted = Some((format!("{MODULE_ID}.settings.save"), args));
                     }
                     Err(msg) => state.set_notice(msg, true),
                 }
@@ -837,17 +770,7 @@ fn draw_runtime_config(
                 match state.build_runtime_save_args() {
                     Ok(args) => {
                         state.clear_notice();
-                        let secret_note = state.secret_change_summary();
-                        *requested_confirm = Some(PendingConfirm {
-                            command: format!("{MODULE_ID}.settings.apply"),
-                            args,
-                            title: "确认保存并重启温控服务？".to_string(),
-                            description: format!(
-                                "将写入配置并重启 SmartBirdThermostat；按开关状态启停 Energy Server。密钥变更：{secret_note}。"
-                            ),
-                            confirm_label: "保存并重启".to_string(),
-                            danger: true,
-                        });
+                        *emitted = Some((format!("{MODULE_ID}.settings.apply"), args));
                     }
                     Err(msg) => state.set_notice(msg, true),
                 }
@@ -874,12 +797,12 @@ fn draw_runtime_config(
         ui.text("服务与设备").font_bold();
         let d = &mut state.runtime_draft;
         ui.grid_cols(4).gap(8).children(|ui| {
-            labeled_input(ui, "控制台监听地址", &mut d.service_host, &mut state.runtime_dirty, false);
-            labeled_input(ui, "控制台端口", &mut d.service_port, &mut state.runtime_dirty, false);
-            labeled_input(ui, "SmartBird TCP 地址", &mut d.smart_bird_host, &mut state.runtime_dirty, false);
-            labeled_input(ui, "SmartBird TCP 端口", &mut d.smart_bird_port, &mut state.runtime_dirty, false);
+            labeled_input(ui, "面板访问地址", &mut d.service_host, &mut state.runtime_dirty, false);
+            labeled_input(ui, "面板端口", &mut d.service_port, &mut state.runtime_dirty, false);
+            labeled_input(ui, "设备通信地址", &mut d.smart_bird_host, &mut state.runtime_dirty, false);
+            labeled_input(ui, "设备通信端口", &mut d.smart_bird_port, &mut state.runtime_dirty, false);
         });
-        ui.field("ADB serial 列表（逗号分隔）").children(|ui| {
+        ui.field("ADB 设备编号（多个用逗号隔开）").children(|ui| {
             if ui
                 .text_input(&mut d.adb_serials)
                 .small()
@@ -897,7 +820,7 @@ fn draw_runtime_config(
         ui.text("温控策略").font_bold();
         let d = &mut state.runtime_draft;
         ui.grid_cols(4).gap(8).children(|ui| {
-            labeled_input(ui, "循环周期（秒）", &mut d.loop_sec, &mut state.runtime_dirty, false);
+            labeled_input(ui, "检测间隔（秒）", &mut d.loop_sec, &mut state.runtime_dirty, false);
             labeled_input(ui, "最短开启（秒）", &mut d.min_on_sec, &mut state.runtime_dirty, false);
             labeled_input(ui, "最短关闭（秒）", &mut d.min_off_sec, &mut state.runtime_dirty, false);
             labeled_input(ui, "露点余量（°C）", &mut d.margin_c, &mut state.runtime_dirty, false);
@@ -926,7 +849,7 @@ fn draw_runtime_config(
         };
         ui.row().w_fill().gap(10).items_end().children(|ui| {
             ui.column().w_fill().children(|ui| {
-                ui.field("高德 API Key（保存在本机受限密钥库，不写入配置文件）")
+                ui.field("高德地图密钥（已保存在本机安全存储中）")
                     .children(|ui| {
                         ui.text_input(&mut state.amap_key_input)
                             .password()
@@ -941,17 +864,17 @@ fn draw_runtime_config(
 
     // Section 4: Energy Server & USB Meter.
     ui.card().children(|ui| {
-        ui.text("Energy Server 与 USB Meter").font_bold();
+        ui.text("功耗监测与 USB 功率计").font_bold();
         if ui
             .checkbox(
                 &mut state.runtime_draft.energy_server_enabled,
-                "随 SmartBird 注册并启动 Energy Server",
+                "随温控服务一起启动功耗监测",
             )
             .changed()
         {
             state.runtime_dirty = true;
         }
-        ui.text("启用本机任务时，URL 必须使用 http://127.0.0.1:<port>/。")
+        ui.text("开启后，服务地址请使用本机地址（http://127.0.0.1:端口/）。")
             .text_sm()
             .muted();
         let mut backend: &'static str = match state.runtime_draft.energy_backend.as_str() {
@@ -968,8 +891,8 @@ fn draw_runtime_config(
         let draft = &mut state.runtime_draft;
         let dirty = &mut state.runtime_dirty;
         ui.grid_cols(4).gap(8).children(|ui| {
-            labeled_input(ui, "Energy Server URL", &mut draft.energy_server_url, dirty, true);
-            ui.field("后端").children(|ui| {
+            labeled_input(ui, "功耗监测地址", &mut draft.energy_server_url, dirty, true);
+            ui.field("连接方式").children(|ui| {
                 if ui.select(&mut backend, ENERGY_BACKENDS).small().w_fill().changed() {
                     *dirty = true;
                 }
@@ -984,14 +907,14 @@ fn draw_runtime_config(
                     *dirty = true;
                 }
             });
-            labeled_input(ui, "USB Meter selector", &mut draft.usb_meter_selector, dirty, true);
+            labeled_input(ui, "功率计筛选条件", &mut draft.usb_meter_selector, dirty, true);
         });
         draft.energy_backend = backend.to_string();
         draft.usb_meter_selector_mode = selector_mode.to_string();
         if ui
             .checkbox(
                 &mut draft.energy_allow_unsafe_control,
-                "允许 Energy Server 执行创建、开始、暂停和停止会话操作",
+                "允许功耗监测服务自动控制记录开关",
             )
             .changed()
         {
@@ -1028,7 +951,7 @@ fn draw_runtime_config(
                 &mut state.runtime_dirty,
                 false,
             );
-            ui.field("SMTP 密码（不写入 notification_config.json）")
+            ui.field("邮箱授权码 / 密码（已保存在本机安全存储中）")
                 .children(|ui| {
                     ui.text_input(&mut state.smtp_password_input)
                         .password()
@@ -1071,7 +994,7 @@ pub fn draw_logs(
             ui.tabs(&mut state.log_view_mode, LOG_MODES).line();
             ui.text_input(&mut state.log_filter)
                 .small()
-                .placeholder("过滤日志行")
+                .placeholder("搜索日志")
                 .w(200);
             ui.spacer();
             if ui
@@ -1085,7 +1008,7 @@ pub fn draw_logs(
                 *emitted = Some((format!("{MODULE_ID}.logs.summary"), json!({})));
             }
             if ui
-                .button("硬件诊断")
+                .button("设备检查")
                 .outline()
                 .small()
                 .disabled(busy)
@@ -1094,7 +1017,7 @@ pub fn draw_logs(
                 *emitted = Some((format!("{MODULE_ID}.hardware.diagnostics"), json!({})));
             }
             if ui
-                .button("门面自检")
+                .button("一键自检")
                 .primary()
                 .small()
                 .disabled(busy)
@@ -1106,20 +1029,20 @@ pub fn draw_logs(
 
         ui.card().children(|ui| {
             ui.row().w_fill().gap(8).items_center().children(|ui| {
-                ui.text("日志文件摘要").font_bold();
+                ui.text("日志文件").font_bold();
                 if state.logs.state == "ready" {
                     ui.badge("就绪").success();
                 } else if !state.logs.state.is_empty() {
                     ui.badge("暂无日志").warning();
                 }
-                ui.text(format!("{} 个模块日志", state.logs.file_count))
+                ui.text(format!("{} 个日志文件", state.logs.file_count))
                     .text_sm()
                     .muted();
             });
             kv_row(ui, "日志目录", &state.logs.log_directory);
             kv_row(
                 ui,
-                "原始服务日志",
+                "后台服务日志",
                 &format!(
                     "{} ({}{})",
                     state.logs.service_log_path,
@@ -1171,8 +1094,8 @@ pub fn draw_logs(
                     .join("\n")
             };
             ui.text(match state.log_view_mode {
-                LogViewMode::Service => "原始服务日志尾部（最多 40 行，已脱敏）",
-                LogViewMode::Module => "模块日志尾部（最多 40 行，已脱敏）",
+                LogViewMode::Service => "最近后台服务日志（最多 40 条）",
+                LogViewMode::Module => "最近程序日志（最多 40 条）",
             })
             .font_bold();
             if filtered.trim().is_empty() {
@@ -1192,11 +1115,11 @@ pub fn draw_logs(
         if !state.diagnostics.is_empty() {
             ui.card().children(|ui| {
                 ui.row().w_fill().gap(8).items_center().children(|ui| {
-                    ui.text("硬件依赖诊断").font_bold();
+                    ui.text("设备与组件检查").font_bold();
                     if state.diagnostics_state == "ready" {
-                        ui.badge("全部可达").success();
+                        ui.badge("全部正常").success();
                     } else {
-                        ui.badge("降级").warning();
+                        ui.badge("部分异常").warning();
                     }
                 });
                 draw_checks_list(ui, &state.diagnostics);
@@ -1205,7 +1128,7 @@ pub fn draw_logs(
 
         if let Some(ref st) = state.self_test {
             ui.card().children(|ui| {
-                ui.text("门面自检报告").font_bold();
+                ui.text("自检结果").font_bold();
                 let mut text = serde_json::to_string_pretty(st).unwrap_or_else(|_| st.to_string());
                 ui.text_input(&mut text)
                     .mono()
@@ -1226,7 +1149,7 @@ fn draw_saved_schedules_card(ui: &mut Ui<'_>, state: &mut PageState, busy: bool)
     );
     let loop_value = format!("{} 秒", state.runtime_draft.loop_sec);
     let loop_sub = format!(
-        "界面轮询 {} 秒 · 最短开/关 {}/{} 秒",
+        "界面刷新 {} 秒 · 最短开/关 {}/{} 秒",
         state.facade_draft.poll_interval_seconds,
         state.runtime_draft.min_on_sec,
         state.runtime_draft.min_off_sec
@@ -1247,7 +1170,7 @@ fn draw_saved_schedules_card(ui: &mut Ui<'_>, state: &mut PageState, busy: bool)
         state.runtime_draft.notification_monitor_sec
     );
     let summary_line = format!(
-        "备用环境 {} °C / {}% · Energy Server：{} · 高德密钥：{} · 邮件密码：{}",
+        "备用环境 {} °C / {}% · 功耗监测：{} · 高德密钥：{} · 邮件密码：{}",
         state.runtime_draft.default_ambient_c,
         state.runtime_draft.default_rh,
         if state.runtime_draft.energy_server_enabled {
@@ -1327,25 +1250,25 @@ fn draw_runtime_readiness_card(ui: &mut Ui<'_>, state: &PageState) {
                 ui,
                 "SmartBird 目录",
                 status_text(rt.smart_bird_ready).to_string(),
-                "随发行目录自动识别".to_string(),
+                "自动识别".to_string(),
             );
             metric_card(
                 ui,
                 "Python 环境",
                 status_text(rt.python_ready).to_string(),
-                "随发行目录内置".to_string(),
+                "程序自带".to_string(),
             );
             metric_card(
                 ui,
                 "任务脚本",
                 status_text(rt.scripts_ready).to_string(),
-                "按需由用户确认后启动".to_string(),
+                "手动启动时运行".to_string(),
             );
             metric_card(
                 ui,
                 "ADB 工具",
                 adb_label.to_string(),
-                "可在环境设置中调整".to_string(),
+                "可在参数设置中修改".to_string(),
             );
         });
         if !rt.smart_bird_path.is_empty() {
@@ -1357,7 +1280,7 @@ fn draw_runtime_readiness_card(ui: &mut Ui<'_>, state: &PageState) {
         if !rt.adb_path.is_empty() {
             kv_row(ui, "ADB 路径", &rt.adb_path);
         }
-        ui.text("所有配置均保存在当前用户目录，日常查看和保存无需管理员权限。")
+        ui.text("所有设置均保存在本机，随时可查看和修改。")
             .text_sm()
             .muted();
     });

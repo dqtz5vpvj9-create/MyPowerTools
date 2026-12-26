@@ -255,7 +255,7 @@ pub fn show(
         } else {
             ui.empty("暂无活动记录")
                 .icon(IconName::History)
-                .description("命令执行、模块状态变化与系统事件会记录在这里。")
+                .description("工具操作、状态变化和系统事件都会记录在这里。")
                 .children(|ui| {
                     if ui
                         .button("刷新")

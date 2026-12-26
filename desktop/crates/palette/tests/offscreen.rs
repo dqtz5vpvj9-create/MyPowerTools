@@ -744,21 +744,21 @@ fn palette_detail_action_driven_validation_confirm_and_invalidation() {
 
     // Invalid integer blocks parameter check and keeps Execute disabled.
     set_input_value(&mut ctx, &mut target, &mut page, &snap, Role::TextInput, "保留天数", "bad");
-    click_control(&mut ctx, &mut target, &mut page, &snap, Role::Button, "校验参数");
+    click_control(&mut ctx, &mut target, &mut page, &snap, Role::Button, "检查参数");
     let (_, dry_chk) =
-        find_node(&ctx, Role::CheckBox, "我已核对上方预演参数预览").expect("dry-run checkbox");
+        find_node(&ctx, Role::CheckBox, "我已核对上方参数信息").expect("dry-run checkbox");
     assert!(dry_chk.is_disabled());
 
     // Restore valid integer, pass dry-run, confirm danger/elevation.
     set_input_value(&mut ctx, &mut target, &mut page, &snap, Role::TextInput, "保留天数", "14");
-    click_control(&mut ctx, &mut target, &mut page, &snap, Role::Button, "校验参数");
+    click_control(&mut ctx, &mut target, &mut page, &snap, Role::Button, "检查参数");
     click_control(
         &mut ctx,
         &mut target,
         &mut page,
         &snap,
         Role::CheckBox,
-        "我已知晓风险并确认执行此命令",
+        "我已知晓风险，确认执行",
     );
     let (_, exec_btn) = find_node(&ctx, Role::Button, "确认执行").expect("exec button exists");
     assert!(!exec_btn.is_disabled());
@@ -786,14 +786,14 @@ fn palette_detail_action_driven_validation_confirm_and_invalidation() {
         "审批令牌",
         "sec-42",
     );
-    click_control(&mut ctx, &mut target, &mut page, &snap, Role::Button, "校验参数");
+    click_control(&mut ctx, &mut target, &mut page, &snap, Role::Button, "检查参数");
     click_control(
         &mut ctx,
         &mut target,
         &mut page,
         &snap,
         Role::CheckBox,
-        "我已知晓风险并确认执行此命令",
+        "我已知晓风险，确认执行",
     );
     let emitted = click_control(&mut ctx, &mut target, &mut page, &snap, Role::Button, "确认执行")
         .expect("should emit command after validated confirmation");

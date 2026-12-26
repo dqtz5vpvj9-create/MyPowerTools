@@ -1238,10 +1238,12 @@ async fn execute_first_contact_pairing_preferences_and_hooks_end_to_end() {
     )
     .unwrap();
 
-    // Cold offline inspect & code export do not bind listeners.
+    // Initialization auto-starts receive when not explicitly disabled by preference.
     let inspect_a = execute(dir_a.path(), "file-transfer.inspect", json!({})).await.unwrap();
-    assert_eq!(inspect_a["tailnetListener"], false);
-    assert_eq!(inspect_a["receiving"], false);
+    assert_eq!(inspect_a["tailnetListener"], true);
+    assert_eq!(inspect_a["receiving"], true);
+    let stopped_a = execute(dir_a.path(), "file-transfer.receive.stop", json!({})).await.unwrap();
+    assert_eq!(stopped_a["receiving"], false);
     let id_a = inspect_a["localDeviceId"].as_str().unwrap().to_string();
     assert!(!id_a.is_empty());
 

@@ -53,6 +53,9 @@ pub struct PageState {
     pub last_notice: Option<String>,
     pub consecutive_failures: u32,
     pub backoff_seconds: u64,
+    pub source_log_title: Option<String>,
+    pub source_log_lines: Vec<String>,
+    pub unit_state_text: Option<String>,
 }
 
 impl PageState {
@@ -83,7 +86,7 @@ impl PageState {
                 self.quota_loading = true;
                 self.quota_cancelled = false;
                 self.last_error = None;
-                self.last_notice = Some("正在读取本机配额（只读，不上报发布器）…".to_string());
+                self.last_notice = Some("正在读取本机配额…".to_string());
                 Some(("xbrd.quota.read".to_string(), json!({ "scope": "all" })))
             }
             PageAction::CancelQuotaRead => {
@@ -125,16 +128,16 @@ impl PageState {
 
         root_children.push(PageNode::Heading("XBRD 来源与配额".to_string()));
         root_children.push(PageNode::Text {
-            content: "查看上报状态、按需只读本机配额，并管理本机服务和发布来源。".to_string(),
+            content: "查看面板同步状态、读取本机配额，并管理本机后台服务与数据来源。".to_string(),
             muted: true,
         });
 
         let mut toolbar = vec![
-            emit_btn("toolbar.snapshot", "刷新快照", "xbrd.snapshot", json!({})),
-            emit_btn("toolbar.health", "检查健康", "xbrd.health", json!({})),
+            emit_btn("toolbar.snapshot", "刷新状态", "xbrd.snapshot", json!({})),
+            emit_btn("toolbar.health", "检查连接", "xbrd.health", json!({})),
             emit_btn(
                 "toolbar.reload",
-                "重读来源清单",
+                "刷新来源列表",
                 "xbrd.sources.reload",
                 json!({}),
             ),
@@ -175,14 +178,14 @@ impl PageState {
             let mut banner = Vec::new();
             if let Some(err) = &self.last_error {
                 banner.push(PageNode::Text {
-                    content: format!("错误（已脱敏）：{}", redact_ui_text(err)),
+                    content: format!("错误：{}", redact_ui_text(err)),
                     muted: false,
                 });
             }
             if self.consecutive_failures > 0 {
                 banner.push(PageNode::Text {
                     content: format!(
-                        "退避等待：连续失败 {} 次 · 下次重试间隔 {}s",
+                        "暂时连接失败：已重试 {} 次 · {} 秒后自动重试",
                         self.consecutive_failures, self.backoff_seconds
                     ),
                     muted: false,
@@ -190,7 +193,7 @@ impl PageState {
             }
             if self.quota_cancelled {
                 banner.push(PageNode::Text {
-                    content: "本机配额读取已取消（保留已有显示，未修改任何服务状态）。".to_string(),
+                    content: "已取消读取本机配额。".to_string(),
                     muted: true,
                 });
             } else if let Some(notice) = &self.last_notice {
@@ -223,7 +226,7 @@ impl PageState {
         root_children.push(PageNode::Text {
             content: if health_ok {
                 format!(
-                    "发布器：在线 · 来源 {} · 过期 {} · 异常 {}",
+                    "面板服务：已连接 · 来源 {} · 过期 {} · 异常 {}",
                     health
                         .get("source_count")
                         .and_then(Value::as_u64)
@@ -243,16 +246,16 @@ impl PageState {
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .unwrap_or("尚未探测");
-                format!("发布器：不可达（{}）", redact_ui_text(err))
+                    .unwrap_or("等待连接");
+                format!("面板服务：未连接（{}）", redact_ui_text(err))
             },
             muted: false,
         });
         if !health_ok && (configured_url.is_some() || has_units) {
             let hint = if configured_url.is_some() {
-                "暂未连上发布器，下方本机服务状态仍可查看与操作；可点击「刷新快照」重试，或点击「打开面板」访问已配置地址。"
+                "暂未连上面板服务，下方本机服务仍可正常查看和操作；可点击「刷新状态」重试，或点击「打开面板」访问已配置地址。"
             } else {
-                "暂未连上发布器，下方本机服务状态仍可查看与操作；可点击「刷新快照」重试。"
+                "暂未连上面板服务，下方本机服务仍可正常查看和操作；可点击「刷新状态」重试。"
             };
             root_children.push(PageNode::Text {
                 content: hint.to_string(),
@@ -276,7 +279,7 @@ impl PageState {
         let has_control_plane = sources.iter().any(|s| s.get("capabilities").is_some());
         if !sources.is_empty() && !has_control_plane {
             root_children.push(PageNode::Text {
-                content: "旧发布器：未声明 capabilities 控制面，行内只保留本地动作。".to_string(),
+                content: "当前面板服务为旧版本，仅支持基础查看和本机操作。".to_string(),
                 muted: true,
             });
         }
@@ -292,11 +295,11 @@ impl PageState {
                     .filter(|s| !s.is_empty());
                 match err {
                     Some(msg) => format!(
-                        "远端来源清单暂不可用（{}），可先操作下方本机服务，或点击「刷新快照」/「重读来源清单」重试。",
+                        "暂时无法获取来源列表（{}），可先操作下方本机服务，或点击「刷新状态」重试。",
                         redact_ui_text(msg)
                     ),
                     None => {
-                        "远端来源清单暂不可用，可先操作下方本机服务，或点击「刷新快照」/「重读来源清单」重试。"
+                        "暂时无法获取来源列表，可先操作下方本机服务，或点击「刷新状态」重试。"
                             .to_string()
                     }
                 }
@@ -318,15 +321,15 @@ impl PageState {
         root_children.push(PageNode::Separator);
 
         // Local Service Units
-        root_children.push(PageNode::Heading("本机 Service Units".to_string()));
+        root_children.push(PageNode::Heading("本机后台服务".to_string()));
         let units = snapshot.get("units").unwrap_or(&Value::Null);
         for (unit_id, source_id, title) in [
-            (MEM_UNIT_ID, MEM_SOURCE_ID, "XBRD 内存来源服务"),
+            (MEM_UNIT_ID, MEM_SOURCE_ID, "XBRD 内存监控服务"),
             (CODEX_UNIT_ID, CODEX_SOURCE_ID, "XBRD Codex 配额服务"),
         ] {
             let hb = units.get(unit_id).unwrap_or(&Value::Null);
             let status = hb.get("status").and_then(Value::as_str).unwrap_or("未知");
-            let control = hb.get("control").and_then(Value::as_str).unwrap_or("—");
+            let status_label = friendly_status_label(status);
             let interval = hb
                 .get("intervalSeconds")
                 .and_then(Value::as_u64)
@@ -352,7 +355,7 @@ impl PageState {
                 flags.push("已过期");
             }
             if pending {
-                flags.push("触发待处理");
+                flags.push("等待同步");
             }
             let suffix = if flags.is_empty() {
                 String::new()
@@ -360,7 +363,7 @@ impl PageState {
                 format!(" · {}", flags.join(" · "))
             };
             let retry_info = if failures > 0 {
-                format!(" · 失败 {failures} 次 · 退避 {backoff_s}s")
+                format!(" · 失败 {failures} 次 · {backoff_s} 秒后重试")
             } else {
                 String::new()
             };
@@ -368,7 +371,7 @@ impl PageState {
             let mut card_children = vec![
                 PageNode::Text {
                     content: format!(
-                        "{title} ({unit_id}) · status={status} · control={control} · interval={interval}s · rev={rev}{suffix}{retry_info}"
+                        "{title} · 状态：{status_label} · 每 {interval} 秒更新 · 数据版本：{rev}{suffix}{retry_info}"
                     ),
                     muted: false,
                 },
@@ -377,13 +380,13 @@ impl PageState {
                     children: vec![
                         emit_btn(
                             &format!("unit.{unit_id}.publish"),
-                            "立即发布",
+                            "立即同步",
                             "xbrd.unit.publish-now",
                             json!({ "sourceId": source_id }),
                         ),
                         emit_btn(
                             &format!("unit.{unit_id}.state"),
-                            "状态",
+                            "查看详情",
                             "xbrd.unit.state",
                             json!({ "unit": unit_id }),
                         ),
@@ -405,15 +408,65 @@ impl PageState {
             });
         }
 
+        // Source log output viewer (from `xbrd.source.log`)
+        if let Some(title) = &self.source_log_title {
+            root_children.push(PageNode::Separator);
+            let mut log_children = vec![PageNode::Heading(format!("来源日志：{title}"))];
+            if self.source_log_lines.is_empty() {
+                log_children.push(PageNode::Text {
+                    content: "（无日志输出）".to_string(),
+                    muted: true,
+                });
+            } else {
+                for line in self.source_log_lines.iter().take(40) {
+                    log_children.push(PageNode::Text {
+                        content: redact_ui_text(line),
+                        muted: false,
+                    });
+                }
+            }
+            root_children.push(PageNode::Column {
+                fill_width: true,
+                gap: 4,
+                padding: 10,
+                bordered: true,
+                children: log_children,
+            });
+        }
+
+        // Unit runtime state output (from `xbrd.unit.state`)
+        if let Some(unit_state) = &self.unit_state_text {
+            root_children.push(PageNode::Separator);
+            root_children.push(PageNode::Column {
+                fill_width: true,
+                gap: 6,
+                padding: 10,
+                bordered: true,
+                children: vec![
+                    PageNode::Heading("服务运行详情".to_string()),
+                    PageNode::Text {
+                        content: redact_ui_text(unit_state),
+                        muted: false,
+                    },
+                ],
+            });
+        }
+
+        // UI Quota Worker card (scheduled task status, logs, and local actions)
+        if let Some(ui_quota) = snapshot.get("uiQuotaWorker").filter(|v| v.is_object()) {
+            root_children.push(PageNode::Separator);
+            root_children.push(build_ui_quota_worker_section(ui_quota));
+        }
+
         // Panel preview (status / weather / plan — quota intentionally omitted)
         if let Some(panel) = snapshot.get("panel").filter(|v| v.is_object()) {
             root_children.push(PageNode::Separator);
-            root_children.push(PageNode::Heading("面板数据预览（原始 JSON 诊断）".to_string()));
+            root_children.push(PageNode::Heading("面板内容预览".to_string()));
             if panel.get("ok").and_then(Value::as_bool) == Some(true) {
                 for (title, key) in [
-                    ("状态 (status)", "statusFields"),
-                    ("天气 (weather)", "weatherFields"),
-                    ("计划 (plan)", "planFields"),
+                    ("状态", "statusFields"),
+                    ("天气", "weatherFields"),
+                    ("计划", "planFields"),
                 ] {
                     if let Some(fields) = panel.get(key).and_then(Value::as_array)
                         && !fields.is_empty()
@@ -423,7 +476,7 @@ impl PageState {
                             .filter_map(|f| {
                                 let k = f.get("label").and_then(Value::as_str)?;
                                 let v = f.get("value").and_then(Value::as_str)?;
-                                Some(format!("{k}={v}"))
+                                Some(format!("{k}：{v}"))
                             })
                             .collect::<Vec<_>>()
                             .join(" · ");
@@ -449,9 +502,9 @@ impl PageState {
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .unwrap_or("暂无法获取面板预览，可点击「刷新快照」重试");
+                    .unwrap_or("暂无法获取面板内容，可点击「刷新状态」重试");
                 root_children.push(PageNode::Text {
-                    content: format!("面板预览不可用：{}", redact_ui_text(err)),
+                    content: format!("面板内容暂不可用：{}", redact_ui_text(err)),
                     muted: false,
                 });
             }
@@ -460,33 +513,35 @@ impl PageState {
         // Non-secret settings diagnostics
         if let Some(settings) = snapshot.get("settings").filter(|v| v.is_object()) {
             root_children.push(PageNode::Separator);
-            root_children.push(PageNode::Heading("设置诊断（不含密钥）".to_string()));
+            root_children.push(PageNode::Heading("当前连接设置".to_string()));
             let pub_url = settings
                 .get("publisherUrl")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or("—");
+            let mem_on = settings
+                .get("enableMemSource")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let codex_on = settings
+                .get("enableCodexSource")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
             root_children.push(PageNode::Text {
                 content: format!(
-                    "publisherUrl={} · timeout={}ms · mem={}({})s · codex={}({})s",
+                    "服务地址：{} · 超时：{} 毫秒 · 内存监控：{}（每 {} 秒）· Codex 配额：{}（每 {} 秒）",
                     redact_ui_text(pub_url),
                     settings
                         .get("connectionTimeoutMs")
                         .and_then(Value::as_u64)
                         .unwrap_or(0),
-                    settings
-                        .get("enableMemSource")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(true),
+                    if mem_on { "已开启" } else { "已关闭" },
                     settings
                         .get("memIntervalSeconds")
                         .and_then(Value::as_u64)
                         .unwrap_or(300),
-                    settings
-                        .get("enableCodexSource")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(true),
+                    if codex_on { "已开启" } else { "已关闭" },
                     settings
                         .get("codexIntervalSeconds")
                         .and_then(Value::as_u64)
@@ -514,8 +569,17 @@ impl PageState {
                     muted: false,
                 });
             }
+            let token_status = if settings
+                .get("routerTokenConfigured")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                "已配置"
+            } else {
+                "未配置"
+            };
             root_children.push(PageNode::Text {
-                content: "声明密钥：routerToken（仅存密钥库，不在页面读取或显示）".to_string(),
+                content: format!("连接密钥：{token_status}（已保存在本机安全存储中）"),
                 muted: true,
             });
         }
@@ -558,11 +622,11 @@ impl PageState {
         let is_owned = matches!(source_id, MEM_SOURCE_ID | CODEX_SOURCE_ID);
 
         let ttl_label = if ttl_s <= 0 {
-            "未声明 TTL".to_string()
+            "无过期限制".to_string()
         } else if ttl_s - age_s > 0 {
-            format!("剩余 {}s", ttl_s - age_s)
+            format!("剩余 {} 秒", ttl_s - age_s)
         } else {
-            format!("已过期 {}s", age_s - ttl_s)
+            format!("已过期 {} 秒", age_s - ttl_s)
         };
         let state_suffix = match (enabled, expired) {
             (false, true) => " · 已停用 · 已过期",
@@ -573,7 +637,8 @@ impl PageState {
 
         let mut children = vec![PageNode::Text {
             content: format!(
-                "{source_id} ({kind}) · {status}{state_suffix} · {ttl_label} · {}",
+                "{source_id} ({kind}) · {}{state_suffix} · {ttl_label} · {}",
+                friendly_status_label(status),
                 owner_label(source_id)
             ),
             muted: false,
@@ -639,7 +704,7 @@ impl PageState {
         if is_owned {
             actions.push(emit_btn(
                 &format!("source.{source_id}.publish"),
-                "立即发布",
+                "立即同步",
                 "xbrd.unit.publish-now",
                 json!({ "sourceId": source_id }),
             ));
@@ -648,9 +713,9 @@ impl PageState {
         actions.push(PageNode::Button {
             id: format!("source.{source_id}.detail"),
             label: if detail_open {
-                "收起快照".to_string()
+                "收起详情".to_string()
             } else {
-                "查看快照".to_string()
+                "查看详情".to_string()
             },
             action: PageAction::ToggleSourceDetail(source_id.to_string()),
         });
@@ -675,12 +740,12 @@ impl PageState {
                 })
                 .unwrap_or_default();
             children.push(PageNode::Text {
-                content: format!("revision: {rev}"),
+                content: format!("数据版本：{rev}"),
                 muted: true,
             });
             children.push(PageNode::Text {
                 content: format!(
-                    "changed_fields: {}",
+                    "最近更新项：{}",
                     if changed.is_empty() { "—" } else { &changed }
                 ),
                 muted: true,
@@ -695,7 +760,7 @@ impl PageState {
                     .and_then(Value::as_str)
                     .unwrap_or("—");
                 children.push(PageNode::Text {
-                    content: format!("producer: {addr} · {ua}"),
+                    content: format!("上报来源：{addr} · {ua}"),
                     muted: true,
                 });
             }
@@ -713,10 +778,9 @@ impl PageState {
 
 fn build_local_quota_section(snapshot: &Value, loading: bool) -> PageNode {
     let mut children = vec![
-        PageNode::Heading("本机配额（只读 · 按需触发）".to_string()),
+        PageNode::Heading("本机配额".to_string()),
         PageNode::Text {
-            content: "点击「读取本机配额」后执行一次本地只读采样，不写发布器、不改服务状态。"
-                .to_string(),
+            content: "点击「读取本机配额」即可查看当前本机的内存与 Codex 剩余配额。".to_string(),
             muted: true,
         },
     ];
@@ -731,7 +795,7 @@ fn build_local_quota_section(snapshot: &Value, loading: bool) -> PageNode {
     let Some(local) = snapshot.get("localQuota").filter(|v| v.is_object()) else {
         if !loading {
             children.push(PageNode::Text {
-                content: "尚未读取（无后台轮询）。".to_string(),
+                content: "尚未读取，点击上方「读取本机配额」查看。".to_string(),
                 muted: true,
             });
         }
@@ -755,7 +819,8 @@ fn build_local_quota_section(snapshot: &Value, loading: bool) -> PageNode {
                 .unwrap_or("OK");
             children.push(PageNode::Text {
                 content: format!(
-                    "MEM · 物理已用 {left}G · 提交 {aux}/{limit}G · 状态 {qstatus}"
+                    "内存使用 · 已用 {left}G · 虚拟内存 {aux}/{limit}G · 状态：{}",
+                    friendly_status_label(qstatus)
                 ),
                 muted: false,
             });
@@ -765,7 +830,7 @@ fn build_local_quota_section(snapshot: &Value, loading: bool) -> PageNode {
                 .and_then(Value::as_str)
                 .unwrap_or("读取失败");
             children.push(PageNode::Text {
-                content: format!("MEM · 不可用（{}）", redact_ui_text(err)),
+                content: format!("内存使用 · 暂不可用（{}）", redact_ui_text(err)),
                 muted: false,
             });
         }
@@ -776,14 +841,6 @@ fn build_local_quota_section(snapshot: &Value, loading: bool) -> PageNode {
             .get("status")
             .and_then(Value::as_str)
             .unwrap_or("unknown");
-        let freshness = codex
-            .get("freshness")
-            .and_then(Value::as_str)
-            .unwrap_or("unknown");
-        let src = codex
-            .get("source")
-            .and_then(Value::as_str)
-            .unwrap_or("unknown");
         let h5_left = codex.get("h5_left").and_then(Value::as_str).unwrap_or("—");
         let h5_reset = codex.get("h5_reset").and_then(Value::as_str).unwrap_or("—");
         let d7_left = codex.get("d7_left").and_then(Value::as_str).unwrap_or("—");
@@ -791,18 +848,104 @@ fn build_local_quota_section(snapshot: &Value, loading: bool) -> PageNode {
         let err = codex.get("error").and_then(Value::as_str).unwrap_or("");
         children.push(PageNode::Text {
             content: format!(
-                "CDX · 5h {h5_left} (重置 {h5_reset}) · 7d {d7_left} (重置 {d7_reset}) · status={status} · freshness={freshness} · source={src}"
+                "Codex 配额 · 5 小时剩余 {h5_left}（{h5_reset} 重置）· 7 天剩余 {d7_left}（{d7_reset} 重置）· 状态：{}",
+                friendly_status_label(status)
             ),
             muted: false,
         });
         if !err.is_empty() {
             children.push(PageNode::Text {
-                content: format!("CDX 提示：{}", redact_ui_text(err)),
+                content: format!("Codex 提示：{}", redact_ui_text(err)),
                 muted: true,
             });
         }
     }
 
+    PageNode::Column {
+        fill_width: true,
+        gap: 6,
+        padding: 10,
+        bordered: true,
+        children,
+    }
+}
+
+fn build_ui_quota_worker_section(ui_quota: &Value) -> PageNode {
+    let mut children = vec![PageNode::Heading("界面配额自动采集".to_string())];
+    if let Some(task) = ui_quota.get("scheduledTask").and_then(Value::as_object) {
+        let queried = task
+            .get("queried")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if queried {
+            let state = task.get("state").and_then(Value::as_str).unwrap_or("未知");
+            let last_run = task
+                .get("lastRunTime")
+                .and_then(Value::as_str)
+                .unwrap_or("—");
+            let last_res = task
+                .get("lastResult")
+                .and_then(Value::as_str)
+                .unwrap_or("—");
+            let next_run = task
+                .get("nextRunTime")
+                .and_then(Value::as_str)
+                .unwrap_or("—");
+            children.push(PageNode::Text {
+                content: format!(
+                    "计划任务：{state} · 最近运行 {last_run} · 结果 {last_res} · 下次 {next_run}"
+                ),
+                muted: false,
+            });
+        } else if let Some(note) = task.get("note").and_then(Value::as_str) {
+            children.push(PageNode::Text {
+                content: format!("计划任务：{}", redact_ui_text(note)),
+                muted: true,
+            });
+        }
+    }
+    if let Some(files) = ui_quota.get("logFiles").and_then(Value::as_array) {
+        if files.is_empty() {
+            children.push(PageNode::Text {
+                content: "暂无采集日志。".to_string(),
+                muted: true,
+            });
+        } else {
+            let summary = files
+                .iter()
+                .take(4)
+                .filter_map(|f| f.get("name").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join(" · ");
+            children.push(PageNode::Text {
+                content: format!("最近日志：{summary}"),
+                muted: true,
+            });
+        }
+    }
+    children.push(PageNode::Row {
+        gap: 8,
+        children: vec![
+            emit_btn(
+                "ui_quota.collect",
+                "立即采集配额",
+                "xbrd.ui-quota.collect",
+                json!({}),
+            ),
+            emit_btn(
+                "ui_quota.verify",
+                "打开验证窗口",
+                "xbrd.ui-quota.open-verification",
+                json!({}),
+            ),
+            emit_btn(
+                "ui_quota.logs",
+                "打开日志目录",
+                "xbrd.ui-quota.open-logs",
+                json!({}),
+            ),
+        ],
+    });
     PageNode::Column {
         fill_width: true,
         gap: 6,
@@ -894,14 +1037,27 @@ impl CapabilityFlags {
     }
 }
 
+fn friendly_status_label(raw: &str) -> &str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "ok" | "healthy" => "正常",
+        "degraded" => "部分异常",
+        "publish-error" => "同步失败",
+        "error" | "failed" | "unhealthy" => "异常",
+        "running" => "运行中",
+        "stopped" => "已停止",
+        "unknown" | "" => "未知",
+        _ => raw,
+    }
+}
+
 fn owner_label(source_id: &str) -> &'static str {
     match source_id {
-        MEM_SOURCE_ID => MEM_UNIT_ID,
-        CODEX_SOURCE_ID => CODEX_UNIT_ID,
-        "quota.proxy" | "quota.mes" => "UI Quota Worker",
-        "quota.glm" | "quota.deepseek" | "quota.lab" | "weather.minhang" => "路由器 cron",
-        "plan.smoke" => "开发残留来源",
-        _ => "路由器发布器",
+        MEM_SOURCE_ID => "本机内存服务",
+        CODEX_SOURCE_ID => "本机 Codex 服务",
+        "quota.proxy" | "quota.mes" => "本机界面采集",
+        "quota.glm" | "quota.deepseek" | "quota.lab" | "weather.minhang" => "路由器定时任务",
+        "plan.smoke" => "测试来源",
+        _ => "路由器服务",
     }
 }
 
@@ -1381,17 +1537,17 @@ mod tests {
 
         let text = wide.texts.join("\n");
         assert!(text.contains("XBRD 来源与配额"));
-        assert!(text.contains("暂未连上发布器"));
+        assert!(text.contains("暂未连上面板服务"));
         assert!(text.contains("访问已配置地址"));
-        assert!(text.contains("远端来源清单暂不可用"));
-        assert!(text.contains("XBRD 内存来源服务"));
+        assert!(text.contains("暂时无法获取来源列表"));
+        assert!(text.contains("XBRD 内存监控服务"));
         assert!(text.contains("mem-12.0-24.0-40.0-OK"));
         assert!(text.contains("XBRD Codex 配额服务"));
         assert!(text.contains("cdx-80-60"));
-        assert!(text.contains("触发待处理"));
-        assert!(text.contains("尚未读取（无后台轮询）。"));
-        assert!(text.contains("面板预览不可用：暂无法获取面板预览"));
-        assert!(!text.contains("面板预览不可用：unknown"));
+        assert!(text.contains("等待同步"));
+        assert!(text.contains("尚未读取，点击上方「读取本机配额」查看。"));
+        assert!(text.contains("面板内容暂不可用：暂无法获取面板内容"));
+        assert!(!text.contains("面板内容暂不可用：unknown"));
         assert!(!text.contains("secret-partial-tok"));
         assert!(!text.contains("pw-partial"));
         assert!(!text.contains("缺失"));
@@ -1464,8 +1620,8 @@ mod tests {
         assert!(invalid_report.overlaps.is_empty());
         assert!(invalid_report.overflows.is_empty());
         let invalid_text = invalid_report.texts.join("\n");
-        assert!(invalid_text.contains("发布器：不可达（尚未探测）"));
-        assert!(!invalid_text.contains("不可达（）"));
+        assert!(invalid_text.contains("面板服务：未连接（等待连接）"));
+        assert!(!invalid_text.contains("未连接（）"));
         assert!(!invalid_text.contains("访问已配置地址"));
         assert!(invalid_text.contains("配置警告：publisherUrl invalid"));
         assert!(invalid_report.buttons.iter().any(|b| b.id == "toolbar.snapshot"));
@@ -1489,6 +1645,6 @@ mod tests {
             .texts
             .join("\n");
         assert!(empty_text.contains("暂无来源数据。"));
-        assert!(!empty_text.contains("远端来源清单暂不可用"));
+        assert!(!empty_text.contains("暂时无法获取来源列表"));
     }
 }

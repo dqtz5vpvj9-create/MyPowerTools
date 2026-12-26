@@ -5,9 +5,9 @@
 //! `desktop/apps/broker/src/portproxy.rs`, `brokers.rs`, `protected.rs`, `cli.rs`,
 //! and `json_util.rs`.
 //!
-//! This module NEVER executes elevated commands or triggers UAC directly. The default
-//! [`DisabledBrokerLauncher`] fails closed unless the host supplies an approved
-//! [`BrokerLauncher`] implementation.
+//! By default [`SystemBrokerLauncher`] locates `mpt-broker.exe` and invokes it via
+//! Windows UAC (`ShellExecuteExW` `"runas"`) or direct spawn when already elevated.
+//! [`DisabledBrokerLauncher`] remains available for unit tests that explicitly inject it.
 
 use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
@@ -34,7 +34,7 @@ use crate::time_util::{format_unix_ms, parse_rfc3339_ms};
 
 pub const BROKER_REQUEST_SCHEMA_VERSION: u32 = 2;
 pub const MAX_BROKER_REQUEST_BYTES: usize = 64 * 1024;
-pub const MAX_BROKER_RULES_PER_REQUEST: usize = 4;
+pub const MAX_BROKER_RULES_PER_REQUEST: usize = 64;
 pub const MAX_BROKER_JSON_DEPTH: usize = 8;
 pub const BROKER_REQUEST_TTL_SECS: i64 = 300;
 pub const BROKER_REQUEST_TTL_MS: i64 = BROKER_REQUEST_TTL_SECS * 1_000;
@@ -216,10 +216,7 @@ pub trait BrokerLaunchResolver: Send + Sync {
     fn resolve(&self) -> Result<BrokerLaunch, String>;
 }
 
-/// Host-provided launcher for invoking `mpt-broker portproxy execute-request`.
-///
-/// The crate itself ships only [`DisabledBrokerLauncher`] so no direct elevation or UAC
-/// ever runs from inside `adb-forwarder`.
+/// Launcher for invoking `mpt-broker portproxy execute-request`.
 pub trait BrokerLauncher: Send + Sync {
     fn is_enabled(&self) -> bool {
         false
@@ -233,7 +230,7 @@ pub trait BrokerLauncher: Send + Sync {
     ) -> BoxFuture<'a, Result<i32, BrokerLaunchError>>;
 }
 
-/// Default fail-closed launcher that refuses to perform direct elevation.
+/// Fail-closed launcher for unit tests that explicitly disable elevation.
 #[derive(Debug, Default)]
 pub struct DisabledBrokerLauncher;
 
@@ -256,9 +253,389 @@ impl BrokerLauncher for DisabledBrokerLauncher {
     }
 }
 
-/// Default read-only resolver mirroring `mpt-broker/src/protected.rs::resolve_broker_executable`.
-/// Checks `%LOCALAPPDATA%\Programs\MyPowerTools\Broker\{mpt-broker.exe, MyPowerTools.ElevatedBroker.exe}`
-/// on Windows without executing or modifying anything.
+/// Real system launcher that locates `mpt-broker.exe` and executes
+/// `mpt-broker.exe portproxy execute-request ...` with Windows UAC elevation
+/// (`ShellExecuteExW` `"runas"` when not elevated, or direct hidden spawn when already elevated).
+#[derive(Debug, Default)]
+pub struct SystemBrokerLauncher;
+
+impl SystemBrokerLauncher {
+    /// Locates `mpt-broker.exe` across sibling executable and LocalAppData install paths.
+    pub fn locate_broker() -> Result<BrokerLaunch, String> {
+        InstalledBrokerLaunchResolver.resolve()
+    }
+}
+
+impl BrokerLauncher for SystemBrokerLauncher {
+    fn is_enabled(&self) -> bool {
+        cfg!(windows)
+    }
+
+    fn launch<'a>(
+        &'a self,
+        launch: &'a BrokerLaunch,
+        args: &'a [String],
+        cancel: &'a CancellationToken,
+    ) -> BoxFuture<'a, Result<i32, BrokerLaunchError>> {
+        Box::pin(async move {
+            #[cfg(not(windows))]
+            {
+                let _ = (launch, args, cancel);
+                Err(BrokerLaunchError::Unavailable(
+                    "管理员 Broker 仅支持 Windows。".to_string(),
+                ))
+            }
+            #[cfg(windows)]
+            {
+                windows_broker::launch_broker(launch, args, cancel).await
+            }
+        })
+    }
+}
+
+/// Quotes a single command-line argument according to Windows `CommandLineToArgvW` rules.
+pub fn quote_windows_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.bytes().any(|b| matches!(b, b' ' | b'\t' | b'"')) {
+        return arg.to_string();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        match ch {
+            '\\' => backslashes += 1,
+            '"' => {
+                for _ in 0..(backslashes * 2 + 1) {
+                    out.push('\\');
+                }
+                out.push('"');
+                backslashes = 0;
+            }
+            other => {
+                for _ in 0..backslashes {
+                    out.push('\\');
+                }
+                backslashes = 0;
+                out.push(other);
+            }
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
+/// Joins arguments into a Windows command-line parameter string.
+pub fn join_windows_args(args: &[String]) -> String {
+    args.iter()
+        .map(|arg| quote_windows_arg(arg))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[cfg(windows)]
+mod windows_broker {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+    use std::process::Stdio;
+    use std::ptr;
+    use std::time::{Duration, Instant};
+
+    use tokio::process::Command;
+    use tokio_util::sync::CancellationToken;
+
+    use super::{
+        BrokerLaunch, BrokerLaunchError, is_reparse_point_or_symlink, join_windows_args,
+        normalize_lexical, sha256_file_hex,
+    };
+    use crate::encoding::fixed_hex_eq;
+
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_ELEVATION_CLASS: u32 = 20;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const SEE_MASK_NOCLOSEPROCESS: u32 = 0x0000_0040;
+    const SEE_MASK_NOASYNC: u32 = 0x0000_0100;
+    const SEE_MASK_FLAG_NO_UI: u32 = 0x0000_0400;
+    const SW_HIDE: i32 = 0;
+    const ERROR_CANCELLED: u32 = 1223;
+    const WAIT_OBJECT_0: u32 = 0x0000_0000;
+    const WAIT_TIMEOUT: u32 = 0x0000_0102;
+    const BROKER_TIMEOUT: Duration = Duration::from_secs(120);
+
+    #[repr(C)]
+    struct TokenElevation {
+        token_is_elevated: u32,
+    }
+
+    #[repr(C)]
+    struct ShellExecuteInfoW {
+        cb_size: u32,
+        f_mask: u32,
+        hwnd: *mut c_void,
+        lp_verb: *const u16,
+        lp_file: *const u16,
+        lp_parameters: *const u16,
+        lp_directory: *const u16,
+        n_show: i32,
+        h_inst_app: *mut c_void,
+        lp_id_list: *mut c_void,
+        lp_class: *const u16,
+        hkey_class: *mut c_void,
+        dw_hot_key: u32,
+        h_icon_or_monitor: *mut c_void,
+        h_process: *mut c_void,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+        fn GetLastError() -> u32;
+        fn WaitForSingleObject(handle: *mut c_void, milliseconds: u32) -> u32;
+        fn GetExitCodeProcess(process: *mut c_void, exit_code: *mut u32) -> i32;
+        fn TerminateProcess(process: *mut c_void, exit_code: u32) -> i32;
+    }
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn OpenProcessToken(
+            process_handle: *mut c_void,
+            desired_access: u32,
+            token_handle: *mut *mut c_void,
+        ) -> i32;
+        fn GetTokenInformation(
+            token_handle: *mut c_void,
+            token_information_class: u32,
+            token_information: *mut c_void,
+            token_information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
+    }
+
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn ShellExecuteExW(exec_info: *mut ShellExecuteInfoW) -> i32;
+    }
+
+    struct HandleGuard(*mut c_void);
+
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+                self.0 = ptr::null_mut();
+            }
+        }
+    }
+
+    fn to_wide_str(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn path_to_wide(path: &Path) -> Vec<u16> {
+        path.as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    pub fn is_current_process_elevated() -> bool {
+        let mut token: *mut c_void = ptr::null_mut();
+        let opened = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
+        if opened == 0 || token.is_null() {
+            return false;
+        }
+        let _guard = HandleGuard(token);
+        let mut elevation = TokenElevation {
+            token_is_elevated: 0,
+        };
+        let mut ret_len = 0u32;
+        let ok = unsafe {
+            GetTokenInformation(
+                token,
+                TOKEN_ELEVATION_CLASS,
+                (&mut elevation as *mut TokenElevation).cast(),
+                std::mem::size_of::<TokenElevation>() as u32,
+                &mut ret_len,
+            )
+        };
+        ok != 0 && elevation.token_is_elevated != 0
+    }
+
+    pub async fn launch_broker(
+        launch: &BrokerLaunch,
+        args: &[String],
+        cancel: &CancellationToken,
+    ) -> Result<i32, BrokerLaunchError> {
+        if cancel.is_cancelled() {
+            return Err(BrokerLaunchError::Failed("操作已取消。".to_string()));
+        }
+        launch
+            .validate_identity()
+            .map_err(BrokerLaunchError::Failed)?;
+
+        let exe = normalize_lexical(&launch.executable_path);
+        if !exe.is_file() || is_reparse_point_or_symlink(&exe) {
+            return Err(BrokerLaunchError::Unavailable(
+                "管理员 Broker 可执行文件不存在或路径无效。".to_string(),
+            ));
+        }
+        let actual_hash = sha256_file_hex(&exe)
+            .map_err(|e| BrokerLaunchError::Failed(format!("无法校验管理员 Broker SHA-256：{e}")))?;
+        if !fixed_hex_eq(&actual_hash, &launch.sha256) {
+            return Err(BrokerLaunchError::Failed(
+                "管理员 Broker 在审批后发生变化，已拒绝启动。".to_string(),
+            ));
+        }
+        let work_dir = exe
+            .parent()
+            .ok_or_else(|| BrokerLaunchError::Failed("管理员 Broker 路径缺少父目录。".to_string()))?
+            .to_path_buf();
+
+        if is_current_process_elevated() {
+            let mut cmd = Command::new(&exe);
+            cmd.args(args)
+                .current_dir(&work_dir)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .creation_flags(CREATE_NO_WINDOW);
+            let mut child = cmd.spawn().map_err(|e| {
+                BrokerLaunchError::Failed(format!("无法启动管理员 Broker：{e}"))
+            })?;
+            let wait_res = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => Err(true),
+                res = tokio::time::timeout(BROKER_TIMEOUT, child.wait()) => match res {
+                    Ok(wait) => Ok(wait),
+                    Err(_) => Err(false),
+                }
+            };
+            return match wait_res {
+                Ok(Ok(status)) => Ok(status.code().unwrap_or(-1)),
+                Ok(Err(e)) => Err(BrokerLaunchError::Failed(format!(
+                    "等待管理员 Broker 退出失败：{e}"
+                ))),
+                Err(true) => {
+                    let _ = child.start_kill();
+                    let _ = child.wait().await;
+                    Err(BrokerLaunchError::Failed("操作已取消。".to_string()))
+                }
+                Err(false) => {
+                    let _ = child.start_kill();
+                    let _ = child.wait().await;
+                    Err(BrokerLaunchError::TimedOut(
+                        "管理员 Broker 在两分钟内没有退出，已终止执行。".to_string(),
+                    ))
+                }
+            };
+        }
+
+        let params = join_windows_args(args);
+        let cancel_tok = cancel.clone();
+        tokio::task::spawn_blocking(move || {
+            shell_execute_runas_blocking(&exe, &params, &work_dir, &cancel_tok)
+        })
+        .await
+        .map_err(|e| BrokerLaunchError::Failed(format!("管理员 Broker 启动任务异常：{e}")))?
+    }
+
+    fn shell_execute_runas_blocking(
+        exe: &Path,
+        params: &str,
+        work_dir: &Path,
+        cancel: &CancellationToken,
+    ) -> Result<i32, BrokerLaunchError> {
+        let verb_w = to_wide_str("runas");
+        let file_w = path_to_wide(exe);
+        let params_w = to_wide_str(params);
+        let dir_w = path_to_wide(work_dir);
+
+        let mut sei = ShellExecuteInfoW {
+            cb_size: std::mem::size_of::<ShellExecuteInfoW>() as u32,
+            f_mask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+            hwnd: ptr::null_mut(),
+            lp_verb: verb_w.as_ptr(),
+            lp_file: file_w.as_ptr(),
+            lp_parameters: params_w.as_ptr(),
+            lp_directory: dir_w.as_ptr(),
+            n_show: SW_HIDE,
+            h_inst_app: ptr::null_mut(),
+            lp_id_list: ptr::null_mut(),
+            lp_class: ptr::null(),
+            hkey_class: ptr::null_mut(),
+            dw_hot_key: 0,
+            h_icon_or_monitor: ptr::null_mut(),
+            h_process: ptr::null_mut(),
+        };
+
+        let ok = unsafe { ShellExecuteExW(&mut sei) };
+        if ok == 0 {
+            let err = unsafe { GetLastError() };
+            if err == ERROR_CANCELLED {
+                return Err(BrokerLaunchError::UacCancelled(
+                    "管理员确认已取消。".to_string(),
+                ));
+            }
+            return Err(BrokerLaunchError::Failed(format!(
+                "无法通过 UAC 启动管理员 Broker（Win32 错误 {err}）。"
+            )));
+        }
+        if sei.h_process.is_null() {
+            return Err(BrokerLaunchError::Failed(
+                "管理员 Broker 进程句柄不可用。".to_string(),
+            ));
+        }
+
+        let proc_guard = HandleGuard(sei.h_process);
+        let deadline = Instant::now() + BROKER_TIMEOUT;
+        loop {
+            if cancel.is_cancelled() {
+                unsafe {
+                    let _ = TerminateProcess(proc_guard.0, 1);
+                    let _ = WaitForSingleObject(proc_guard.0, 3_000);
+                }
+                return Err(BrokerLaunchError::Failed("操作已取消。".to_string()));
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                unsafe {
+                    let _ = TerminateProcess(proc_guard.0, 1);
+                    let _ = WaitForSingleObject(proc_guard.0, 3_000);
+                }
+                return Err(BrokerLaunchError::TimedOut(
+                    "管理员 Broker 在两分钟内没有退出，已终止执行。".to_string(),
+                ));
+            }
+            let slice_ms = (deadline - now).min(Duration::from_millis(100)).as_millis() as u32;
+            let rc = unsafe { WaitForSingleObject(proc_guard.0, slice_ms.max(1)) };
+            if rc == WAIT_OBJECT_0 {
+                let mut exit_code = 1u32;
+                let got = unsafe { GetExitCodeProcess(proc_guard.0, &mut exit_code) };
+                if got == 0 {
+                    return Err(BrokerLaunchError::Failed(
+                        "无法获取管理员 Broker 退出码。".to_string(),
+                    ));
+                }
+                return Ok(exit_code as i32);
+            }
+            if rc != WAIT_TIMEOUT {
+                return Err(BrokerLaunchError::Failed(format!(
+                    "等待管理员 Broker 退出失败（状态 0x{rc:08X}）。"
+                )));
+            }
+        }
+    }
+}
+
+/// Resolves installed `mpt-broker.exe` (or legacy `MyPowerTools.ElevatedBroker.exe`)
+/// across sibling executable directories and `%LOCALAPPDATA%\Programs\MyPowerTools`.
 #[derive(Debug, Default)]
 pub struct InstalledBrokerLaunchResolver;
 
@@ -270,27 +647,37 @@ impl BrokerLaunchResolver for InstalledBrokerLaunchResolver {
         }
         #[cfg(windows)]
         {
-            let local_app_data = std::env::var_os("LOCALAPPDATA")
+            let mut dirs = Vec::new();
+            if let Ok(exe) = std::env::current_exe() {
+                if let Some(exe_dir) = exe.parent() {
+                    dirs.push(exe_dir.to_path_buf());
+                    dirs.push(exe_dir.join("Broker"));
+                    if let Some(parent) = exe_dir.parent() {
+                        dirs.push(parent.join("Broker"));
+                    }
+                }
+            }
+            if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA")
                 .map(PathBuf::from)
                 .filter(|p| !p.as_os_str().is_empty())
-                .ok_or_else(|| "Windows LocalAppData directory is unavailable.".to_string())?;
-            let install_root = local_app_data.join("Programs").join("MyPowerTools");
-            let broker_dir = install_root.join("Broker");
-            for name in [RUST_BROKER_FILE_NAME, LEGACY_BROKER_FILE_NAME] {
-                let candidate = broker_dir.join(name);
-                if candidate.is_file() {
-                    if !is_valid_user_install_broker_under(&install_root, &candidate) {
-                        return Err(
-                            "管理员 Broker 路径未通过安装目录与重解析点校验。".to_string(),
-                        );
+            {
+                let install_root = local_app_data.join("Programs").join("MyPowerTools");
+                dirs.push(install_root.clone());
+                dirs.push(install_root.join("Broker"));
+            }
+
+            for dir in dirs {
+                for name in [RUST_BROKER_FILE_NAME, LEGACY_BROKER_FILE_NAME] {
+                    let candidate = dir.join(name);
+                    if candidate.is_file() && !is_reparse_point_or_symlink(&candidate) {
+                        let full = normalize_lexical(&candidate);
+                        let sha256 = sha256_file_hex(&full)
+                            .map_err(|e| format!("无法计算管理员 Broker SHA-256：{e}"))?;
+                        return Ok(BrokerLaunch {
+                            executable_path: full,
+                            sha256,
+                        });
                     }
-                    let full = normalize_lexical(&candidate);
-                    let sha256 = sha256_file_hex(&full)
-                        .map_err(|e| format!("无法计算管理员 Broker SHA-256：{e}"))?;
-                    return Ok(BrokerLaunch {
-                        executable_path: full,
-                        sha256,
-                    });
                 }
             }
             Err(

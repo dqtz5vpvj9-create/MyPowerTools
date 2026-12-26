@@ -62,6 +62,7 @@ pub fn redact_path(path: &str) -> String {
 }
 
 /// Mirrors `SmartBirdThermostatModule.RedactAdbOutput`.
+#[allow(dead_code)]
 pub fn redact_adb_output(input: &str) -> String {
     let redacted = redact_mpt(input);
     let normalized = redacted.replace("\r\n", "\n");
@@ -106,7 +107,31 @@ pub fn trim_single_line(input: &str, max_chars: usize) -> String {
     result
 }
 
+/// Redacts only credential/secret fields inside parsed JSON payloads while preserving
+/// live device endpoints and ADB serials for the local dashboard UI.
+pub fn redact_json_credentials(value: &serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::String(s) => serde_json::Value::String(redact_mpt(s)),
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.iter().map(redact_json_credentials).collect())
+        }
+        serde_json::Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                if is_credential_key(k) {
+                    out.insert(k.clone(), serde_json::Value::String("****".to_string()));
+                } else {
+                    out.insert(k.clone(), redact_json_credentials(v));
+                }
+            }
+            serde_json::Value::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
 /// Redacts sensitive string values recursively inside parsed JSON payloads.
+#[allow(dead_code)]
 pub fn redact_json_value(value: &serde_json::Value) -> serde_json::Value {
     match value {
         serde_json::Value::String(s) => serde_json::Value::String(redact_sensitive(s)),

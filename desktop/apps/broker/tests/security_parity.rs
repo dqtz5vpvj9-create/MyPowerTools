@@ -328,7 +328,7 @@ fn portproxy_concurrent_consumers_apply_at_most_once() {
         }));
     }
     let codes: Vec<i32> = handles.into_iter().map(|h| h.join().unwrap()).collect();
-    assert_eq!(codes.iter().filter(|&&c| c == 0).count(), 1);
+    assert_eq!(codes.iter().filter(|&&c| c == 0).count(), 1, "codes={codes:?}");
     assert_eq!(net.apply_count.load(Ordering::SeqCst), 1);
 
     let _ = fs::remove_dir_all(&dir);

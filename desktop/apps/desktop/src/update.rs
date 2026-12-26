@@ -3,8 +3,10 @@
 //!
 //! Security and layout invariants:
 //! - Only `ota.check` and `ota.apply` are accepted; arbitrary executables,
-//!   paths, feeds, keys, `--force`, `--allow-unsigned`, and `--exclude-pid`
-//!   arguments are never accepted or forwarded.
+//!   paths, feeds, keys, `--force`, and `--exclude-pid` arguments are never
+//!   accepted or forwarded.
+//! - The `local` channel and `--allow-unsigned` (`allowUnsigned: true`) are
+//!   supported when explicitly requested by the caller.
 //! - Only a regular, non-symlink colocated `mpt-updater` binary (or
 //!   `<bundle>.app/Contents/MacOS/mpt-updater` inside a macOS bundle) is run.
 //! - On macOS, nested helper bundles resolve back to the outermost `.app`
@@ -12,8 +14,9 @@
 //! - On Windows, child processes always launch with `CREATE_NO_WINDOW`.
 //! - `ota.apply` requires explicit user confirmation (`confirmed: true`) and a
 //!   `consent` object matching the `mpt-system` consent schema, then re-runs
-//!   `check` and verifies version, channel, signed status, dev-overlay notice,
-//!   and installer asset identity match before passing `--no-ui --yes`.
+//!   `check` and verifies version, channel, signed status (unless
+//!   `allowUnsigned: true`), dev-overlay notice, and installer asset identity
+//!   match before passing `--no-ui --yes`.
 
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Map, Value};
@@ -46,6 +49,7 @@ const TARGET_ID_KEYS: &[&str] = &["id", "Id"];
 const TARGET_DISPLAY_NAME_KEYS: &[&str] = &["displayName", "display_name", "DisplayName"];
 const AVAILABLE_KEYS: &[&str] = &["available", "Available"];
 const SIGNED_KEYS: &[&str] = &["signed", "Signed"];
+const ALLOW_UNSIGNED_KEYS: &[&str] = &["allowUnsigned", "allow_unsigned"];
 const REASON_KEYS: &[&str] = &["reason", "Reason"];
 const PACKAGE_KEYS: &[&str] = &["package", "Package"];
 const ASSET_KEYS: &[&str] = &["asset", "Asset"];
@@ -102,9 +106,11 @@ struct ConsentExpectation {
 enum UpdateRequest {
     Check {
         channel: Option<String>,
+        allow_unsigned: bool,
     },
     Apply {
         channel: Option<String>,
+        allow_unsigned: bool,
         consent: ConsentExpectation,
     },
 }
@@ -217,23 +223,36 @@ async fn run_request<E: UpdaterExecutor>(
 ) -> Result<Value> {
     let default_dev_overlay = install_has_dev_overlay_marker(layout);
     match request {
-        UpdateRequest::Check { channel } => {
-            let argv = build_check_argv(&layout.install_root, channel.as_deref());
+        UpdateRequest::Check {
+            channel,
+            allow_unsigned,
+        } => {
+            let argv = build_check_argv(&layout.install_root, channel.as_deref(), allow_unsigned);
             let output = executor.exec(layout, &argv, CHECK_TIMEOUT).await?;
             let (value, _) = parse_check_output(output, default_dev_overlay)?;
             Ok(value)
         }
-        UpdateRequest::Apply { channel, consent } => {
-            let check_argv = build_check_argv(&layout.install_root, channel.as_deref());
+        UpdateRequest::Apply {
+            channel,
+            allow_unsigned,
+            consent,
+        } => {
+            let check_argv =
+                build_check_argv(&layout.install_root, channel.as_deref(), allow_unsigned);
             let check_output = executor.exec(layout, &check_argv, CHECK_TIMEOUT).await?;
             let (_, check_report) = parse_check_output(check_output, default_dev_overlay)?;
-            let verified_channel =
-                verify_consent_matches_check(&consent, channel.as_deref(), &check_report)?;
+            let verified_channel = verify_consent_matches_check(
+                &consent,
+                channel.as_deref(),
+                allow_unsigned,
+                &check_report,
+            )?;
 
             // Pin apply to the verified channel so a background change between check
             // and apply cannot silently switch channels when none was requested.
             let apply_channel = channel.as_deref().unwrap_or(&verified_channel);
-            let apply_argv = build_apply_argv(&layout.install_root, Some(apply_channel));
+            let apply_argv =
+                build_apply_argv(&layout.install_root, Some(apply_channel), allow_unsigned);
             let apply_output = executor.exec(layout, &apply_argv, APPLY_TIMEOUT).await?;
             parse_apply_output(apply_output)
         }
@@ -242,43 +261,72 @@ async fn run_request<E: UpdaterExecutor>(
 
 fn parse_request(command: &str, args: &Value) -> Result<UpdateRequest> {
     match command {
-        "ota.check" => Ok(UpdateRequest::Check {
-            channel: parse_check_args(args)?,
-        }),
+        "ota.check" => {
+            let (channel, allow_unsigned) = parse_check_args(args)?;
+            Ok(UpdateRequest::Check {
+                channel,
+                allow_unsigned,
+            })
+        }
         "ota.apply" => {
-            let (channel, consent) = parse_apply_args(args)?;
-            Ok(UpdateRequest::Apply { channel, consent })
+            let (channel, allow_unsigned, consent) = parse_apply_args(args)?;
+            Ok(UpdateRequest::Apply {
+                channel,
+                allow_unsigned,
+                consent,
+            })
         }
         _ => bail!("不支持的更新操作"),
     }
 }
 
-fn parse_check_args(args: &Value) -> Result<Option<String>> {
+fn parse_optional_allow_unsigned(obj: &Map<String, Value>) -> Result<bool> {
+    match get_unique_field(obj, ALLOW_UNSIGNED_KEYS, "allowUnsigned")? {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(value)) => Ok(*value),
+        Some(_) => bail!("allowUnsigned 必须是布尔值"),
+    }
+}
+
+fn parse_check_args(args: &Value) -> Result<(Option<String>, bool)> {
     match args {
-        Value::Null => Ok(None),
+        Value::Null => Ok((None, false)),
         Value::Object(obj) => {
-            ensure_allowed_keys(obj, &["channel"], "ota.check")?;
-            parse_optional_channel(obj.get("channel"))
+            ensure_allowed_keys(obj, &["channel", "allowUnsigned", "allow_unsigned"], "ota.check")?;
+            let channel = parse_optional_channel(obj.get("channel"))?;
+            let allow_unsigned = parse_optional_allow_unsigned(obj)?;
+            Ok((channel, allow_unsigned))
         }
         _ => bail!("ota.check 参数必须是 JSON 对象或 null"),
     }
 }
 
-fn parse_apply_args(args: &Value) -> Result<(Option<String>, ConsentExpectation)> {
+fn parse_apply_args(args: &Value) -> Result<(Option<String>, bool, ConsentExpectation)> {
     let obj = args
         .as_object()
         .context("缺少用户明确确认，ota.apply 参数必须是 JSON 对象")?;
-    ensure_allowed_keys(obj, &["confirmed", "consent", "channel"], "ota.apply")?;
+    ensure_allowed_keys(
+        obj,
+        &[
+            "confirmed",
+            "consent",
+            "channel",
+            "allowUnsigned",
+            "allow_unsigned",
+        ],
+        "ota.apply",
+    )?;
     ensure!(
         obj.get("confirmed").and_then(Value::as_bool) == Some(true),
         "缺少用户明确确认，已拒绝应用更新"
     );
     let channel = parse_optional_channel(obj.get("channel"))?;
+    let allow_unsigned = parse_optional_allow_unsigned(obj)?;
     let consent_val = obj
         .get("consent")
         .context("缺少与系统确认框匹配的更新同意信息，已拒绝应用更新")?;
     let consent = parse_consent(consent_val)?;
-    Ok((channel, consent))
+    Ok((channel, allow_unsigned, consent))
 }
 
 fn parse_consent(value: &Value) -> Result<ConsentExpectation> {
@@ -450,10 +498,6 @@ fn parse_channel(raw: &str) -> Result<String> {
         "更新渠道名称无效"
     );
     let normalized = raw.to_ascii_lowercase();
-    ensure!(
-        normalized != "local",
-        "不支持通过桌面更新桥接切换到 local 渠道"
-    );
     Ok(normalized)
 }
 
@@ -513,7 +557,11 @@ fn validate_text(raw: &str, field: &str, max_chars: usize) -> Result<String> {
     Ok(trimmed.to_owned())
 }
 
-fn build_check_argv(install_root: &Path, channel: Option<&str>) -> Vec<OsString> {
+fn build_check_argv(
+    install_root: &Path,
+    channel: Option<&str>,
+    allow_unsigned: bool,
+) -> Vec<OsString> {
     let mut argv = vec![
         OsString::from("check"),
         OsString::from("--json"),
@@ -524,10 +572,17 @@ fn build_check_argv(install_root: &Path, channel: Option<&str>) -> Vec<OsString>
         argv.push(OsString::from("--channel"));
         argv.push(OsString::from(ch));
     }
+    if allow_unsigned {
+        argv.push(OsString::from("--allow-unsigned"));
+    }
     argv
 }
 
-fn build_apply_argv(install_root: &Path, channel: Option<&str>) -> Vec<OsString> {
+fn build_apply_argv(
+    install_root: &Path,
+    channel: Option<&str>,
+    allow_unsigned: bool,
+) -> Vec<OsString> {
     let mut argv = vec![
         OsString::from("apply"),
         OsString::from("--json"),
@@ -537,6 +592,9 @@ fn build_apply_argv(install_root: &Path, channel: Option<&str>) -> Vec<OsString>
     if let Some(ch) = channel {
         argv.push(OsString::from("--channel"));
         argv.push(OsString::from(ch));
+    }
+    if allow_unsigned {
+        argv.push(OsString::from("--allow-unsigned"));
     }
     argv.push(OsString::from("--no-ui"));
     argv.push(OsString::from("--yes"));
@@ -648,6 +706,7 @@ fn parse_check_report(value: &Value, default_dev_overlay: bool) -> Result<CheckR
 fn verify_consent_matches_check(
     consent: &ConsentExpectation,
     requested_channel: Option<&str>,
+    allow_unsigned: bool,
     check: &CheckReport,
 ) -> Result<String> {
     ensure!(
@@ -659,7 +718,10 @@ fn verify_consent_matches_check(
             &check.reason
         }
     );
-    ensure!(check.signed, "更新源未签名，已拒绝应用更新");
+    ensure!(
+        check.signed || allow_unsigned,
+        "更新源未签名，已拒绝应用更新"
+    );
     let verified_channel = parse_channel(&check.channel)?;
     if let Some(ch) = requested_channel {
         ensure!(
@@ -989,6 +1051,9 @@ fn ensure_safe_argv(layout: &UpdaterLayout, argv: &[OsString]) -> Result<()> {
             .and_then(|s| s.to_str())
             .context("更新器 --channel 参数无效")?;
         let _ = parse_channel(channel)?;
+        next = iter.next();
+    }
+    if next.is_some_and(|s| s.as_os_str() == OsStr::new("--allow-unsigned")) {
         next = iter.next();
     }
 
@@ -1607,14 +1672,14 @@ mod tests {
     }
 
     #[test]
-    fn builds_exact_check_and_apply_argv_without_unsafe_flags() {
+    fn builds_exact_check_and_apply_argv_with_optional_channel_and_unsigned() {
         let root = Path::new("/opt/MyPowerTools.app");
         assert_eq!(
-            build_check_argv(root, None),
+            build_check_argv(root, None, false),
             os_strs(&["check", "--json", "--install-root", "/opt/MyPowerTools.app"])
         );
         assert_eq!(
-            build_check_argv(root, Some("nightly")),
+            build_check_argv(root, Some("nightly"), false),
             os_strs(&[
                 "check",
                 "--json",
@@ -1625,7 +1690,19 @@ mod tests {
             ])
         );
         assert_eq!(
-            build_apply_argv(root, None),
+            build_check_argv(root, Some("local"), true),
+            os_strs(&[
+                "check",
+                "--json",
+                "--install-root",
+                "/opt/MyPowerTools.app",
+                "--channel",
+                "local",
+                "--allow-unsigned",
+            ])
+        );
+        assert_eq!(
+            build_apply_argv(root, None, false),
             os_strs(&[
                 "apply",
                 "--json",
@@ -1636,7 +1713,7 @@ mod tests {
             ])
         );
         assert_eq!(
-            build_apply_argv(root, Some("stable")),
+            build_apply_argv(root, Some("stable"), false),
             os_strs(&[
                 "apply",
                 "--json",
@@ -1648,8 +1725,22 @@ mod tests {
                 "--yes",
             ])
         );
+        assert_eq!(
+            build_apply_argv(root, Some("local"), true),
+            os_strs(&[
+                "apply",
+                "--json",
+                "--install-root",
+                "/opt/MyPowerTools.app",
+                "--channel",
+                "local",
+                "--allow-unsigned",
+                "--no-ui",
+                "--yes",
+            ])
+        );
 
-        let all = build_apply_argv(root, Some("stable"));
+        let all = build_apply_argv(root, Some("stable"), false);
         for forbidden in [
             "--force",
             "--allow-unsigned",
@@ -1678,6 +1769,20 @@ mod tests {
         ] {
             assert!(parse_request(bad_cmd, &json!({})).is_err(), "{bad_cmd}");
         }
+
+        // Explicit local channel and allowUnsigned opt-in are accepted.
+        assert_eq!(
+            parse_request("ota.check", &json!({ "channel": "LOCAL", "allowUnsigned": true }))
+                .expect("local unsigned check"),
+            UpdateRequest::Check {
+                channel: Some("local".to_owned()),
+                allow_unsigned: true,
+            }
+        );
+        let mut local_apply = valid_apply_args();
+        local_apply["channel"] = json!("local");
+        local_apply["allowUnsigned"] = json!(true);
+        assert!(parse_request("ota.apply", &local_apply).is_ok());
 
         // Current unpatched crates/system payload (`{}`) must never authorize apply.
         assert!(parse_request("ota.apply", &json!({})).is_err());
@@ -1711,11 +1816,6 @@ mod tests {
             }),
             json!({
                 "confirmed": true,
-                "channel": "local",
-                "consent": { "currentVersion": "1.0.0", "latestVersion": "1.2.0" }
-            }),
-            json!({
-                "confirmed": true,
                 "channel": "-stable",
                 "consent": { "currentVersion": "1.0.0", "latestVersion": "1.2.0" }
             }),
@@ -1736,7 +1836,7 @@ mod tests {
             }),
             json!({
                 "confirmed": true,
-                "allowUnsigned": true,
+                "allowUnsigned": "true",
                 "consent": { "currentVersion": "1.0.0", "latestVersion": "1.2.0" }
             }),
             json!({
@@ -1804,13 +1904,11 @@ mod tests {
         for bad_check in [
             json!([]),
             json!("stable"),
-            json!({ "channel": "local" }),
-            json!({ "channel": "LOCAL" }),
             json!({ "channel": "stable;id" }),
             json!({ "channel": "a".repeat(33) }),
             json!({ "executable": "C:/Windows/System32/cmd.exe" }),
             json!({ "feedUrl": "file:///tmp/channel.json" }),
-            json!({ "allowUnsigned": true }),
+            json!({ "allowUnsigned": "yes" }),
         ] {
             assert!(
                 parse_request("ota.check", &bad_check).is_err(),
@@ -1973,7 +2071,8 @@ mod tests {
         assert!(block_on(run_request(mismatch_req, &layout, &mismatch_exec)).is_err());
         assert_eq!(mismatch_exec.calls().len(), 1);
 
-        // 3) ota.apply rejects unavailable or unsigned check results without invoking apply.
+        // 3) ota.apply rejects unavailable or unsigned check results by default,
+        //    and allows unsigned feeds when allowUnsigned: true is explicitly requested.
         for (available, signed) in [(false, true), (true, false)] {
             let blocked_exec = ScriptedExecutor::new(vec![ok_json(&check_fixture(
                 "stable",
@@ -1987,6 +2086,42 @@ mod tests {
             assert!(block_on(run_request(req, &layout, &blocked_exec)).is_err());
             assert_eq!(blocked_exec.calls().len(), 1);
         }
+
+        let unsigned_ok_exec = ScriptedExecutor::new(vec![
+            ok_json(&check_fixture(
+                "local",
+                "installed",
+                "1.0.0",
+                "1.2.0",
+                true,
+                false,
+            )),
+            ok_json(&json!({
+                "success": true,
+                "channel": "local",
+                "fromVersion": "1.0.0",
+                "toVersion": "1.2.0"
+            })),
+        ]);
+        let mut unsigned_args = valid_apply_args();
+        unsigned_args["channel"] = json!("local");
+        unsigned_args["allowUnsigned"] = json!(true);
+        let unsigned_req =
+            parse_request("ota.apply", &unsigned_args).expect("unsigned local apply syntax");
+        let unsigned_res =
+            block_on(run_request(unsigned_req, &layout, &unsigned_ok_exec)).expect("unsigned ok");
+        assert_eq!(unsigned_res["channel"], "local");
+        assert_eq!(unsigned_ok_exec.calls().len(), 2);
+        assert!(
+            unsigned_ok_exec.calls()[0]
+                .1
+                .contains(&OsString::from("--allow-unsigned"))
+        );
+        assert!(
+            unsigned_ok_exec.calls()[1]
+                .1
+                .contains(&OsString::from("--allow-unsigned"))
+        );
 
         // 4) ota.apply enforces dev-overlay acknowledgement both ways.
         let overlay_exec = ScriptedExecutor::new(vec![ok_json(&check_fixture(
@@ -2157,7 +2292,7 @@ mod tests {
         let work_dir = temp.path().join("work");
         fs::create_dir_all(&work_dir).expect("create work dir");
 
-        let argv = build_check_argv(&layout.install_root, Some("stable"));
+        let argv = build_check_argv(&layout.install_root, Some("stable"), false);
         let cmd = build_command(&layout, &argv, &work_dir, cfg!(windows)).expect("build cmd");
         assert_eq!(cmd.get_program(), layout.updater_path.as_os_str());
         assert_eq!(
@@ -2216,14 +2351,14 @@ mod tests {
         let (flat_exe, flat_layout) = create_flat_fixture(temp.path(), true);
         let resolved_flat = resolve_updater_layout(&flat_exe, false, true).expect("flat layout");
         assert_eq!(resolved_flat, flat_layout);
-        let flat_argv = build_check_argv(&flat_layout.install_root, Some("stable"));
+        let flat_argv = build_check_argv(&flat_layout.install_root, Some("stable"), false);
         let cmd = build_command(&flat_layout, &flat_argv, &work_dir, true).expect("flat cmd");
         assert_eq!(cmd.get_program(), flat_layout.updater_path.as_os_str());
         assert_eq!(CREATE_NO_WINDOW, 0x0800_0000);
 
         let other_root = temp.path().join("other");
         fs::create_dir_all(&other_root).expect("create other root");
-        let wrong_root_argv = build_check_argv(&other_root, Some("stable"));
+        let wrong_root_argv = build_check_argv(&other_root, Some("stable"), false);
         assert!(build_command(&flat_layout, &wrong_root_argv, &work_dir, true).is_err());
 
         let escaped_updater = other_root.join("mpt-updater.exe");
@@ -2234,11 +2369,11 @@ mod tests {
         };
         assert!(build_command(&escaped_layout, &flat_argv, &work_dir, true).is_err());
 
-        let mut forced_argv = build_apply_argv(&flat_layout.install_root, Some("stable"));
+        let mut forced_argv = build_apply_argv(&flat_layout.install_root, Some("stable"), false);
         forced_argv.push(OsString::from("--force"));
         assert!(build_command(&flat_layout, &forced_argv, &work_dir, true).is_err());
-        let local_argv = build_apply_argv(&flat_layout.install_root, Some("local"));
-        assert!(build_command(&flat_layout, &local_argv, &work_dir, true).is_err());
+        let local_argv = build_apply_argv(&flat_layout.install_root, Some("local"), true);
+        assert!(build_command(&flat_layout, &local_argv, &work_dir, true).is_ok());
 
         // Version-pinned install rejects mismatched version pointers and accepts a
         // BOM-prefixed active-version.json with PascalCase/snake_case keys.
@@ -2362,18 +2497,26 @@ mod tests {
         assert!(block_on(run_request(req, &overlay_layout, &ok_overlay_exec)).is_ok());
         assert_eq!(ok_overlay_exec.calls().len(), 2);
 
-        // Local channel returned by check is rejected even when no channel was requested.
-        let local_check_exec = ScriptedExecutor::new(vec![ok_json(&check_fixture(
-            "local",
-            "installed",
-            "1.2.0",
-            "1.3.0",
-            true,
-            true,
-        ))]);
+        // Local channel returned by check is accepted and pinned on apply.
+        let local_check_exec = ScriptedExecutor::new(vec![
+            ok_json(&check_fixture(
+                "local",
+                "installed",
+                "1.2.0",
+                "1.3.0",
+                true,
+                true,
+            )),
+            ok_json(&json!({
+                "success": true,
+                "channel": "local",
+                "fromVersion": "1.2.0",
+                "toVersion": "1.3.0"
+            })),
+        ]);
         let req = parse_request("ota.apply", &alias_args).expect("alias syntax");
-        assert!(block_on(run_request(req, &pinned_layout, &local_check_exec)).is_err());
-        assert_eq!(local_check_exec.calls().len(), 1);
+        assert!(block_on(run_request(req, &pinned_layout, &local_check_exec)).is_ok());
+        assert_eq!(local_check_exec.calls().len(), 2);
 
         // Same-version reinstall runs only when the engine marks the signed check available.
         let same_ver_args = json!({
@@ -2516,8 +2659,8 @@ mod tests {
         let payload = b"MZ-fake-updater-payload-0123456789";
         fs::write(&layout.updater_path, payload).expect("write updater payload");
 
-        let check_argv = build_check_argv(&layout.install_root, Some("stable"));
-        let apply_argv = build_apply_argv(&layout.install_root, Some("stable"));
+        let check_argv = build_check_argv(&layout.install_root, Some("stable"), false);
+        let apply_argv = build_apply_argv(&layout.install_root, Some("stable"), false);
 
         // Windows apply detaches on drop; check and non-Windows keep kill_on_drop(true).
         assert!(!kill_on_drop_for_exec(&apply_argv, true));
@@ -2533,7 +2676,7 @@ mod tests {
         assert!(prepare_windows_apply_command(&layout, &forced_argv, &temp_root).is_err());
         let other_root = temp.path().join("other-root");
         fs::create_dir_all(&other_root).expect("create other root");
-        let wrong_root_argv = build_apply_argv(&other_root, Some("stable"));
+        let wrong_root_argv = build_apply_argv(&other_root, Some("stable"), false);
         assert!(prepare_windows_apply_command(&layout, &wrong_root_argv, &temp_root).is_err());
         let inside_temp = layout.install_root.join("nested-temp");
         fs::create_dir_all(&inside_temp).expect("create inside temp");
@@ -2741,7 +2884,7 @@ mod tests {
                 updater_path: linked_sub.join("mpt-updater.exe"),
                 install_root: layout.install_root.clone(),
             };
-            let linked_argv = build_apply_argv(&linked_layout.install_root, Some("stable"));
+            let linked_argv = build_apply_argv(&linked_layout.install_root, Some("stable"), false);
             assert!(
                 prepare_windows_apply_command(&linked_layout, &linked_argv, &temp_root).is_err()
             );

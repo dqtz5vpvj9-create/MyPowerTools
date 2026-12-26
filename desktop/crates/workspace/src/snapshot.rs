@@ -664,7 +664,7 @@ pub(crate) fn tool_status(raw: &str) -> ToolStatusInfo {
                 "attention" | "needs_attention" | "needs-attention" | "待处理" | "需要关注" => {
                     "需关注"
                 }
-                _ => "降级",
+                _ => "部分异常",
             }
             .to_string(),
             tone: Tone::Warning,
@@ -1114,14 +1114,14 @@ fn system_title(route: &str) -> Option<&'static str> {
         "system" => "系统状态",
         "settings" => "设置",
         "activity" => "活动记录",
-        "diagnostics" => "诊断",
+        "diagnostics" => "系统检测",
         "logs" => "运行日志",
-        "palette" => "命令面板",
+        "palette" => "快捷搜索",
         "shortcuts" => "快捷键",
-        "modules" => "模块管理",
+        "modules" => "功能组件",
         "services" => "后台服务",
-        "packages" => "工具包",
-        "permissions" => "权限",
+        "packages" => "更新与安装包",
+        "permissions" => "权限记录",
         "ddns" => "动态域名解析",
         _ => return None,
     })

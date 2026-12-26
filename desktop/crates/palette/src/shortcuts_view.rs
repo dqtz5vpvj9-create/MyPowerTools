@@ -248,18 +248,17 @@ impl ShortcutsState {
                     .children(|ui| {
                         ui.column().fill().gap(3).children(|ui| {
                             ui.heading("快捷键设置");
-                            ui.text("统一管理后台全局、应用内与工具级快捷键；默认配置与用户覆盖分离存储，hotkeys.json 由 Runner 独占写入。")
+                            ui.text("统一管理全局和软件内的快捷键，修改后会自动保存并生效。")
                                 .text_sm()
                                 .muted();
                         });
                         ui.row().gap(6).items_center().children(|ui| {
                             if data.busy {
-                                ui.badge("正在应用…").primary();
+                                ui.badge("正在保存…").primary();
                             }
-                            ui.badge(format_args!("r{}", data.revision));
                             ui.badge(platform_label(&data.platform));
                             if ui
-                                .button("返回命令面板")
+                                .button("返回快捷搜索")
                                 .outline()
                                 .small()
                                 .disabled(was_recording)
@@ -367,10 +366,7 @@ impl ShortcutsState {
                                 next_undo: None,
                                 was_undo: true,
                             });
-                            self.status = format!(
-                                "已提交撤销请求（基于版本 r{}），等待宿主确认。",
-                                data.revision
-                            );
+                            self.status = "正在撤销上次修改…".to_owned();
                             emitted = Some((
                                 "shortcuts.apply".to_owned(),
                                 json!({
@@ -416,18 +412,18 @@ impl ShortcutsState {
                                 .justify_between()
                                 .items_center()
                                 .children(|ui| {
-                                    ui.text("导出 / 导入快捷键配置（schemaVersion: 1，仅含按键绑定，不含参数与凭据）")
+                                    ui.text("导出或导入快捷键备份（仅包含按键设置）")
                                         .text_sm()
                                         .font_semibold();
                                     if ui
-                                        .button("复制导出 JSON")
+                                        .button("复制备份内容")
                                         .icon(IconName::Copy)
                                         .outline()
                                         .small()
                                         .clicked()
                                     {
                                         ui.copy_text(&export_payload);
-                                        self.transfer_message = "已复制导出 JSON。".to_owned();
+                                        self.transfer_message = "已复制快捷键备份。".to_owned();
                                         self.transfer_is_error = false;
                                     }
                                 });
@@ -436,13 +432,13 @@ impl ShortcutsState {
                                 .mono()
                                 .read_only()
                                 .w_fill()
-                                .aria_label("导出 JSON");
+                                .aria_label("备份内容");
                             ui.textarea(&mut self.import_text)
-                                .placeholder("粘贴 schemaVersion: 1 的 JSON 内容进行校验并导入…")
+                                .placeholder("粘贴之前导出的快捷键备份内容…")
                                 .multiline(3)
                                 .mono()
                                 .w_fill()
-                                .aria_label("导入 JSON");
+                                .aria_label("导入内容");
                             ui.row()
                                 .w_fill()
                                 .justify_between()
@@ -456,12 +452,12 @@ impl ShortcutsState {
                                         };
                                         ui.text(&self.transfer_message).text_sm().text_color(color);
                                     } else {
-                                        ui.text("未知工具的操作 ID 将在导入时安全保留。")
+                                        ui.text("导入后会自动更新对应快捷键。")
                                             .text_sm()
                                             .muted();
                                     }
                                     if ui
-                                        .button("校验并导入")
+                                        .button("导入设置")
                                         .primary()
                                         .small()
                                         .disabled(data.busy || self.import_text.trim().is_empty())
@@ -490,13 +486,11 @@ impl ShortcutsState {
                                                     was_undo: false,
                                                 });
                                                 self.transfer_message = format!(
-                                                    "已校验通过 {count} 项绑定并提交应用请求。"
+                                                    "已检查通过 {count} 项快捷键，正在保存…"
                                                 );
                                                 self.transfer_is_error = false;
-                                                self.status = format!(
-                                                    "已提交导入（{count} 项，基于版本 r{}）。",
-                                                    data.revision
-                                                );
+                                                self.status =
+                                                    format!("正在导入 {count} 项快捷键…");
                                                 emitted = Some((
                                                     "shortcuts.apply".to_owned(),
                                                     json!({
@@ -535,7 +529,7 @@ impl ShortcutsState {
                                 if filtered.is_empty() {
                                     ui.column().w_fill().h(200).children(|ui| {
                                         let (title, desc) = if data.shortcuts.is_empty() {
-                                            ("暂无可配置快捷键", "当前快照未包含任何快捷键声明。")
+                                            ("暂无可配置快捷键", "暂时没有可设置的快捷键。")
                                         } else {
                                             ("没有匹配的快捷键", "请调整搜索关键词、工具或状态筛选条件。")
                                         };
@@ -682,14 +676,10 @@ impl ShortcutsState {
             }
             if resolved.was_undo {
                 self.last_undo_edits = None;
-                self.status =
-                    "已撤销上次修改（版本已更新）。应用快捷键立即生效，系统级快捷键请查看列表结果。"
-                        .to_owned();
+                self.status = "已撤销上次修改，新设置已生效。".to_owned();
             } else {
                 self.last_undo_edits = resolved.next_undo;
-                self.status =
-                    "已保存（版本已更新）。应用快捷键立即生效，系统级快捷键请查看列表中注册结果。"
-                        .to_owned();
+                self.status = "快捷键已保存并生效。".to_owned();
             }
         } else if !data.error.is_empty()
             && (data.error != pending.error_before || (pending.saw_busy && !data.busy))
@@ -697,9 +687,9 @@ impl ShortcutsState {
             let resolved = self.pending_apply.take().expect("checked above");
             self.last_undo_edits = resolved.previous_undo;
             self.status = if resolved.was_undo {
-                "撤销未确认：请查看上方错误或刷新最新配置；可重试撤销。".to_owned()
+                "撤销失败，请查看上方提示后重试。".to_owned()
             } else {
-                "保存未确认：请查看上方错误或刷新最新配置；已保留您输入的草稿。".to_owned()
+                "保存失败，请查看上方提示，你输入的内容已保留。".to_owned()
             };
         }
     }
@@ -779,13 +769,13 @@ impl ShortcutsState {
         }
         if let Some(winner) = &row.overridden_by {
             ui.alert(format_args!(
-                "当前平台与同作用域操作存在冲突，且已被更高优先级的“{winner}”覆盖（用户覆盖优先于默认配置，其次按操作 ID 排序）。"
+                "当前快捷键与“{winner}”冲突，按键时将优先触发“{winner}”。"
             ))
             .warning()
             .title("已被覆盖");
         } else if !row.overrides.is_empty() {
             ui.alert(format_args!(
-                "当前操作在同作用域中优先覆盖：{}。",
+                "当前快捷键与 {} 冲突，按键时将优先触发本项。",
                 row.overrides.join("、")
             ))
             .warning()
@@ -858,7 +848,7 @@ impl ShortcutsState {
             .disabled(data.busy || was_recording)
             .children(|ui| {
                 ui.key((spec.id.as_str(), self.editor_platform.as_str()), |ui| {
-                    ui.field("按键绑定（每行一个备选组合键，非多步连击）")
+                    ui.field("快捷键（每行一个组合键）")
                         .when_some(initial_parsed.as_ref().err().cloned(), |f, err| f.error(err))
                         .children(|ui| {
                             ui.textarea(&mut draft)
@@ -898,13 +888,13 @@ impl ShortcutsState {
                 .children(|ui| {
                     if let Some(winner) = &resolution.overridden_by {
                         ui.text(format_args!(
-                            "预览冲突：保存后将被“{winner}”覆盖（同作用域重叠，对方同为用户覆盖且操作 ID 更靠前）。"
+                            "快捷键冲突：保存后将被“{winner}”优先占用。"
                         ))
                         .text_sm()
                         .text_color(t.warning);
                     } else if !resolution.overrides.is_empty() {
                         ui.text(format_args!(
-                            "预览冲突：保存后将覆盖 {}（不同非活动工具可共用同一按键）。",
+                            "快捷键冲突：保存后将优先覆盖 {}。",
                             resolution.overrides.join("、")
                         ))
                         .text_sm()
@@ -962,10 +952,7 @@ impl ShortcutsState {
                         next_undo: Some(next_undo),
                         was_undo: false,
                     });
-                    self.status = format!(
-                        "已提交“{}”的绑定变更（基于版本 r{}）。",
-                        spec.title, data.revision
-                    );
+                    self.status = format!("正在保存“{}”的快捷键…", spec.title);
                     emitted = Some((
                         "shortcuts.apply".to_owned(),
                         json!({
@@ -1001,10 +988,9 @@ impl ShortcutsState {
                         was_undo: false,
                     });
                     self.status = format!(
-                        "已提交{}“{}”（基于版本 r{}）。",
+                        "正在{}“{}”…",
                         if disabled { "启用" } else { "禁用" },
-                        spec.title,
-                        data.revision
+                        spec.title
                     );
                     emitted = Some((
                         "shortcuts.apply".to_owned(),
@@ -1039,10 +1025,7 @@ impl ShortcutsState {
                         next_undo: Some(next_undo),
                         was_undo: false,
                     });
-                    self.status = format!(
-                        "已提交恢复默认（保留遗留命令参数，基于版本 r{}）。",
-                        data.revision
-                    );
+                    self.status = "正在恢复默认快捷键…".to_owned();
                     emitted = Some((
                         "shortcuts.apply".to_owned(),
                         json!({
@@ -1053,14 +1036,14 @@ impl ShortcutsState {
                 }
 
                 if ui
-                    .button("重置草稿")
+                    .button("放弃修改")
                     .ghost()
                     .small()
                     .disabled(data.busy)
                     .clicked()
                 {
                     self.drafts.remove(&key);
-                    self.status = "已还原当前平台的编辑草稿。".to_owned();
+                    self.status = "已放弃当前未保存的修改。".to_owned();
                 }
             });
 

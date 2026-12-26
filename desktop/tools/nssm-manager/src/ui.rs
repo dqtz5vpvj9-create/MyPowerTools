@@ -30,11 +30,11 @@ use crate::validation::{
 const TABS: &[(usize, &str)] = &[
     (0, "应用"),
     (1, "服务"),
-    (2, "I/O"),
-    (3, "轮转"),
+    (2, "输入输出"),
+    (3, "日志轮转"),
     (4, "退出与停止"),
-    (5, "Hooks"),
-    (6, "兼容与预览"),
+    (5, "事件脚本"),
+    (6, "迁移与预览"),
 ];
 
 const STARTUP_OPTIONS: &[(NssmStartupType, &str)] = &[
@@ -45,27 +45,27 @@ const STARTUP_OPTIONS: &[(NssmStartupType, &str)] = &[
 ];
 
 const EXIT_ACTION_OPTIONS: &[(NssmExitAction, &str)] = &[
-    (NssmExitAction::Restart, "重启 (Restart)"),
-    (NssmExitAction::Ignore, "忽略 (Ignore)"),
-    (NssmExitAction::Exit, "退出 (Exit)"),
-    (NssmExitAction::Suicide, "强制退出 (Suicide)"),
+    (NssmExitAction::Restart, "自动重启"),
+    (NssmExitAction::Ignore, "忽略"),
+    (NssmExitAction::Exit, "停止服务"),
+    (NssmExitAction::Suicide, "强制退出"),
 ];
 
 const PRIORITY_OPTIONS: &[(usize, &str)] = &[
-    (0, "REALTIME_PRIORITY_CLASS"),
-    (1, "HIGH_PRIORITY_CLASS"),
-    (2, "ABOVE_NORMAL_PRIORITY_CLASS"),
-    (3, "NORMAL_PRIORITY_CLASS"),
-    (4, "BELOW_NORMAL_PRIORITY_CLASS"),
-    (5, "IDLE_PRIORITY_CLASS"),
+    (0, "实时"),
+    (1, "高"),
+    (2, "高于正常"),
+    (3, "正常"),
+    (4, "低于正常"),
+    (5, "低（空闲）"),
 ];
 
 const HOOK_EVENT_OPTIONS: &[(usize, &str)] = &[
-    (0, "Start"),
-    (1, "Stop"),
-    (2, "Exit"),
-    (3, "Power"),
-    (4, "Rotate"),
+    (0, "启动"),
+    (1, "停止"),
+    (2, "退出"),
+    (3, "电源"),
+    (4, "日志轮转"),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -107,15 +107,15 @@ impl ServiceStateFilter {
     }
 }
 
-const DEFAULT_STATUS_MESSAGE: &str = "正在准备加载 Windows 服务列表，也可点击「刷新」。";
+const DEFAULT_STATUS_MESSAGE: &str = "正在加载 Windows 服务列表，也可点击「刷新」。";
 const DEFAULT_COMPAT_NOTE: &str = "选择服务后查看运行状态与基本信息。";
-const NATIVE_SERVICE_NOTE: &str = "这是 Windows 原生服务，当前可直接查看运行状态与基本信息。";
+const NATIVE_SERVICE_NOTE: &str = "这是 Windows 系统服务，可直接查看运行状态与基本信息。";
 const LIST_GUIDANCE_NOTE: &str =
-    "可按名称、路径或状态筛选；修改、删除及高风险变更前会先展示影响预览。";
-const FOOTER_GUIDANCE_NOTE: &str = "提交修改前会先展示影响预览；重要变更需勾选确认后再执行。";
+    "可按名称、路径或状态筛选；修改或删除前会先展示影响预览。";
+const FOOTER_GUIDANCE_NOTE: &str = "保存修改前会先展示影响预览，确认后再执行。";
 const EMPTY_LIST_TITLE: &str = "暂无可显示服务";
 const EMPTY_LIST_DESC: &str =
-    "点击「刷新」读取本机 Windows 服务列表，也可点击「新建服务」创建托管服务。";
+    "点击「刷新」获取本机服务列表，也可点击「新建服务」创建服务。";
 
 #[derive(Debug, Clone)]
 struct EditorDraft {
@@ -126,6 +126,7 @@ struct EditorDraft {
     app_parameters: String,
     app_directory: String,
     service_account: String,
+    service_password: String,
     startup_type: NssmStartupType,
     interactive: bool,
     depend_on_service_text: String,
@@ -193,6 +194,7 @@ impl EditorDraft {
             app_parameters: cfg.app_parameters.clone(),
             app_directory: cfg.app_directory.clone(),
             service_account: cfg.service_account.clone(),
+            service_password: String::new(),
             startup_type: cfg.startup_type,
             interactive: cfg.interactive,
             depend_on_service_text: cfg.depend_on_service.join("\n"),
@@ -504,7 +506,7 @@ impl Page {
                 && self.invalidate_pending_if_drifted(None)
             {
                 self.status_message =
-                    "服务 ImagePath 已变化，待确认操作已失效，请重新预览并确认。".to_string();
+                    "服务启动路径已变化，待确认操作已失效，请重新预览并确认。".to_string();
             }
             return;
         }
@@ -525,9 +527,9 @@ impl Page {
                 self.reset_confirmation();
             }
             if is_uac_cancelled(err) {
-                self.status_message = "已取消 Windows 管理员授权，服务未发生更改。".to_string();
+                self.status_message = "已取消系统权限确认，服务未发生更改。".to_string();
             } else {
-                self.status_message = format!("命令失败：{err}");
+                self.status_message = format!("操作失败：{err}");
             }
             return;
         }
@@ -550,9 +552,9 @@ impl Page {
                 }
                 let plat = self.platform_label.as_deref().unwrap_or("unknown");
                 self.status_message = if self.supported_platform == Some(false) {
-                    format!("运行平台：{plat} · 仅支持浏览，无法直接读取 Windows 服务。")
+                    format!("当前系统：{plat} · 仅支持查看，暂不支持管理 Windows 服务。")
                 } else {
-                    format!("运行平台：{plat} · 可直接读取 Windows 服务列表。")
+                    format!("当前系统：{plat} · 可正常管理 Windows 服务。")
                 };
             }
             "nssm-manager.list" => {
@@ -616,20 +618,20 @@ impl Page {
                         .count();
                     let native_count = self.services.len() - compat_count;
                     self.status_message = if drifted_image {
-                        "服务 ImagePath 已变化，待确认操作已失效，请重新预览并确认。".to_string()
+                        "服务启动路径已变化，待确认操作已失效，请重新预览并确认。".to_string()
                     } else if self.services.is_empty() {
                         "当前未发现可显示的服务，可点击「刷新」重试。".to_string()
                     } else if compat_count > 0 && native_count > 0 {
                         format!(
-                            "已加载 {} 个服务（{} 个 NSSM 兼容，{} 个系统原生）。",
+                            "已加载 {} 个服务（{} 个自定义托管，{} 个系统服务）。",
                             self.services.len(),
                             compat_count,
                             native_count
                         )
                     } else if native_count > 0 {
-                        format!("当前无自定义 NSSM 服务，已直接显示 {native_count} 个系统原生服务。")
+                        format!("当前没有自定义服务，已显示 {native_count} 个系统服务。")
                     } else {
-                        format!("已发现 {compat_count} 个 NSSM 兼容服务。")
+                        format!("已发现 {compat_count} 个托管服务。")
                     };
                 }
             }
@@ -644,10 +646,10 @@ impl Page {
                     self.reload_selected_hook_command();
                     self.compatibility_note = match self.selected_snapshot() {
                         Some(svc) if svc.is_managed_by_c_sharp => {
-                            "当前服务由 nssm-manager.exe 托管。".to_string()
+                            "当前服务已由本工具托管。".to_string()
                         }
                         Some(svc) => format!(
-                            "当前 ImagePath：{}\n可先检查配置，再显式迁移并保留回滚快照。",
+                            "当前启动路径：{}\n可先检查配置，再迁移到本工具托管（会自动保留恢复备份）。",
                             svc.image_path
                         ),
                         None => "已加载服务配置。".to_string(),
@@ -679,9 +681,9 @@ impl Page {
                 if valid {
                     self.local_error = None;
                     self.status_message = if warn_count > 0 {
-                        format!("后端校验通过（含 {warn_count} 条建议提示）。")
+                        format!("配置检查通过（含 {warn_count} 条建议提示）。")
                     } else {
-                        "后端校验通过。".to_string()
+                        "配置检查通过。".to_string()
                     };
                 }
             }
@@ -691,12 +693,14 @@ impl Page {
                     self.selected_service_name = Some(installed_name.clone());
                     self.pending_get_after_refresh = Some(installed_name);
                 }
+                self.draft.service_password.clear();
                 self.is_new = false;
                 self.clear_impact();
                 self.status_message = "服务创建已完成。".to_string();
                 self.pending_refresh_after_write = true;
             }
             "nssm-manager.apply" => {
+                self.draft.service_password.clear();
                 self.pending_get_after_refresh = self.current_service_name();
                 self.clear_impact();
                 self.status_message = "服务配置已更新。".to_string();
@@ -712,19 +716,19 @@ impl Page {
                 self.pending_refresh_after_write = true;
             }
             "nssm-manager.control" => {
-                self.status_message = "服务状态控制命令已执行。".to_string();
+                self.status_message = "服务状态已更新。".to_string();
                 self.pending_refresh_after_write = true;
             }
             "nssm-manager.migrate" => {
                 self.pending_get_after_refresh = self.current_service_name();
                 self.clear_impact();
-                self.status_message = "迁移完成，服务已由 nssm-manager.exe 托管。".to_string();
+                self.status_message = "迁移完成，服务已由本工具托管。".to_string();
                 self.pending_refresh_after_write = true;
             }
             "nssm-manager.rollback" => {
                 self.pending_get_after_refresh = self.current_service_name();
                 self.clear_impact();
-                self.status_message = "已恢复迁移前宿主、配置与服务状态。".to_string();
+                self.status_message = "已恢复迁移前的配置与服务状态。".to_string();
                 self.pending_refresh_after_write = true;
             }
             _ => {}
@@ -751,7 +755,7 @@ impl Page {
                     ui.spinner();
                     ui.badge("处理中").primary();
                 } else if self.supported_platform == Some(false) {
-                    ui.badge("仅浏览").warning();
+                    ui.badge("仅查看").warning();
                 } else if !self.services.is_empty() {
                     ui.badge("已就绪").success();
                 } else {
@@ -881,11 +885,11 @@ impl Page {
                             let bg_color = if is_selected { t.muted } else { t.surface };
                             let tone = state_tone(svc.state);
                             let kind_label = if !svc.is_nssm_compatible {
-                                "原生"
+                                "系统"
                             } else if svc.is_managed_by_c_sharp {
-                                "托管"
+                                "已托管"
                             } else {
-                                "NSSM"
+                                "可迁移"
                             };
                             let path_preview = if !svc.application.is_empty() {
                                 svc.application.as_str()
@@ -970,7 +974,7 @@ impl Page {
                             } else {
                                 svc.display_name.as_str()
                             };
-                            self.status_message = format!("已选择系统服务 {display}（只读浏览）。");
+                            self.status_message = format!("已选择系统服务 {display}。");
                         }
                     }
                 }
@@ -1015,12 +1019,12 @@ impl Page {
         };
 
         let subtitle = if self.is_new {
-            "填写服务名、程序路径与参数，提交前会先展示变更影响预览。".to_string()
+            "填写服务名和程序路径，保存前会先展示影响预览。".to_string()
         } else if let Some(svc) = &selected {
             if svc.is_nssm_compatible {
                 format!("{} · {}", svc.name, svc.startup_type.label_zh())
             } else {
-                format!("{} · Windows 原生服务", svc.name)
+                format!("{} · Windows 系统服务", svc.name)
             }
         } else {
             "从左侧选择服务，或点击上方「新建服务」。".to_string()
@@ -1029,17 +1033,17 @@ impl Page {
         let state = selected.as_ref().map(|s| s.state).unwrap_or(NssmServiceState::Unknown);
         let pid_text = match &selected {
             Some(svc) if svc.process_id > 0 => format!("PID {}", svc.process_id),
-            Some(_) => "无活动子进程".to_string(),
+            Some(_) => "未运行".to_string(),
             None => String::new(),
         };
         let host_text = if self.is_new {
-            "将由 nssm-manager.exe 托管".to_string()
+            "将由本工具托管".to_string()
         } else if selected.as_ref().is_some_and(|s| s.is_managed_by_c_sharp) {
-            "nssm-manager.exe".to_string()
+            "本工具托管".to_string()
         } else if selected.as_ref().is_some_and(|s| !s.is_nssm_compatible) {
-            "Windows 原生服务（只读浏览）".to_string()
+            "Windows 系统服务".to_string()
         } else if selected.is_some() {
-            "原版 NSSM 兼容宿主".to_string()
+            "外部 NSSM 托管".to_string()
         } else {
             "—".to_string()
         };
@@ -1088,7 +1092,7 @@ impl Page {
                     });
                 });
                 ui.row().w_fill().gap(6).items_center().children(|ui| {
-                    ui.text("宿主：").text_sm().muted();
+                    ui.text("托管方式：").text_sm().muted();
                     ui.text(host_text).text_sm().font_semibold().truncate().w_fill();
                     if let Some(sel) = &selected {
                         if !sel.image_path.is_empty() {
@@ -1101,7 +1105,7 @@ impl Page {
                     }
                 });
                 if is_native_selected {
-                    ui.text("当前为原生系统服务只读视图，可直接查看状态与路径信息；自定义托管服务支持启停与参数编辑。")
+                    ui.text("这是 Windows 系统服务，可在此查看运行状态与路径；如需托管自定义程序，可点击「新建服务」。")
                         .text_sm()
                         .muted();
                 } else {
@@ -1213,7 +1217,7 @@ impl Page {
             .children(|ui| {
                 ui.row().w_fill().justify_between().items_center().children(|ui| {
                     ui.text("服务基本信息").font_semibold();
-                    ui.badge("只读视图").tone(Tone::Neutral);
+                    ui.badge("系统服务").tone(Tone::Neutral);
                 });
                 ui.row().w_fill().h(1).bg(t.border);
                 ui.column()
@@ -1247,7 +1251,7 @@ impl Page {
                             ui.text(image_label).text_sm().mono();
                         });
                     });
-                ui.text("这是 Windows 原生服务，当前页面可直接查看状态并按状态筛选；如需托管自定义程序并配置日志轮转或退出重启，可点击上方「新建服务」。")
+                ui.text("这是 Windows 系统服务，可在此查看状态；如需托管自定义程序，可点击上方「新建服务」。")
                     .text_sm()
                     .muted();
             });
@@ -1281,7 +1285,7 @@ impl Page {
                     .small()
                     .w_fill();
             });
-            ui.field("CPU 亲和性").children(|ui| {
+            ui.field("CPU 核心限制").children(|ui| {
                 ui.row().w_fill().gap(8).items_center().children(|ui| {
                     if ui.checkbox(&mut self.draft.affinity_all, "全部 CPU").changed()
                         && self.draft.affinity_all
@@ -1297,15 +1301,15 @@ impl Page {
                 });
             });
         });
-        ui.collapsible("环境变量 (KEY=VALUE)").children(|ui| {
-            ui.field("替换环境块 (AppEnvironment)").children(|ui| {
+        ui.collapsible("环境变量").children(|ui| {
+            ui.field("替换全部环境变量").children(|ui| {
                 ui.textarea(&mut self.draft.env_replace_text)
                     .placeholder("每行一项 KEY=VALUE")
                     .mono()
                     .multiline(3)
                     .w_fill();
             });
-            ui.field("追加环境变量 (AppEnvironmentExtra)").children(|ui| {
+            ui.field("追加环境变量").children(|ui| {
                 ui.textarea(&mut self.draft.env_extra_text)
                     .placeholder("每行一项 KEY=VALUE")
                     .mono()
@@ -1350,7 +1354,7 @@ impl Page {
                 .trim()
                 .eq_ignore_ascii_case("LocalSystem");
         ui.field("登录账户")
-            .description("密码不会写入明文配置、预览或日志；当前界面不直接保存明文密码。")
+            .description("自定义账户密码会通过系统安全通道加密传递，不会明文保存或显示。")
             .children(|ui| {
                 ui.text_input(&mut self.draft.service_account)
                     .placeholder(r"LocalSystem 或 DOMAIN\User")
@@ -1358,27 +1362,42 @@ impl Page {
                     .small()
                     .w_fill();
             });
-        ui.checkbox(&mut self.draft.interactive, "交互式服务（仅 LocalSystem）")
+        if is_local_system {
+            if !self.draft.service_password.is_empty() {
+                self.draft.service_password.clear();
+            }
+        } else {
+            ui.field("账户密码")
+                .description("输入该账户的登录密码，留空则保持原密码不变。")
+                .children(|ui| {
+                    ui.text_input(&mut self.draft.service_password)
+                        .password()
+                        .placeholder("输入自定义账户密码（留空则不修改）")
+                        .small()
+                        .w_fill();
+                });
+        }
+        ui.checkbox(&mut self.draft.interactive, "允许与桌面交互（仅 LocalSystem 账户）")
             .disabled(!is_local_system);
         if !is_local_system && self.draft.interactive {
             self.draft.interactive = false;
         }
-        ui.collapsible("依赖项与 SCM 环境").children(|ui| {
-            ui.field("依赖服务 (DependOnService)").children(|ui| {
+        ui.collapsible("服务依赖与环境").children(|ui| {
+            ui.field("依赖的服务").children(|ui| {
                 ui.textarea(&mut self.draft.depend_on_service_text)
                     .placeholder("每行一个服务名")
                     .mono()
                     .multiline(2)
                     .w_fill();
             });
-            ui.field("依赖组 (DependOnGroup)").children(|ui| {
+            ui.field("依赖的服务组").children(|ui| {
                 ui.textarea(&mut self.draft.depend_on_group_text)
                     .placeholder("每行一个组名")
                     .mono()
                     .multiline(2)
                     .w_fill();
             });
-            ui.field("SCM Environment").children(|ui| {
+            ui.field("系统服务环境变量").children(|ui| {
                 ui.textarea(&mut self.draft.service_env_text)
                     .placeholder("每行一项 KEY=VALUE")
                     .mono()
@@ -1389,14 +1408,14 @@ impl Page {
     }
 
     fn render_tab_io(&mut self, ui: &mut Ui<'_>) {
-        ui.field("标准输入文件 (AppStdin)").children(|ui| {
+        ui.field("标准输入文件").children(|ui| {
             ui.text_input(&mut self.draft.app_stdin)
                 .placeholder(r"可选，如 C:\logs\in.txt")
                 .mono()
                 .small()
                 .w_fill();
         });
-        ui.field("标准输出文件 (AppStdout)").children(|ui| {
+        ui.field("标准输出日志文件").children(|ui| {
             ui.text_input(&mut self.draft.app_stdout)
                 .placeholder(r"C:\logs\stdout.log")
                 .mono()
@@ -1405,9 +1424,9 @@ impl Page {
         });
         ui.checkbox(
             &mut self.draft.stdout_copy_and_truncate,
-            "stdout 使用 copy-and-truncate",
+            "输出日志切分时先复制再清空原文件",
         );
-        ui.field("标准错误文件 (AppStderr)").children(|ui| {
+        ui.field("错误输出日志文件").children(|ui| {
             ui.text_input(&mut self.draft.app_stderr)
                 .placeholder(r"C:\logs\stderr.log")
                 .mono()
@@ -1416,19 +1435,19 @@ impl Page {
         });
         ui.checkbox(
             &mut self.draft.stderr_copy_and_truncate,
-            "stderr 使用 copy-and-truncate",
+            "错误日志切分时先复制再清空原文件",
         );
-        ui.checkbox(&mut self.draft.no_console, "以无控制台模式启动目标应用");
+        ui.checkbox(&mut self.draft.no_console, "隐藏命令行窗口运行");
 
-        ui.collapsible("高级 Win32 文件打开参数").children(|ui| {
-            ui.text("数值与 NSSM 注册表参数一一对应。").text_sm().muted();
+        ui.collapsible("高级文件参数").children(|ui| {
+            ui.text("一般保持默认即可，无需修改。").text_sm().muted();
             ui.grid_cols(4).gap(8).children(|ui| {
-                ui.text("流").text_sm().font_semibold();
-                ui.text("ShareMode").text_sm().muted();
-                ui.text("Disposition").text_sm().muted();
-                ui.text("Flags").text_sm().muted();
+                ui.text("文件流").text_sm().font_semibold();
+                ui.text("共享方式").text_sm().muted();
+                ui.text("打开方式").text_sm().muted();
+                ui.text("属性标记").text_sm().muted();
 
-                ui.text("stdin").text_sm();
+                ui.text("标准输入").text_sm();
                 ui.number_input(&mut self.draft.app_stdin_share, 0..=7).small().w_fill();
                 ui.number_input(&mut self.draft.app_stdin_disposition, 1..=5).small().w_fill();
                 ui.number_input(&mut self.draft.app_stdin_flags, 0..=u32::MAX)
@@ -1436,7 +1455,7 @@ impl Page {
                     .small()
                     .w_fill();
 
-                ui.text("stdout").text_sm();
+                ui.text("标准输出").text_sm();
                 ui.number_input(&mut self.draft.app_stdout_share, 0..=7).small().w_fill();
                 ui.number_input(&mut self.draft.app_stdout_disposition, 1..=5).small().w_fill();
                 ui.number_input(&mut self.draft.app_stdout_flags, 0..=u32::MAX)
@@ -1444,7 +1463,7 @@ impl Page {
                     .small()
                     .w_fill();
 
-                ui.text("stderr").text_sm();
+                ui.text("错误输出").text_sm();
                 ui.number_input(&mut self.draft.app_stderr_share, 0..=7).small().w_fill();
                 ui.number_input(&mut self.draft.app_stderr_disposition, 1..=5).small().w_fill();
                 ui.number_input(&mut self.draft.app_stderr_flags, 0..=u32::MAX)
@@ -1456,26 +1475,26 @@ impl Page {
     }
 
     fn render_tab_rotation(&mut self, ui: &mut Ui<'_>) {
-        ui.checkbox(&mut self.draft.rotate_files, "服务启动前轮转日志 (AppRotateFiles)");
-        ui.checkbox(&mut self.draft.rotate_online, "运行期间在线轮转 (AppRotateOnline)")
+        ui.checkbox(&mut self.draft.rotate_files, "启动前自动切分旧日志");
+        ui.checkbox(&mut self.draft.rotate_online, "运行期间自动切分日志")
             .disabled(!self.draft.rotate_files);
-        ui.checkbox(&mut self.draft.timestamp_log, "为每行日志添加时间戳 (AppTimestampLog)");
+        ui.checkbox(&mut self.draft.timestamp_log, "为每行日志加上时间");
         ui.grid_cols(3).gap(10).children(|ui| {
-            ui.field("最小大小（字节）").children(|ui| {
+            ui.field("触发切分的最小体积（字节）").children(|ui| {
                 ui.number_input(&mut self.draft.rotate_bytes, 0..=u64::MAX)
                     .no_steppers()
                     .small()
                     .w_fill()
                     .disabled(!self.draft.rotate_files);
             });
-            ui.field("最小年龄（秒）").children(|ui| {
+            ui.field("触发切分的最短时长（秒）").children(|ui| {
                 ui.number_input(&mut self.draft.rotate_seconds, 0..=u32::MAX)
                     .no_steppers()
                     .small()
                     .w_fill()
                     .disabled(!self.draft.rotate_files);
             });
-            ui.field("轮转延迟（毫秒）").children(|ui| {
+            ui.field("切分后等待时间（毫秒）").children(|ui| {
                 ui.number_input(&mut self.draft.rotate_delay_ms, 0..=u32::MAX)
                     .no_steppers()
                     .small()
@@ -1490,7 +1509,7 @@ impl Page {
                 .small()
                 .w(220);
         });
-        ui.field("按退出码规则 (每行 CODE=ACTION)").children(|ui| {
+        ui.field("按退出码设置动作（每行如 0=Exit）").children(|ui| {
             ui.textarea(&mut self.draft.exit_rules_text)
                 .placeholder("例如：0=Exit\n1=Restart")
                 .mono()
@@ -1504,35 +1523,35 @@ impl Page {
                     .small()
                     .w_fill();
             });
-            ui.field("启动节流（毫秒）").children(|ui| {
+            ui.field("频繁重启保护间隔（毫秒）").children(|ui| {
                 ui.number_input(&mut self.draft.throttle_delay_ms, 0..=u32::MAX)
                     .no_steppers()
                     .small()
                     .w_fill();
             });
         });
-        ui.field("停止方法跳过位掩码 (AppStopMethodSkip)").children(|ui| {
+        ui.field("跳过停止方式（掩码值）").children(|ui| {
             ui.number_input(&mut self.draft.stop_method_skip, 0..=15)
                 .small()
                 .w(140);
         });
         let skip = self.draft.stop_method_skip;
         ui.grid_cols(3).gap(10).children(|ui| {
-            ui.field("Console 超时（ms）").children(|ui| {
+            ui.field("控制台退出等待（毫秒）").children(|ui| {
                 ui.number_input(&mut self.draft.stop_console_ms, 0..=u32::MAX)
                     .no_steppers()
                     .small()
                     .w_fill()
                     .disabled((skip & 1) != 0);
             });
-            ui.field("Window 超时（ms）").children(|ui| {
+            ui.field("窗口关闭等待（毫秒）").children(|ui| {
                 ui.number_input(&mut self.draft.stop_window_ms, 0..=u32::MAX)
                     .no_steppers()
                     .small()
                     .w_fill()
                     .disabled((skip & 2) != 0);
             });
-            ui.field("Threads 超时（ms）").children(|ui| {
+            ui.field("线程退出等待（毫秒）").children(|ui| {
                 ui.number_input(&mut self.draft.stop_threads_ms, 0..=u32::MAX)
                     .no_steppers()
                     .small()
@@ -1540,7 +1559,7 @@ impl Page {
                     .disabled((skip & 4) != 0);
             });
         });
-        ui.checkbox(&mut self.draft.kill_process_tree, "停止时终止整个进程树");
+        ui.checkbox(&mut self.draft.kill_process_tree, "停止时一并结束所有子进程");
     }
 
     fn render_tab_hooks(&mut self, ui: &mut Ui<'_>) {
@@ -1582,7 +1601,7 @@ impl Page {
             });
         });
 
-        ui.field(format!("Hook 命令 ({event_name}/{action_name})")).children(|ui| {
+        ui.field(format!("事件脚本（{event_name}/{action_name}）")).children(|ui| {
             ui.row().w_fill().gap(6).items_center().children(|ui| {
                 ui.text_input(&mut self.selected_hook_command)
                     .placeholder(r"C:\scripts\hook.cmd")
@@ -1592,23 +1611,23 @@ impl Page {
                 if ui.button("写入").outline().small().clicked() {
                     self.draft
                         .set_hook_command(event_name, action_name, &self.selected_hook_command);
-                    self.status_message = format!("已更新 Hook {event_name}/{action_name}。");
+                    self.status_message = "已更新事件脚本。".to_string();
                 }
                 if ui.button("清除").ghost().small().clicked() {
                     self.selected_hook_command.clear();
                     self.draft.set_hook_command(event_name, action_name, "");
-                    self.status_message = format!("已清除 Hook {event_name}/{action_name}。");
+                    self.status_message = "已清除事件脚本。".to_string();
                 }
             });
         });
 
         ui.checkbox(
             &mut self.draft.redirect_hook_output,
-            "Hook 共享应用输出句柄 (AppRedirectHook)",
+            "将脚本输出一并写入服务日志",
         );
 
-        ui.collapsible("全部 Hook 原始映射").children(|ui| {
-            ui.field("每行 EVENT/ACTION=COMMAND").children(|ui| {
+        ui.collapsible("查看全部脚本规则").children(|ui| {
+            ui.field("每行一条规则（事件/时机=命令）").children(|ui| {
                 if ui
                     .textarea(&mut self.draft.hooks_text)
                     .placeholder(r"Start/Pre=C:\scripts\prepare.cmd")
@@ -1657,28 +1676,28 @@ impl Page {
             });
         ui.flow().gap(8).children(|ui| {
             if ui
-                .button("迁移到托管宿主")
+                .button("迁移到本工具托管")
                 .outline()
                 .small()
                 .disabled(!can_migrate)
-                .tooltip("首次点击仅生成影响预览；勾选确认后执行迁移并保留回滚快照。")
+                .tooltip("先预览变更，确认后再迁移并自动保留恢复备份。")
                 .clicked()
             {
                 self.arm_approval("migrate", None, selected);
             }
             if ui
-                .button("恢复迁移快照")
+                .button("还原迁移前配置")
                 .icon(IconName::Rollback)
                 .outline()
                 .small()
                 .disabled(!can_rollback)
-                .tooltip("首次点击仅生成回滚预览；勾选确认后恢复迁移前快照。")
+                .tooltip("先预览变更，确认后再还原为迁移前的配置。")
                 .clicked()
             {
                 self.arm_approval("rollback", None, selected);
             }
             if ui
-                .button("后端校验")
+                .button("检查配置")
                 .icon(IconName::Check)
                 .outline()
                 .small()
@@ -1705,7 +1724,7 @@ impl Page {
                 .multiline(6)
                 .w_fill();
         });
-        ui.text("「刷新预览」会重置确认状态；删除、迁移、回滚以及账户 / 应用路径 / 启动类型等高风险修改必须在勾选确认后提交。")
+        ui.text("删除、迁移、还原以及修改账户、程序路径或启动类型前，需勾选确认后再执行。")
             .text_sm()
             .muted();
     }
@@ -1721,9 +1740,9 @@ impl Page {
         let op = self.pending_approval_op.as_deref().unwrap_or("save");
         let (title, action_label) = match op {
             "delete" => ("确认删除服务", "确认并删除服务"),
-            "migrate" => ("确认迁移服务宿主", "确认并迁移宿主"),
-            "rollback" => ("确认恢复迁移快照", "确认并恢复快照"),
-            _ => ("确认应用高风险变更", "确认并提交配置"),
+            "migrate" => ("确认迁移服务", "确认并迁移"),
+            "rollback" => ("确认还原迁移前配置", "确认并还原"),
+            _ => ("确认重要变更", "确认并保存配置"),
         };
 
         ui.column()
@@ -1819,7 +1838,7 @@ impl Page {
         self.loaded = Some(fresh);
         self.local_error = None;
         self.selected_hook_command.clear();
-        self.compatibility_note = "新服务将由 nssm-manager.exe 托管。".to_string();
+        self.compatibility_note = "新服务将由本工具托管。".to_string();
         self.clear_impact();
         self.selected_tab = 1;
         self.status_message = "填写服务名与应用路径后点击「创建服务」，提交前可查看影响预览。".to_string();
@@ -1852,7 +1871,8 @@ impl Page {
         } else {
             self.loaded.as_ref()
         };
-        if requires_risk_confirmation(baseline, &config, false) {
+        let password_supplied = !self.draft.service_password.is_empty();
+        if requires_risk_confirmation(baseline, &config, password_supplied) {
             let key = approval_key("save", &config.name, Some(&config));
             let current_image = selected
                 .map(|s| s.image_path.as_str())
@@ -1888,7 +1908,7 @@ impl Page {
                 self.emit_save(&config, selected, emitted);
             } else {
                 self.arm_approval("save", Some(&config), selected);
-                self.status_message = "检测到高风险变更：请先确认影响范围后再提交。".to_string();
+                self.status_message = "本次修改涉及重要配置，请先确认影响范围后再保存。".to_string();
             }
             return;
         }
@@ -1926,7 +1946,7 @@ impl Page {
                 if !selected_matches {
                     self.reset_confirmation();
                     self.status_message =
-                        "目标服务或 ImagePath 已变化，请重新确认最新影响范围。".to_string();
+                        "目标服务或启动路径已变化，请重新确认最新影响范围。".to_string();
                     return;
                 }
                 let service_matches = self
@@ -1939,7 +1959,7 @@ impl Page {
                 if !service_matches || !key_matches || !image_matches {
                     self.arm_approval(&op, None, selected);
                     self.status_message =
-                        "目标服务或 ImagePath 已变化，请重新确认最新影响范围。".to_string();
+                        "目标服务或启动路径已变化，请重新确认最新影响范围。".to_string();
                     return;
                 }
                 let mut args = json!({ "serviceName": name });
@@ -1971,7 +1991,7 @@ impl Page {
                 if !selected_matches {
                     self.reset_confirmation();
                     self.status_message =
-                        "草稿或 ImagePath 已修改，请重新确认最新影响范围。".to_string();
+                        "配置或启动路径已修改，请重新确认最新影响范围。".to_string();
                     return;
                 }
                 let expected = approval_key("save", &config.name, Some(&config));
@@ -1990,7 +2010,7 @@ impl Page {
                 {
                     self.arm_approval("save", Some(&config), selected);
                     self.status_message =
-                        "草稿或 ImagePath 已修改，请重新确认最新影响范围。".to_string();
+                        "配置或启动路径已修改，请重新确认最新影响范围。".to_string();
                     return;
                 }
                 self.reset_confirmation();
@@ -2014,6 +2034,9 @@ impl Page {
             "nssm-manager.apply"
         };
         let mut args = json!({ "configuration": config });
+        if !self.draft.service_password.is_empty() {
+            args["password"] = Value::String(self.draft.service_password.clone());
+        }
         if !self.is_new {
             if let Some(img) = selected.map(|s| s.image_path.as_str()) {
                 if !img.is_empty() {
@@ -2053,7 +2076,11 @@ impl Page {
                 } else {
                     self.loaded.as_ref()
                 };
-                if requires_risk_confirmation(baseline, &draft_cfg, false) {
+                if requires_risk_confirmation(
+                    baseline,
+                    &draft_cfg,
+                    !self.draft.service_password.is_empty(),
+                ) {
                     self.arm_approval("save", Some(&draft_cfg), selected);
                     self.status_message = "影响范围已重新生成；勾选确认后才会提交。".to_string();
                 } else {
@@ -2103,7 +2130,7 @@ impl Page {
                 self.loaded.as_ref()
             },
             draft,
-            false,
+            !self.draft.service_password.is_empty(),
         );
     }
 
@@ -2387,7 +2414,7 @@ mod tests {
             false,
             Some("permission.cancelled: Windows UAC confirmation was cancelled."),
         );
-        assert!(page.status_message.contains("已取消 Windows 管理员授权"));
+        assert!(page.status_message.contains("已取消系统权限确认"));
     }
 
     #[test]
@@ -2490,7 +2517,7 @@ mod tests {
         page.submit_confirmed(Some(&drifted), &mut emitted);
         assert!(emitted.is_none());
         assert!(!page.impact_confirmed);
-        assert!(page.status_message.contains("ImagePath"));
+        assert!(page.status_message.contains("启动路径"));
 
         // Confirming with matching draft and image emits `nssm-manager.apply`.
         page.impact_confirmed = true;
@@ -2841,7 +2868,7 @@ mod tests {
         assert_eq!(page.selected_service_name.as_deref(), Some("Spooler"));
         assert!(page.loaded.is_none());
         assert!(page.pending_get_after_refresh.is_none());
-        assert!(page.status_message.contains("系统原生服务"));
+        assert!(page.status_message.contains("系统服务"));
         assert_eq!(page.compatibility_note, NATIVE_SERVICE_NOTE);
         for word in forbidden {
             assert!(!page.status_message.contains(word));
@@ -2886,8 +2913,8 @@ mod tests {
             None,
         );
         assert_eq!(names(&page), vec!["CustomApp", "wuauserv"]);
-        assert!(page.status_message.contains("1 个 NSSM 兼容"));
-        assert!(page.status_message.contains("1 个系统原生"));
+        assert!(page.status_message.contains("1 个自定义托管"));
+        assert!(page.status_message.contains("1 个系统服务"));
 
         // 6. Health message stays plain Chinese without asking for elevation.
         page.ingest_snapshot(

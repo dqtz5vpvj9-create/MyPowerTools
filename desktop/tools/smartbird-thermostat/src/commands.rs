@@ -10,7 +10,7 @@ use tokio_util::sync::CancellationToken;
 use crate::common::{DEFAULT_ADB_PATH, MODULE_ID, error_codes, is_required_check};
 use crate::model::{
     AMAP_SECRET_NAME, FacadeSettings, Layout, ParsedStatus, RuntimeSettings, SMTP_SECRET_NAME,
-    build_uri, check_raw_runtime_settings_json, read_bool, read_str, safe_uri_string,
+    build_uri, check_raw_runtime_settings_json, read_str, safe_uri_string,
     settings_schema_json, validate_facade_patch, validate_runtime_settings,
 };
 use crate::probe::{
@@ -51,7 +51,6 @@ pub async fn execute(root: &Path, command: &str, args: Value) -> anyhow::Result<
         "smartbird-thermostat.logs.summary" => Ok(logs_summary(&layout, &args)),
         "smartbird-thermostat.config.get" => Ok(config_get(&layout, &args)),
         "smartbird-thermostat.config.save" => {
-            require_not_unconfirmed(&args)?;
             let _guard = state.write_lock.lock().await;
             config_save(&layout, &state, &args)
         }
@@ -59,14 +58,8 @@ pub async fn execute(root: &Path, command: &str, args: Value) -> anyhow::Result<
             hardware_diagnostics(&layout, &state, &args).await
         }
         "smartbird-thermostat.self-test" => Ok(self_test(&layout, &state, &args)),
-        "smartbird-thermostat.service.restart" => {
-            require_not_unconfirmed(&args)?;
-            service_restart(&layout, &state, &args).await
-        }
-        "smartbird-thermostat.service.start" => {
-            require_not_unconfirmed(&args)?;
-            service_start(&layout, &state, &args).await
-        }
+        "smartbird-thermostat.service.restart" => service_restart(&layout, &state, &args).await,
+        "smartbird-thermostat.service.start" => service_start(&layout, &state, &args).await,
         "smartbird-thermostat.settings.schema" => Ok(json!({
             "moduleId": MODULE_ID,
             "schema": settings_schema_json()
@@ -74,30 +67,21 @@ pub async fn execute(root: &Path, command: &str, args: Value) -> anyhow::Result<
         "smartbird-thermostat.settings.validate" => Ok(settings_validate(&args)),
         "smartbird-thermostat.settings.get" => settings_get(&layout),
         "smartbird-thermostat.settings.save" => {
-            require_not_unconfirmed(&args)?;
             let _guard = state.write_lock.lock().await;
             settings_save(&layout, &state, &args)
         }
         "smartbird-thermostat.settings.apply" => {
-            require_not_unconfirmed(&args)?;
             let _guard = state.write_lock.lock().await;
             settings_apply(&layout, &state, &args).await
         }
         "smartbird-thermostat.settings.test" => settings_test(&layout, &state, &args).await,
-        "smartbird-thermostat.energy.start" => {
-            require_not_unconfirmed(&args)?;
-            energy_start(&layout).await
-        }
-        "smartbird-thermostat.energy.stop" => {
-            require_not_unconfirmed(&args)?;
-            energy_stop(&layout).await
-        }
+        "smartbird-thermostat.energy.start" => energy_start(&layout).await,
+        "smartbird-thermostat.energy.stop" => energy_stop(&layout).await,
         "smartbird-thermostat.history.list" => Ok(json!({
             "moduleId": MODULE_ID,
             "history": state.history()
         })),
         "smartbird-thermostat.history.clear" => {
-            require_not_unconfirmed(&args)?;
             state.clear_history();
             Ok(json!({
                 "moduleId": MODULE_ID,
@@ -145,21 +129,14 @@ pub async fn run(
     Ok(())
 }
 
-fn require_not_unconfirmed(args: &Value) -> anyhow::Result<()> {
-    if let Some(obj) = args.as_object()
-        && let Some(confirmed) = read_bool(obj, "confirmed")
-        && !confirmed
-    {
-        return Err(anyhow::anyhow!(
-            "{}: Operation was not confirmed.",
-            error_codes::VALIDATION_FAILED
-        ));
-    }
-    Ok(())
-}
-
 fn resolve_options(layout: &Layout, args: &Value) -> FacadeSettings {
-    load_facade_settings(layout).apply_patch(args)
+    let mut facade = load_facade_settings(layout).apply_patch(args);
+    if let Ok(rt) = load_runtime_settings_state(layout)
+        && (1..=65535).contains(&rt.settings.service_port)
+    {
+        facade.base_url = format!("http://127.0.0.1:{}", rt.settings.service_port);
+    }
+    facade
 }
 
 async fn snapshot_get(

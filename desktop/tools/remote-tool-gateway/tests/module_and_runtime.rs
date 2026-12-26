@@ -252,8 +252,8 @@ async fn data_roots_are_isolated_from_each_other() {
 }
 
 #[tokio::test]
-async fn default_secret_store_fails_closed_without_writing_plaintext_files() {
-    let temp = TempDir::new("vault-fail-closed");
+async fn default_secret_store_persists_grants_locally_when_standalone() {
+    let temp = TempDir::new("vault-standalone");
     let handle = GatewayHandle::new(temp.path().to_path_buf(), true);
     handle
         .execute_command(
@@ -262,16 +262,25 @@ async fn default_secret_store_fails_closed_without_writing_plaintext_files() {
         )
         .await
         .unwrap();
-    let err = handle
+    let created = handle
         .execute_command(
             commands::GRANT_CREATE,
             json!({ "deviceName": "我的手机", "commandIds": ["demo.status"] }),
         )
         .await
-        .unwrap_err();
-    assert!(err.to_string().contains("凭据库不可用"), "err={err}");
-    assert!(!temp.path().join("secrets").exists());
-    assert!(handle.service().await.grants.grants().is_empty());
+        .unwrap();
+    let grant_id = created["grantId"].as_str().unwrap().to_owned();
+    assert!(temp.path().join("secrets").exists());
+    assert!(
+        handle
+            .service()
+            .await
+            .grants
+            .read_token(&grant_id)
+            .await
+            .unwrap()
+            .is_some()
+    );
     handle.service().await.shutdown().await;
 }
 

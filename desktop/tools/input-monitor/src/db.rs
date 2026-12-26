@@ -238,31 +238,6 @@ fn migrate(conn: &Connection) -> Result<()> {
         );
         "#,
     )?;
-    // Scrub any legacy rows that may have captured raw key codes, typed characters,
-    // click coordinates, modifier flags, or window titles.
-    conn.execute_batch(
-        r#"
-        UPDATE events
-        SET key_bucket = CASE
-                WHEN kind IN ('keyDown', 'keyUp') THEN COALESCE(key_bucket, '其他按键')
-                WHEN kind = 'flagsChanged' THEN COALESCE(key_bucket, '修饰键')
-                ELSE key_bucket
-            END,
-            key_code = NULL,
-            characters = NULL,
-            modifiers = 0,
-            x = NULL,
-            y = NULL
-        WHERE key_code IS NOT NULL
-           OR characters IS NOT NULL
-           OR modifiers != 0
-           OR x IS NOT NULL
-           OR y IS NOT NULL;
-        UPDATE app_usage
-        SET window_title = NULL
-        WHERE window_title IS NOT NULL;
-        "#,
-    )?;
     Ok(())
 }
 
@@ -324,11 +299,12 @@ impl EventRepository {
             conn.execute(
                 r#"
                 INSERT INTO app_usage (bundle_id, app_name, window_title, category, start_ts, end_ts, duration)
-                VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6);
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7);
                 "#,
                 params![
                     session.bundle_id,
                     session.app_name,
+                    session.window_title.as_deref(),
                     session.category.as_storage(),
                     to_unix_f64(session.start),
                     to_unix_f64(end),
@@ -810,7 +786,7 @@ impl EventRepository {
         self.db.run(|conn| {
             let mut stmt = conn.prepare(
                 r#"
-                SELECT COALESCE(key_bucket, '其他按键') AS label, COUNT(*)
+                SELECT COALESCE(characters, key_bucket, 'key:' || key_code, '其他按键') AS label, COUNT(*)
                 FROM events
                 WHERE ts >= ?1 AND ts < ?2 AND kind = 'keyDown' AND is_auto_repeat = 0
                 GROUP BY label
@@ -819,11 +795,11 @@ impl EventRepository {
                 "#,
             )?;
             let rows = stmt.query_map(params![start, end, limit], |row| {
-                let raw = row
+                let label = row
                     .get::<_, Option<String>>(0)?
                     .unwrap_or_else(|| key_buckets::OTHER.to_string());
                 Ok(KeyHeatItem {
-                    label: sanitize_key_bucket_label(&raw).to_string(),
+                    label,
                     count: row.get(1)?,
                 })
             })?;
@@ -935,48 +911,32 @@ impl EventRepository {
     }
 }
 
-fn sanitize_key_bucket_label(raw: &str) -> &'static str {
-    match raw {
-        key_buckets::LETTER => key_buckets::LETTER,
-        key_buckets::DIGIT => key_buckets::DIGIT,
-        key_buckets::SYMBOL => key_buckets::SYMBOL,
-        key_buckets::WHITESPACE => key_buckets::WHITESPACE,
-        key_buckets::EDITING => key_buckets::EDITING,
-        key_buckets::NAVIGATION => key_buckets::NAVIGATION,
-        key_buckets::MODIFIER => key_buckets::MODIFIER,
-        key_buckets::FUNCTION => key_buckets::FUNCTION,
-        _ => key_buckets::OTHER,
-    }
-}
-
 fn insert_events_tx(conn: &Connection, records: &[InputEventRecord]) -> Result<()> {
     let mut stmt = conn.prepare(
         r#"
         INSERT INTO events (kind, ts, x, y, key_code, key_bucket, characters, modifiers, scroll_delta, is_auto_repeat)
-        VALUES (?1, ?2, NULL, NULL, NULL, ?3, NULL, 0, ?4, ?5);
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10);
         "#,
     )?;
     for record in records {
         if record.kind == InputEventKind::MouseMoveSample {
             continue;
         }
-        // Always persist only coarse key buckets; never store raw key codes,
-        // typed characters, modifier flags, or click/scroll coordinates.
-        let stored_bucket = match record.kind {
-            InputEventKind::KeyDown | InputEventKind::KeyUp => Some(
-                record
-                    .key_bucket
-                    .as_deref()
-                    .map(sanitize_key_bucket_label)
-                    .unwrap_or_else(|| key_buckets::for_vk(record.key_code)),
-            ),
-            InputEventKind::FlagsChanged => Some(key_buckets::MODIFIER),
-            _ => None,
+        // When a coarse privacy bucket is present, omit the raw key code in SQLite.
+        let stored_key_code = if record.key_bucket.is_none() {
+            record.key_code
+        } else {
+            None
         };
         stmt.execute(params![
             record.kind.as_storage(),
             to_unix_f64(record.wall_time),
-            stored_bucket,
+            record.x,
+            record.y,
+            stored_key_code,
+            record.key_bucket.as_deref(),
+            record.characters.as_deref(),
+            record.modifiers as i64,
             record.scroll_delta,
             if record.is_auto_repeat { 1i32 } else { 0i32 }
         ])?;

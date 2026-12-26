@@ -85,6 +85,7 @@ pub struct ScreenEaseRuntime {
     hotkeys: Arc<dyn HotkeyService>,
     tray: Arc<dyn TrayService>,
     gate: tokio::sync::Mutex<()>,
+    initialized: AtomicBool,
     hardware_reset_required: AtomicBool,
     dispose_reset_completed: AtomicBool,
     service_active: AtomicBool,
@@ -149,6 +150,7 @@ impl ScreenEaseRuntime {
             hotkeys,
             tray,
             gate: tokio::sync::Mutex::new(()),
+            initialized: AtomicBool::new(false),
             hardware_reset_required: AtomicBool::new(false),
             dispose_reset_completed: AtomicBool::new(false),
             service_active: AtomicBool::new(false),
@@ -185,6 +187,10 @@ impl ScreenEaseRuntime {
 
     pub async fn initialize(&self) -> Result<()> {
         let _guard = self.gate.lock().await;
+        self.initialize_locked()
+    }
+
+    fn initialize_locked(&self) -> Result<()> {
         self.dispose_reset_completed.store(false, Ordering::SeqCst);
         self.store.ensure_defaults()?;
         self.reapply_persisted_effect_locked()?;
@@ -192,11 +198,13 @@ impl ScreenEaseRuntime {
         let overlay = self.refresh_overlay_locked(&state, true);
         self.sync_tray_locked(&state, &overlay);
         self.sync_pending_hotkeys_locked()?;
+        self.initialized.store(true, Ordering::SeqCst);
         Ok(())
     }
 
     pub async fn shutdown(&self) {
         let _guard = self.gate.lock().await;
+        self.initialized.store(false, Ordering::SeqCst);
         self.hotkeys.set_press_handler(None);
         self.hotkeys.unregister_all();
         self.tray.clear();
@@ -338,6 +346,17 @@ impl ScreenEaseRuntime {
     pub async fn execute(&self, command: &str, args: Value) -> Result<Value> {
         let obj = args.as_object().cloned().unwrap_or_default();
         let _guard = self.gate.lock().await;
+        if !self.initialized.load(Ordering::SeqCst)
+            && !matches!(
+                command,
+                "screenease.status.summary"
+                    | "screenease.hotkeys.configure"
+                    | "screenease.settings.read"
+                    | "screenease.settings.update"
+            )
+        {
+            self.initialize_locked()?;
+        }
         self.execute_locked(command, &obj)
     }
 

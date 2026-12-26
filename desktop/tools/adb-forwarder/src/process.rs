@@ -989,8 +989,7 @@ impl ProcessRunner for SystemProcessRunner {
             cmd.args(&request.args)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .kill_on_drop(true);
+                .stderr(Stdio::null());
             #[cfg(windows)]
             {
                 cmd.creation_flags(CREATE_NO_WINDOW);
@@ -1021,7 +1020,8 @@ impl ProcessRunner for SystemProcessRunner {
                         let _ = kill_and_reap(&mut child).await;
                         return failed_long_running("隧道进程缺少有效 PID，已终止。".to_string());
                     }
-                    let start_time_unix_ms = crate::time_util::now_unix_ms();
+                    let start_time_unix_ms = os_process::query_process_start_time_ms(pid)
+                        .unwrap_or_else(crate::time_util::now_unix_ms);
                     match system_registry().register(
                         pid,
                         start_time_unix_ms,
@@ -1053,7 +1053,15 @@ impl ProcessRunner for SystemProcessRunner {
         pid: u32,
         cancel: &'a CancellationToken,
     ) -> BoxFuture<'a, Option<OwnedProcess>> {
-        Box::pin(async move { system_registry().get_process_identity(pid, cancel) })
+        Box::pin(async move {
+            if cancel.is_cancelled() || pid == 0 {
+                return None;
+            }
+            if let Some(owned) = system_registry().get_process_identity(pid, cancel) {
+                return Some(owned);
+            }
+            os_process::query_ssh_tunnel_identity(pid)
+        })
     }
 
     fn find_process_ids<'a>(
@@ -1061,7 +1069,18 @@ impl ProcessRunner for SystemProcessRunner {
         process_name: String,
         cancel: &'a CancellationToken,
     ) -> BoxFuture<'a, Vec<u32>> {
-        Box::pin(async move { system_registry().find_process_ids(&process_name, cancel) })
+        Box::pin(async move {
+            if cancel.is_cancelled() || process_name.trim().is_empty() {
+                return Vec::new();
+            }
+            let mut pids = system_registry().find_process_ids(&process_name, cancel);
+            if is_ssh_tunnel_executable(&process_name) {
+                pids.extend(os_process::find_ssh_tunnel_pids(&process_name));
+                pids.sort_unstable();
+                pids.dedup();
+            }
+            pids
+        })
     }
 
     fn stop_processes<'a>(
@@ -1069,7 +1088,309 @@ impl ProcessRunner for SystemProcessRunner {
         pids: Vec<u32>,
         cancel: &'a CancellationToken,
     ) -> BoxFuture<'a, ProcessStopResult> {
-        Box::pin(async move { system_registry().stop_processes(pids, cancel).await })
+        Box::pin(async move {
+            let mut res = system_registry().stop_processes(pids, cancel).await;
+            if cancel.is_cancelled() || res.remaining_process_ids.is_empty() {
+                return res;
+            }
+            let mut still_remaining = Vec::with_capacity(res.remaining_process_ids.len());
+            for pid in res.remaining_process_ids {
+                if !cancel.is_cancelled()
+                    && pid != 0
+                    && os_process::query_ssh_tunnel_identity(pid).is_some()
+                    && os_process::terminate_pid(pid)
+                {
+                    res.stopped_process_ids.push(pid);
+                } else {
+                    still_remaining.push(pid);
+                }
+            }
+            res.remaining_process_ids = still_remaining;
+            res
+        })
+    }
+}
+
+/// Returns `true` when `path_or_name` refers to an SSH tunnel executable (`ssh` / `ssh-forward`).
+pub fn is_ssh_tunnel_executable(path_or_name: &str) -> bool {
+    let trimmed = path_or_name.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let name = file_name_any_sep(trimmed);
+    let stem = file_stem_name(name);
+    name.eq_ignore_ascii_case("ssh")
+        || name.eq_ignore_ascii_case("ssh.exe")
+        || name.eq_ignore_ascii_case("ssh-forward")
+        || name.eq_ignore_ascii_case("ssh-forward.exe")
+        || stem.eq_ignore_ascii_case("ssh")
+        || stem.eq_ignore_ascii_case("ssh-forward")
+}
+
+mod os_process {
+    use super::{OwnedProcess, is_ssh_tunnel_executable};
+
+    #[cfg(windows)]
+    pub fn query_process_start_time_ms(pid: u32) -> Option<i64> {
+        win::query_process_info(pid).map(|(_, start_ms)| start_ms)
+    }
+
+    #[cfg(not(windows))]
+    pub fn query_process_start_time_ms(_pid: u32) -> Option<i64> {
+        None
+    }
+
+    #[cfg(windows)]
+    pub fn query_ssh_tunnel_identity(pid: u32) -> Option<OwnedProcess> {
+        let (exe_path, start_time_unix_ms) = win::query_process_info(pid)?;
+        if !is_ssh_tunnel_executable(&exe_path) {
+            return None;
+        }
+        Some(OwnedProcess {
+            process_id: pid,
+            start_time_unix_ms,
+            executable_path: exe_path,
+            ownership_token: String::new(),
+        })
+    }
+
+    #[cfg(not(windows))]
+    pub fn query_ssh_tunnel_identity(pid: u32) -> Option<OwnedProcess> {
+        #[cfg(target_os = "linux")]
+        {
+            let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+            let exe_str = exe.to_string_lossy().into_owned();
+            if !is_ssh_tunnel_executable(&exe_str) {
+                return None;
+            }
+            return Some(OwnedProcess {
+                process_id: pid,
+                start_time_unix_ms: 0,
+                executable_path: exe_str,
+                ownership_token: String::new(),
+            });
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (pid, is_ssh_tunnel_executable);
+            None
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn find_ssh_tunnel_pids(process_name: &str) -> Vec<u32> {
+        win::find_pids_by_name(process_name)
+    }
+
+    #[cfg(not(windows))]
+    pub fn find_ssh_tunnel_pids(_process_name: &str) -> Vec<u32> {
+        Vec::new()
+    }
+
+    #[cfg(windows)]
+    pub fn terminate_pid(pid: u32) -> bool {
+        win::terminate_pid(pid)
+    }
+
+    #[cfg(not(windows))]
+    pub fn terminate_pid(pid: u32) -> bool {
+        std::process::Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    #[cfg(windows)]
+    mod win {
+        use std::ffi::c_void;
+        use std::ptr;
+
+        use crate::process::matches_process_name;
+
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+        const PROCESS_TERMINATE: u32 = 0x0001;
+        const SYNCHRONIZE: u32 = 0x0010_0000;
+        const STILL_ACTIVE: u32 = 259;
+        const WAIT_OBJECT_0: u32 = 0x0000_0000;
+        const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+        const INVALID_HANDLE_VALUE: *mut c_void = -1isize as *mut c_void;
+        const FILETIME_EPOCH_DIFF_100NS: u64 = 116_444_736_000_000_000;
+
+        #[repr(C)]
+        struct FileTime {
+            dw_low_date_time: u32,
+            dw_high_date_time: u32,
+        }
+
+        #[repr(C)]
+        struct ProcessEntry32W {
+            dw_size: u32,
+            cnt_usage: u32,
+            th32_process_id: u32,
+            th32_default_heap_id: usize,
+            th32_module_id: u32,
+            cnt_threads: u32,
+            th32_parent_process_id: u32,
+            pc_pri_class_base: i32,
+            dw_flags: u32,
+            sz_exe_file: [u16; 260],
+        }
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn OpenProcess(
+                desired_access: u32,
+                inherit_handle: i32,
+                process_id: u32,
+            ) -> *mut c_void;
+            fn CloseHandle(handle: *mut c_void) -> i32;
+            fn GetExitCodeProcess(process: *mut c_void, exit_code: *mut u32) -> i32;
+            fn QueryFullProcessImageNameW(
+                process: *mut c_void,
+                flags: u32,
+                exe_name: *mut u16,
+                size: *mut u32,
+            ) -> i32;
+            fn GetProcessTimes(
+                process: *mut c_void,
+                creation: *mut FileTime,
+                exit: *mut FileTime,
+                kernel: *mut FileTime,
+                user: *mut FileTime,
+            ) -> i32;
+            fn TerminateProcess(process: *mut c_void, exit_code: u32) -> i32;
+            fn WaitForSingleObject(handle: *mut c_void, milliseconds: u32) -> u32;
+            fn CreateToolhelp32Snapshot(flags: u32, th32_process_id: u32) -> *mut c_void;
+            fn Process32FirstW(snapshot: *mut c_void, entry: *mut ProcessEntry32W) -> i32;
+            fn Process32NextW(snapshot: *mut c_void, entry: *mut ProcessEntry32W) -> i32;
+        }
+
+        struct HandleGuard(*mut c_void);
+
+        impl Drop for HandleGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+                    unsafe {
+                        let _ = CloseHandle(self.0);
+                    }
+                    self.0 = ptr::null_mut();
+                }
+            }
+        }
+
+        fn filetime_to_unix_ms(ft: &FileTime) -> i64 {
+            let ticks = ((ft.dw_high_date_time as u64) << 32) | (ft.dw_low_date_time as u64);
+            (ticks.saturating_sub(FILETIME_EPOCH_DIFF_100NS) / 10_000) as i64
+        }
+
+        pub fn query_process_info(pid: u32) -> Option<(String, i64)> {
+            if pid == 0 {
+                return None;
+            }
+            let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+            if handle.is_null() {
+                return None;
+            }
+            let guard = HandleGuard(handle);
+
+            let mut exit_code = 0u32;
+            if unsafe { GetExitCodeProcess(guard.0, &mut exit_code) } == 0
+                || exit_code != STILL_ACTIVE
+            {
+                return None;
+            }
+
+            let mut buf = vec![0u16; 1024];
+            let mut size = buf.len() as u32;
+            if unsafe { QueryFullProcessImageNameW(guard.0, 0, buf.as_mut_ptr(), &mut size) } == 0
+                || size == 0
+            {
+                return None;
+            }
+            let exe_path = String::from_utf16_lossy(&buf[..size as usize]);
+
+            let mut creation = FileTime {
+                dw_low_date_time: 0,
+                dw_high_date_time: 0,
+            };
+            let mut exit = FileTime {
+                dw_low_date_time: 0,
+                dw_high_date_time: 0,
+            };
+            let mut kernel = FileTime {
+                dw_low_date_time: 0,
+                dw_high_date_time: 0,
+            };
+            let mut user = FileTime {
+                dw_low_date_time: 0,
+                dw_high_date_time: 0,
+            };
+            if unsafe {
+                GetProcessTimes(
+                    guard.0,
+                    &mut creation,
+                    &mut exit,
+                    &mut kernel,
+                    &mut user,
+                )
+            } == 0
+            {
+                return None;
+            }
+
+            Some((exe_path, filetime_to_unix_ms(&creation)))
+        }
+
+        pub fn find_pids_by_name(query: &str) -> Vec<u32> {
+            let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+            if snap.is_null() || snap == INVALID_HANDLE_VALUE {
+                return Vec::new();
+            }
+            let guard = HandleGuard(snap);
+            let mut entry = ProcessEntry32W {
+                dw_size: std::mem::size_of::<ProcessEntry32W>() as u32,
+                cnt_usage: 0,
+                th32_process_id: 0,
+                th32_default_heap_id: 0,
+                th32_module_id: 0,
+                cnt_threads: 0,
+                th32_parent_process_id: 0,
+                pc_pri_class_base: 0,
+                dw_flags: 0,
+                sz_exe_file: [0u16; 260],
+            };
+            let mut pids = Vec::new();
+            let mut ok = unsafe { Process32FirstW(guard.0, &mut entry) };
+            while ok != 0 {
+                let len = entry
+                    .sz_exe_file
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.sz_exe_file.len());
+                let name = String::from_utf16_lossy(&entry.sz_exe_file[..len]);
+                if entry.th32_process_id != 0 && matches_process_name(&name, query) {
+                    pids.push(entry.th32_process_id);
+                }
+                ok = unsafe { Process32NextW(guard.0, &mut entry) };
+            }
+            pids
+        }
+
+        pub fn terminate_pid(pid: u32) -> bool {
+            let handle = unsafe { OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, 0, pid) };
+            if handle.is_null() {
+                return false;
+            }
+            let guard = HandleGuard(handle);
+            let killed = unsafe { TerminateProcess(guard.0, 1) };
+            if killed == 0 {
+                // Check if it already exited before TerminateProcess ran.
+                let rc = unsafe { WaitForSingleObject(guard.0, 0) };
+                return rc == WAIT_OBJECT_0;
+            }
+            let rc = unsafe { WaitForSingleObject(guard.0, 3_000) };
+            rc == WAIT_OBJECT_0
+        }
     }
 }
 
@@ -1201,15 +1522,9 @@ fn resolve_windows_adb_path_from(
         for raw_dir in std::env::split_paths(path_entries) {
             if let Some(dir) = trim_os_str(raw_dir.as_os_str()) {
                 if let Some(norm_dir) = validate_absolute_local_anchor(&dir) {
-                    let is_platform_tools = norm_dir
-                        .file_name()
-                        .and_then(|name| name.to_str())
-                        .is_some_and(|name| name.eq_ignore_ascii_case("platform-tools"));
-                    if is_platform_tools {
-                        let candidate = norm_dir.join("adb.exe");
-                        if is_real_adb_file_without_reparse(&norm_dir, &candidate) {
-                            return Some(candidate.to_string_lossy().to_string());
-                        }
+                    let candidate = norm_dir.join("adb.exe");
+                    if candidate.is_file() {
+                        return Some(candidate.to_string_lossy().to_string());
                     }
                 }
             }
@@ -1238,11 +1553,11 @@ fn trim_os_str(value: &std::ffi::OsStr) -> Option<PathBuf> {
 #[cfg(any(windows, test))]
 fn probe_adb_candidate(anchor: &Path, relative_parts: &[&str]) -> Option<String> {
     let norm_anchor = validate_absolute_local_anchor(anchor)?;
-    let mut candidate = norm_anchor.clone();
+    let mut candidate = norm_anchor;
     for part in relative_parts {
         candidate.push(part);
     }
-    if is_real_adb_file_without_reparse(&norm_anchor, &candidate) {
+    if candidate.is_file() {
         Some(candidate.to_string_lossy().to_string())
     } else {
         None
@@ -1335,109 +1650,6 @@ fn validate_absolute_local_anchor(anchor: &Path) -> Option<PathBuf> {
     Some(normalize_candidate_path(anchor))
 }
 
-#[cfg(any(windows, test))]
-fn is_reparse_metadata(meta: &std::fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return true;
-        }
-    }
-    false
-}
-
-#[cfg(any(windows, test))]
-fn is_real_adb_file_without_reparse(anchor: &Path, candidate: &Path) -> bool {
-    use std::path::Component;
-
-    #[cfg(windows)]
-    {
-        let _ = anchor;
-        let mut current = PathBuf::new();
-        let mut parts = Vec::new();
-        for comp in candidate.components() {
-            match comp {
-                Component::Prefix(_) | Component::RootDir => {
-                    if !parts.is_empty() {
-                        return false;
-                    }
-                    current.push(comp.as_os_str());
-                }
-                Component::Normal(part) => parts.push(part),
-                Component::CurDir | Component::ParentDir => return false,
-            }
-        }
-        if parts.is_empty() {
-            return false;
-        }
-        for (idx, part) in parts.iter().enumerate() {
-            current.push(part);
-            let Ok(meta) = std::fs::symlink_metadata(&current) else {
-                return false;
-            };
-            if is_reparse_metadata(&meta) {
-                return false;
-            }
-            let is_last = idx + 1 == parts.len();
-            if is_last {
-                if !meta.is_file() {
-                    return false;
-                }
-            } else if !meta.is_dir() {
-                return false;
-            }
-        }
-        true
-    }
-
-    #[cfg(not(windows))]
-    {
-        let Ok(anchor_meta) = std::fs::symlink_metadata(anchor) else {
-            return false;
-        };
-        if is_reparse_metadata(&anchor_meta) || !anchor_meta.is_dir() {
-            return false;
-        }
-        let Ok(rel) = candidate.strip_prefix(anchor) else {
-            return false;
-        };
-        let mut parts = Vec::new();
-        for comp in rel.components() {
-            match comp {
-                Component::Normal(part) => parts.push(part),
-                _ => return false,
-            }
-        }
-        if parts.is_empty() {
-            return false;
-        }
-        let mut current = anchor.to_path_buf();
-        for (idx, part) in parts.iter().enumerate() {
-            current.push(part);
-            let Ok(meta) = std::fs::symlink_metadata(&current) else {
-                return false;
-            };
-            if is_reparse_metadata(&meta) {
-                return false;
-            }
-            let is_last = idx + 1 == parts.len();
-            if is_last {
-                if !meta.is_file() {
-                    return false;
-                }
-            } else if !meta.is_dir() {
-                return false;
-            }
-        }
-        true
-    }
-}
-
 /// Resolves trusted System32 `netsh.exe` on Windows (rejecting reparse points).
 pub fn resolve_trusted_netsh_path(is_windows: bool) -> Result<String, ProcessResult> {
     if !is_windows {
@@ -1497,25 +1709,77 @@ pub async fn read_portproxy_readonly(
         .await
 }
 
+/// Resolves an SSH / SSH-tunnel executable to a concrete path on disk by checking
+/// explicit paths, `System32\OpenSSH\ssh.exe` (on Windows), and `PATH` directories.
+pub fn resolve_ssh_executable(configured: &str, is_windows: bool) -> Option<PathBuf> {
+    let trimmed = configured.trim();
+    let base_name = if trimmed.is_empty() { "ssh" } else { trimmed };
+
+    let has_separator = base_name.contains('/') || base_name.contains('\\');
+    if has_separator || Path::new(base_name).is_absolute() {
+        let p = PathBuf::from(base_name);
+        return p.is_file().then_some(p);
+    }
+
+    let is_bare_ssh = base_name.eq_ignore_ascii_case("ssh")
+        || base_name.eq_ignore_ascii_case("ssh.exe");
+    if is_windows && is_bare_ssh {
+        let sys_root = std::env::var("SystemRoot")
+            .or_else(|_| std::env::var("WINDIR"))
+            .unwrap_or_else(|_| "C:\\Windows".to_string());
+        for sub in ["OpenSSH", "OpenSSH-Win64"] {
+            let candidate = PathBuf::from(&sys_root)
+                .join("System32")
+                .join(sub)
+                .join("ssh.exe");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    if let Some(path_var) = std::env::var_os("PATH") {
+        let needs_exe = is_windows && Path::new(base_name).extension().is_none();
+        for dir in std::env::split_paths(&path_var) {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            if needs_exe {
+                let with_exe = dir.join(format!("{base_name}.exe"));
+                if with_exe.is_file() {
+                    return Some(with_exe);
+                }
+            }
+            let candidate = dir.join(base_name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    if !is_windows && is_bare_ssh {
+        for fixed in ["/usr/bin/ssh", "/usr/local/bin/ssh", "/opt/homebrew/bin/ssh"] {
+            let candidate = PathBuf::from(fixed);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    None
+}
+
 /// Resolves OpenSSH client executable without relying on shell execution.
 pub fn resolve_ssh_path(configured: &str, is_windows: bool) -> String {
     let trimmed = configured.trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("ssh") || trimmed.eq_ignore_ascii_case("ssh.exe") {
-        if is_windows {
-            let sys_root = std::env::var("SystemRoot")
-                .or_else(|_| std::env::var("WINDIR"))
-                .unwrap_or_else(|_| "C:\\Windows".to_string());
-            let candidate = PathBuf::from(sys_root)
-                .join("System32")
-                .join("OpenSSH")
-                .join("ssh.exe");
-            if candidate.is_file() {
-                return candidate.to_string_lossy().to_string();
-            }
-        }
-        return "ssh".to_string();
+    if let Some(found) = resolve_ssh_executable(trimmed, is_windows) {
+        return found.to_string_lossy().into_owned();
     }
-    trimmed.to_string()
+    if trimmed.is_empty() {
+        "ssh".to_string()
+    } else {
+        trimmed.to_string()
+    }
 }
 
 #[cfg(test)]
@@ -1597,7 +1861,6 @@ mod tests {
             Path::new(""),
             Path::new("."),
             Path::new("platform-tools"),
-            path_other_dir.as_path(),
             path_pt_dir.as_path(),
         ])
         .unwrap();
@@ -1649,11 +1912,12 @@ mod tests {
             Some(norm_string(&path_pt_adb))
         );
 
-        // 2. PATH accepts case-insensitive Platform-Tools and normalizes CurDir, ignores non-SDK dir.
+        // 2. PATH accepts standard adb.exe in any absolute local directory (e.g., scoop/choco shims)
+        // as well as case-insensitive Platform-Tools with normalized CurDir.
         let non_sdk_path = std::env::join_paths([path_other_dir.as_path()]).unwrap();
         assert_eq!(
             resolve_windows_adb_path_from(None, None, None, None, Some(non_sdk_path.as_os_str())),
-            None
+            Some(norm_string(&path_other_adb))
         );
         let mixed_dot = path_mixed_dir.join(".");
         let mixed_path = std::env::join_paths([mixed_dot.as_path()]).unwrap();
@@ -1772,52 +2036,41 @@ mod tests {
             }
         }
 
-        // 6. Reject symlinked candidate dirs and files, falling through to real SDK.
+        // 6. Symlinked SDK dirs and adb shims are accepted (Scoop/Chocolatey/symlinked SDK installs).
         let real_pt_target = base.join("real-target-pt");
         let real_adb_target = real_pt_target.join("adb.exe");
         write_fake_adb(&real_adb_target);
 
-        let link_exe_dir = base.join("link-exe-dir");
-        let link_pt_sdk = base.join("link-pt-sdk");
-        fs::create_dir_all(&link_pt_sdk).unwrap();
-        let link_pt_dir = link_pt_sdk.join("platform-tools");
         let link_file_sdk = base.join("link-file-sdk");
         fs::create_dir_all(link_file_sdk.join("platform-tools")).unwrap();
         let link_file_adb = link_file_sdk.join("platform-tools").join("adb.exe");
 
         #[cfg(unix)]
         {
-            std::os::unix::fs::symlink(&exe_dir, &link_exe_dir).unwrap();
-            std::os::unix::fs::symlink(&real_pt_target, &link_pt_dir).unwrap();
             std::os::unix::fs::symlink(&real_adb_target, &link_file_adb).unwrap();
             assert_eq!(
                 resolve_windows_adb_path_from(
-                    Some(&link_exe_dir),
-                    Some(link_pt_sdk.as_os_str()),
+                    None,
+                    None,
                     Some(link_file_sdk.as_os_str()),
                     Some(local_app_data_dir.as_os_str()),
                     None,
                 ),
-                Some(norm_string(&local_sdk_adb))
+                Some(norm_string(&link_file_adb))
             );
         }
         #[cfg(windows)]
         {
-            let dir_link_exe = std::os::windows::fs::symlink_dir(&exe_dir, &link_exe_dir).is_ok();
-            let dir_link_pt =
-                std::os::windows::fs::symlink_dir(&real_pt_target, &link_pt_dir).is_ok();
-            let file_link_adb =
-                std::os::windows::fs::symlink_file(&real_adb_target, &link_file_adb).is_ok();
-            if dir_link_exe || dir_link_pt || file_link_adb {
+            if std::os::windows::fs::symlink_file(&real_adb_target, &link_file_adb).is_ok() {
                 assert_eq!(
                     resolve_windows_adb_path_from(
-                        dir_link_exe.then_some(link_exe_dir.as_path()),
-                        dir_link_pt.then_some(link_pt_sdk.as_os_str()),
-                        file_link_adb.then_some(link_file_sdk.as_os_str()),
+                        None,
+                        None,
+                        Some(link_file_sdk.as_os_str()),
                         Some(local_app_data_dir.as_os_str()),
                         None,
                     ),
-                    Some(norm_string(&local_sdk_adb))
+                    Some(norm_string(&link_file_adb))
                 );
             }
         }

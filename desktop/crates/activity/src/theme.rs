@@ -141,9 +141,9 @@ pub fn render_error_empty(
     cmd: &mut Option<(String, Value)>,
 ) {
     let description = if error.trim().is_empty() {
-        "未能读取最新数据，请检查核心连接后重试。".to_owned()
+        "暂时无法获取最新数据，请检查后台服务连接后重试。".to_owned()
     } else {
-        format!("未能读取最新数据：{error}。请检查核心连接后重试。")
+        format!("暂时无法获取最新数据：{error}，请检查后台服务连接后重试。")
     };
     ui.empty(title)
         .icon(IconName::Warning)

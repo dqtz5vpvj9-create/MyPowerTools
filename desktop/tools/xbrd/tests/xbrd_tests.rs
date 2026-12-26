@@ -1440,9 +1440,38 @@ async fn settings_get_and_set_validate_preserve_keys_and_reject_secrets() {
     assert_eq!(diag["settingsValid"], true);
     assert!(!diag.to_string().contains("legacy-secret-must-not-leak"));
 
-    // Secret keys and unknown keys must be rejected.
+    // Configuring routerToken writes to the dedicated local secret file, never settings.json,
+    // and never leaks the token in diagnostics.
+    let with_token = execute_with(
+        &tmp.path,
+        "xbrd.settings.set",
+        json!({ "routerToken": "configured-secret-token" }),
+        overrides.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(with_token["routerTokenConfigured"], true);
+    assert!(!with_token.to_string().contains("configured-secret-token"));
+    let settings_raw = std::fs::read_to_string(&settings_file).unwrap();
+    assert!(!settings_raw.contains("configured-secret-token"));
+    assert_eq!(
+        mpt_xbrd::settings::read_router_token(Some(&settings_file), Some(&tmp.path)).as_deref(),
+        Some("configured-secret-token")
+    );
+
+    // Clearing routerToken removes the local secret file cleanly.
+    let cleared = execute_with(
+        &tmp.path,
+        "xbrd.settings.set",
+        json!({ "routerToken": "" }),
+        overrides.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(cleared["routerTokenConfigured"], false);
+
+    // Unknown secret keys and unknown keys must be rejected.
     for bad_patch in [
-        json!({ "routerToken": "nope" }),
         json!({ "apiToken": "nope" }),
         json!({ "password": "nope" }),
         json!({ "unknownKey": 1 }),
@@ -1459,6 +1488,13 @@ async fn settings_get_and_set_validate_preserve_keys_and_reject_secrets() {
         .expect_err("invalid patch must fail");
         assert!(!err.to_string().contains("pw-hidden"));
     }
+
+    // xbrd.quota.cancel is wired and succeeds cleanly.
+    let cancelled = execute_with(&tmp.path, "xbrd.quota.cancel", json!({}), overrides.clone())
+        .await
+        .unwrap();
+    assert_eq!(cancelled["ok"], true);
+    assert_eq!(cancelled["cancelled"], true);
 
     // Valid partial update preserves publisherUrl and clamps intervals/timeout.
     let updated = execute_with(

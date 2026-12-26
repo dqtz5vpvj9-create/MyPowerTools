@@ -139,9 +139,19 @@ impl RootState {
             inspection.owned_by_module = false;
             inspection.supports_capture_command = true;
             inspection.hotkey_note = NATIVE_HOTKEY_NOTE.to_string();
-            inspection.install_state = "idle".to_string();
-            inspection.install_message = String::new();
-            inspection.can_install = false;
+            if let Some(installer) = &self.installer
+                && backend_id != "native"
+                && backend_id != "kuaika"
+            {
+                let status = installer.status();
+                inspection.install_state = status.state;
+                inspection.install_message = status.message;
+                inspection.can_install = installer.is_supported().is_ok();
+            } else {
+                inspection.install_state = "idle".to_string();
+                inspection.install_message = String::new();
+                inspection.can_install = false;
+            }
             if perms.screen_capture {
                 inspection.installed = true;
                 if inspection.summary.trim().is_empty()
@@ -230,12 +240,18 @@ impl RootState {
         }
         let (_, values) = self.current_settings();
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.install_launch_generation != generation || !read_launch_with_mpt(&values) {
+        if guard.install_launch_generation != generation {
             return;
         }
+        let backend_id = read_backend_id(&values);
+        let launch_backend = if backend_id == "native" {
+            "snow-shot"
+        } else {
+            backend_id.as_str()
+        };
         let res = self.session.ensure_resident(
             read_executable_override(&values).as_deref(),
-            &read_backend_id(&values),
+            launch_backend,
         );
         drop(guard);
         self.publish("screenshot.launch", &res.message);
@@ -260,6 +276,10 @@ pub async fn run(root: PathBuf, unit: String, cancel: CancellationToken) -> Resu
         ));
     }
     let state = state_for(&root);
+    let (_, values) = state.current_settings();
+    if read_launch_with_mpt(&values) {
+        state.schedule_startup(std::time::Duration::from_millis(500));
+    }
     cancel.cancelled().await;
     state.stop_lifecycle();
     Ok(())
@@ -346,15 +366,8 @@ pub async fn execute_with_state(
         "screenshot.install" => {
             let (_, values) = state.current_settings();
             let backend_id = read_backend_id(&values);
-            let current = state.inspect();
-            if backend_id == "native" || current.backend_id == "native" {
-                return Err(anyhow!(
-                    "[MPT_NOT_FOUND] 内置原生截图已就绪，无需下载安装外部程序。"
-                ));
-            }
+            let exe_override = read_executable_override(&values);
             let Some(installer) = state.installer.clone() else {
-                let mut insp = current;
-                insp.install_state = "unsupported".to_string();
                 return Err(anyhow!("[MPT_NOT_FOUND] 当前环境不支持自动安装。"));
             };
             if backend_id == "kuaika" {
@@ -363,15 +376,18 @@ pub async fn execute_with_state(
             if let Err(unsupported) = installer.is_supported() {
                 return Err(anyhow!("[MPT_NOT_FOUND] {unsupported}"));
             }
-            if current.installed {
+            let snow_shot = state
+                .session
+                .inspect(exe_override.as_deref(), "snow-shot");
+            if snow_shot.installed {
                 let action = ScreenshotActionResult {
                     success: true,
                     message: format!(
                         "{} 已安装：{}",
-                        current.display_name,
-                        current.executable_path.clone().unwrap_or_default()
+                        snow_shot.display_name,
+                        snow_shot.executable_path.clone().unwrap_or_default()
                     ),
-                    inspection: current,
+                    inspection: snow_shot,
                 };
                 return finalize_action(state, command, action);
             }
@@ -1903,14 +1919,14 @@ mod tests {
             Some(sibling_capture)
         );
 
-        // 2. Resolver falls back to sibling mpt-capture.exe when external backends are absent,
-        //    PATH is unset, or saved settings are outdated.
+        // 2. Resolver falls back to sibling mpt-capture.exe when external backends are absent
+        //    in auto/kuaika modes, while explicit "snow-shot" preserves Snow Shot selection so
+        //    auto-install remains reachable.
         let shipped = r"C:\Users\Alice\AppData\Local\Programs\MyPowerTools\mpt-capture.exe";
         let env = Arc::new(FlatInstallEnv::new(shipped));
         for (override_path, backend_id) in [
             (None, "auto"),
             (Some(r"C:\Old\Snow Shot\snow_shot.exe"), "auto"),
-            (None, "snow-shot"),
             (None, "flameshot"),
             (Some(r"C:\Old\kuaika\kuaika.exe"), "kuaika"),
         ] {
@@ -1924,6 +1940,9 @@ mod tests {
             assert!(!resolved.install_hint.contains("管理员"));
             assert!(!resolved.install_hint.contains("UAC"));
         }
+        let explicit_snow = resolve_backend(env.as_ref(), None, "snow-shot");
+        assert!(!explicit_snow.installed);
+        assert_eq!(explicit_snow.backend_id, "snow-shot");
 
         // 3. Backend service honors fallback with outdated settings.json, never spawns on startup,
         //    and emits mpt-capture-compatible argv for direct area/fullscreen capture.
@@ -2003,11 +2022,11 @@ mod tests {
         .unwrap();
         assert!(env.starts.lock().unwrap().is_empty());
 
-        // screenshot.install does not attempt an external download when built-in is ready.
+        // screenshot.install remains reachable even when built-in capture exists (only failing here because test injected None installer).
         let install_err = execute_with_state(&state, "screenshot.install", json!({}))
             .await
             .unwrap_err();
-        assert!(install_err.to_string().contains("内置原生截图已就绪"));
+        assert!(install_err.to_string().contains("当前环境不支持自动安装"));
 
         // Direct capture / open / interactive argv compatibility with mpt-capture.rs.
         let capture = execute_with_state(&state, "screenshot.capture", json!({}))

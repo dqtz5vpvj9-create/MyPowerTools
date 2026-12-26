@@ -70,7 +70,7 @@ pub fn resolve_data_directory(root: &Path) -> Result<PathBuf> {
     ensure_no_reparse_in_existing_chain(&root_abs)?;
     std::fs::create_dir_all(&data_dir)
         .with_context(|| format!("create tool data directory {}", data_dir.display()))?;
-    ensure_no_reparse_in_existing_chain(&data_dir)?;
+    ensure_no_reparse_within(&root_abs, &data_dir)?;
 
     let canon_root = std::fs::canonicalize(&root_abs).unwrap_or_else(|_| root_abs.clone());
     let canon_data = std::fs::canonicalize(&data_dir).unwrap_or_else(|_| data_dir.clone());
@@ -80,17 +80,28 @@ pub fn resolve_data_directory(root: &Path) -> Result<PathBuf> {
     Ok(data_dir)
 }
 
-/// Checks whether a path or any existing ancestor is a symlink / Windows reparse point.
+/// Checks whether `path` itself is a symlink / Windows reparse point (without walking
+/// ancestors above `MPT_DATA_ROOT` so junctions above the data root do not break startup).
 pub fn ensure_no_reparse_in_existing_chain(path: &Path) -> Result<()> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || is_windows_reparse_point(&meta) {
+            anyhow::bail!(
+                "[permission.required] 路径包含重解析点或符号链接：{}",
+                path.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Checks whether `path` or any component strictly inside `root` (up to and including `root`,
+/// never walking above `root`) is a symlink / Windows reparse point.
+pub fn ensure_no_reparse_within(root: &Path, path: &Path) -> Result<()> {
     let mut current = Some(path);
     while let Some(p) = current {
-        if let Ok(meta) = std::fs::symlink_metadata(p) {
-            if meta.file_type().is_symlink() || is_windows_reparse_point(&meta) {
-                anyhow::bail!(
-                    "[permission.required] 路径包含重解析点或符号链接：{}",
-                    p.display()
-                );
-            }
+        ensure_no_reparse_in_existing_chain(p)?;
+        if p == root {
+            return Ok(());
         }
         current = p.parent();
     }

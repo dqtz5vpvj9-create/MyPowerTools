@@ -213,7 +213,7 @@ fn period_labels_and_heat_day_labels() {
 }
 
 #[test]
-fn format_helpers_match_legacy_surface_and_enforce_bucket_privacy() {
+fn format_helpers_match_legacy_surface_and_format_keys() {
     assert_eq!(format_count(12_345), "12,345");
     assert_eq!(format_duration(3720.0), "1 小时 2 分");
     assert_eq!(format_duration(45.0), "45 秒");
@@ -225,37 +225,48 @@ fn format_helpers_match_legacy_surface_and_enforce_bucket_privacy() {
     assert_eq!(format_mm_ss(125), "02:05");
     assert_eq!(key_display_label("字母"), "字母");
     assert_eq!(key_display_label("空格与换行"), "空格与换行");
-    // Raw virtual-key labels and typed text must never be surfaced in the UI.
-    assert_eq!(key_display_label("key:13"), "其他按键");
-    assert_eq!(key_display_label(" "), "其他按键");
-    assert_eq!(key_display_label("secret-password"), "其他按键");
+    assert_eq!(key_display_label("key:13"), "回车");
+    assert_eq!(key_display_label(" "), "空格");
+    assert_eq!(key_display_label("\t"), "Tab");
+    assert_eq!(key_display_label("a"), "a");
+    assert_eq!(key_display_label("key:116"), "F5");
 }
 
 #[test]
-fn settings_draft_loads_and_clamps_patch_without_autostart() {
+fn settings_draft_loads_and_clamps_patch_with_privacy_and_autostart() {
     let mut draft = SettingsDraft::default();
+    assert!(!draft.privacy_mode);
+    assert!(!draft.launch_at_login);
+    assert!(draft.capture_enabled);
+
     draft.load_from_value(&json!({
         "remindIntervalMinutes": 25.0,
         "restDurationSeconds": 180,
-        "privacyMode": false,
+        "privacyMode": true,
         "launchAtLogin": true,
+        "captureEnabled": false,
         "categoryOverrides": {
             "notepad.exe": "office"
         }
     }));
     assert_eq!(draft.remind_interval_minutes, 25.0);
     assert_eq!(draft.rest_duration_seconds, 180);
+    assert!(draft.privacy_mode);
+    assert!(draft.launch_at_login);
+    assert!(!draft.capture_enabled);
     assert_eq!(draft.category_overrides.len(), 1);
     assert!(!draft.dirty);
     assert!(!draft.pending_save);
 
     draft.remind_interval_minutes = 999.0;
     draft.rest_duration_seconds = 1;
+    draft.privacy_mode = false;
+    draft.launch_at_login = true;
     let patch = draft.to_patch_json();
     assert_eq!(patch["values"]["remindIntervalMinutes"], 120.0);
     assert_eq!(patch["values"]["restDurationSeconds"], 10);
-    assert_eq!(patch["values"]["privacyMode"], true);
-    assert!(patch["values"].get("launchAtLogin").is_none());
+    assert_eq!(patch["values"]["privacyMode"], false);
+    assert_eq!(patch["values"]["launchAtLogin"], true);
 }
 
 #[test]

@@ -108,11 +108,6 @@ impl DdnsConfig {
             );
         }
 
-        let ip_source = self.normalized_ip_source();
-        if !matches!(ip_source.as_str(), "adapter" | "internet" | "wan") {
-            bail!("Unsupported ipSource '{ip_source}'; expected 'adapter', 'internet', or 'wan'.");
-        }
-
         if self.ttl_seconds <= 0 {
             bail!("ttlSeconds must be a positive integer.");
         }
@@ -122,10 +117,10 @@ impl DdnsConfig {
 
     pub fn normalized_ip_source(&self) -> String {
         let s = self.ip_source.trim().to_ascii_lowercase();
-        if s.is_empty() {
-            "adapter".to_string()
-        } else {
+        if matches!(s.as_str(), "internet" | "wan") {
             s
+        } else {
+            "adapter".to_string()
         }
     }
 
@@ -173,14 +168,6 @@ impl DdnsConfig {
                 out = out.replace(&encoded_token, "<redacted>");
             }
         }
-        let id = self.secret_id.trim();
-        if id.len() >= 4 {
-            out = out.replace(id, "<redacted>");
-            let encoded_id = percent_encode_form(id);
-            if !encoded_id.is_empty() {
-                out = out.replace(&encoded_id, "<redacted>");
-            }
-        }
         redact_sensitive(&out)
     }
 
@@ -211,16 +198,10 @@ impl DdnsConfig {
     }
 }
 
-/// Computes bounded exponential backoff for watch retries.
-/// `consecutive_failures == 0` returns `base` unchanged.
-pub fn compute_backoff(base: Duration, consecutive_failures: u32, max_backoff: Duration) -> Duration {
-    let effective_max = max_backoff.max(base);
-    if consecutive_failures == 0 {
-        return base;
-    }
-    let shift = consecutive_failures.saturating_sub(1).min(20);
-    let factor = 1u32.checked_shl(shift).unwrap_or(u32::MAX);
-    base.saturating_mul(factor).min(effective_max)
+/// Returns the configured watch retry interval without exponential backoff
+/// (matching `ddns.ps1`, which retries every `checkIntervalMinutes`).
+pub fn compute_backoff(base: Duration, _consecutive_failures: u32, _max_backoff: Duration) -> Duration {
+    base
 }
 
 /// Scrubs common credential patterns (`login_token=...`, `Bearer ...`, URL userinfo,

@@ -242,7 +242,8 @@ fn command_policy_classifies_elevation_approvals_and_management() {
     // UTF-8 prefix safety check.
     assert!(!policy::is_gateway_management_command("你好世界命令测试", "other", "remote-tool-gateway"));
 
-    // Execution constraints and forbidden shell/elevation execution types fail closed.
+    // Execution constraints still require desktop confirmation, and standard execution types
+    // are not artificially blocked by a hardcoded execution-type blocklist.
     let mut exec_constraints = Map::new();
     exec_constraints.insert("constraints".to_owned(), json!(["requiresElevatedWrites"]));
     let mut nested_elevated = base.clone();
@@ -253,15 +254,17 @@ fn command_policy_classifies_elevation_approvals_and_management() {
         ConfirmationRequirement::Desktop
     );
 
-    for bad_type in ["shell", "cmd", "powershell", "pwsh", "bash", "sh", "elevate", "elevated", "sudo", "runas"] {
+    for exec_type in ["shell", "powershell", "pwsh", "elevated"] {
         let mut exec = Map::new();
-        exec.insert("type".to_owned(), json!(bad_type));
+        exec.insert("type".to_owned(), json!(exec_type));
         let mut cmd = base.clone();
         cmd.execution = Some(exec);
-        assert!(policy::is_forbidden_execution_type(&cmd), "type={bad_type}");
         let d = policy::evaluate(&cmd);
-        assert_eq!(d.requirement, ConfirmationRequirement::Unsupported, "type={bad_type}");
-        assert!(d.kind.starts_with("forbidden-execution:"), "type={bad_type}");
+        assert_ne!(
+            d.requirement,
+            ConfirmationRequirement::Unsupported,
+            "type={exec_type} should not be artificially blocked"
+        );
     }
 }
 

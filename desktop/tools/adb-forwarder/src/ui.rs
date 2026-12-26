@@ -516,7 +516,7 @@ impl Page {
                 } else {
                     let cols = [
                         TableColumn::new("名称").w(88),
-                        TableColumn::new("端点").w(122),
+                        TableColumn::new("地址").w(122),
                         TableColumn::new("USB 序列号").w(110),
                         TableColumn::new("状态").w(78),
                         TableColumn::new("最后操作").w_fill(),
@@ -587,7 +587,7 @@ impl Page {
                 });
             } else {
                 let cols = [
-                    TableColumn::new("序列号 / 端点").w(180),
+                    TableColumn::new("序列号 / 地址").w(180),
                     TableColumn::new("连接方式").w(70),
                     TableColumn::new("型号").w(130),
                     TableColumn::new("授权状态").w(92),
@@ -1005,7 +1005,7 @@ impl Page {
                     let has_serial = !self.selected_device_id.trim().is_empty();
                     ui.flow().w_fill().gap(6).children(|ui| {
                         if ui
-                            .button("预检")
+                            .button("检查环境")
                             .small()
                             .outline()
                             .disabled(busy || !has_serial)
@@ -1083,7 +1083,7 @@ impl Page {
                                 let (badge_txt, tone) = match check.state.as_str() {
                                     "passed" => ("通过", Tone::Success),
                                     "warning" => ("提示", Tone::Warning),
-                                    "failed" => ("阻塞", Tone::Danger),
+                                    "failed" => ("未通过", Tone::Danger),
                                     _ => ("跳过", Tone::Neutral),
                                 };
                                 ui.badge(badge_txt).tone(tone);
@@ -1181,7 +1181,7 @@ impl Page {
             ui.text("运行环境").font_semibold();
             ui.grid_cols(2).gap(12).children(|ui| {
                 ui.field("ADB 可执行文件")
-                    .description("可填写 PATH 命令名（adb），或完整路径。")
+                    .description("可直接填 adb，或填写完整程序路径。")
                     .children(|ui| {
                         if ui
                             .text_input(&mut self.adb_path)
@@ -1194,7 +1194,7 @@ impl Page {
                         }
                     });
                 ui.field("设备配置文件（devices.ini）")
-                    .description("保存时自动校验并以 UTF-8 原子更新。")
+                    .description("保存时会自动检查格式并更新文件。")
                     .children(|ui| {
                         let path_text = if parsed.config_path.is_empty() {
                             "未加载".to_string()
@@ -1295,7 +1295,7 @@ impl Page {
         ui.card().p(12).gap(8).children(|ui| {
             ui.row().w_fill().justify_between().items_center().children(|ui| {
                 ui.column().gap(2).children(|ui| {
-                    ui.text("Wi-Fi ADB 设备（自动探测与 USB 恢复）").font_semibold();
+                    ui.text("Wi-Fi ADB 设备（自动检测与 USB 恢复）").font_semibold();
                     ui.text("失联时将通过配对 USB 设备执行 adb tcpip 恢复网络 ADB。")
                         .text_sm()
                         .muted();
@@ -1406,8 +1406,8 @@ impl Page {
         ui.card().p(12).gap(8).children(|ui| {
             ui.row().w_fill().justify_between().items_center().children(|ui| {
                 ui.column().gap(2).children(|ui| {
-                    ui.text("PortProxy 共享映射（仅通过 NetworkBroker）").font_semibold();
-                    ui.text("应用或还原仅生成 5 分钟有效的一次性审批请求，不会直接执行提权命令。")
+                    ui.text("局域网共享端口规则").font_semibold();
+                    ui.text("应用或还原时需要确认管理员权限，请求有效期为 5 分钟。")
                         .text_sm()
                         .muted();
                 });
@@ -1439,7 +1439,7 @@ impl Page {
 
             let mut remove_idx = None;
             if self.mapping_editors.is_empty() {
-                ui.text("暂无受管 PortProxy 映射。").text_sm().muted();
+                ui.text("暂无共享端口规则。").text_sm().muted();
             } else {
                 for (i, editor) in self.mapping_editors.iter_mut().enumerate() {
                     ui.key(i, |ui| {
@@ -1506,12 +1506,12 @@ impl Page {
             }
 
             if self.mapping_editors.iter().filter(|m| m.enabled).count() > 4 {
-                ui.alert("单次 mpt-broker 审批请求最多支持 4 条唯一规则；请分批启用或申请。")
+                ui.alert("单次最多支持应用 4 条共享规则，请分批启用或申请。")
                     .warning();
             }
 
             ui.text_input(&mut self.broker_reason)
-                .placeholder("审批原因（可选，用于 NetworkBroker 审计记录）")
+                .placeholder("备注说明（可选）")
                 .small();
 
             let mappings_json = self.build_mappings_json();
@@ -1545,7 +1545,7 @@ impl Page {
                     );
                 }
                 if ui
-                    .button("申请应用（需 Broker）")
+                    .button("应用规则（需管理员权限）")
                     .small()
                     .primary()
                     .disabled(busy)
@@ -1561,7 +1561,7 @@ impl Page {
                     );
                 }
                 if ui
-                    .button("申请还原（需 Broker）")
+                    .button("还原规则（需管理员权限）")
                     .small()
                     .danger()
                     .disabled(busy)
@@ -1581,7 +1581,7 @@ impl Page {
             if let Some(plan) = &parsed.plan {
                 ui.separator();
                 let summary = format!(
-                    "计划变更：新增 {} 条 · 移除 {} 条 · 回滚步骤 {} 条",
+                    "预计变更：新增 {} 条 · 移除 {} 条 · 恢复步骤 {} 条",
                     plan.to_apply_count, plan.to_remove_count, plan.rollback_count
                 );
                 ui.text(summary).text_sm().font_medium();
@@ -1614,7 +1614,7 @@ impl Page {
                 emit_once(emitted, "adb-forwarder.diagnostics.summary", json!({}));
             }
             if ui
-                .button("读取 PortProxy")
+                .button("刷新共享规则")
                 .small()
                 .outline()
                 .disabled(busy)
@@ -1623,7 +1623,7 @@ impl Page {
                 emit_once(emitted, "adb-forwarder.portproxy.list", json!({}));
             }
             if ui
-                .button("刷新审批单")
+                .button("刷新待确认项")
                 .small()
                 .outline()
                 .disabled(busy)
@@ -1656,7 +1656,7 @@ impl Page {
         ui.card().p(12).gap(8).children(|ui| {
             ui.text("运行诊断概览").font_semibold();
             ui.description_list().children(|list| {
-                list.item("服务健康").children(|ui| {
+                list.item("运行状态").children(|ui| {
                     let (label, tone) = health_badge(&parsed.health);
                     ui.badge(label).tone(tone);
                 });
@@ -1665,18 +1665,18 @@ impl Page {
                 }
                 list.item("ADB 版本").children(|ui| {
                     let v = if parsed.adb_version.is_empty() {
-                        "未采集"
+                        "暂未获取"
                     } else {
                         parsed.adb_version.as_str()
                     };
                     ui.text(v).mono().text_sm().selectable();
                 });
-                list.item("PortProxy").text(if parsed.portproxy_available {
+                list.item("共享端口规则").text(if parsed.portproxy_available {
                     format!("可用（{} 条规则）", parsed.portproxy_rules.len())
                 } else if !parsed.portproxy_message.is_empty() {
                     parsed.portproxy_message.clone()
                 } else {
-                    "未采集或当前平台不支持".to_string()
+                    "暂未获取或当前系统不支持".to_string()
                 });
                 list.item("配置路径").children(|ui| {
                     let p = if parsed.config_path.is_empty() {
@@ -1686,7 +1686,7 @@ impl Page {
                     };
                     ui.text(p).mono().text_sm().selectable();
                 });
-                list.item("Broker 状态").children(|ui| match parsed.broker_available {
+                list.item("管理员组件").children(|ui| match parsed.broker_available {
                     Some(true) => {
                         ui.badge("已安装").success();
                         if !parsed.broker_executable_name.is_empty() {
@@ -1720,8 +1720,8 @@ impl Page {
                 }
                 list.item("日志存储").children(|ui| {
                     let summary = format!(
-                        "{} B · {} 个轮转备份 · 轮转 {} 次",
-                        parsed.log_bytes, parsed.rotated_log_count, parsed.log_rotation_count
+                        "{} B · {} 个历史备份",
+                        parsed.log_bytes, parsed.rotated_log_count
                     );
                     ui.text(summary).mono().text_sm();
                     if !parsed.last_log_error.is_empty() {
@@ -1735,11 +1735,11 @@ impl Page {
         // Current PortProxy rules table
         ui.card().p(12).gap(8).children(|ui| {
             ui.row().w_fill().justify_between().items_center().children(|ui| {
-                ui.text("当前 PortProxy 规则（只读）").font_semibold();
+                ui.text("当前共享端口规则").font_semibold();
                 ui.badge(format!("{} 条", parsed.portproxy_rules.len()));
             });
             if parsed.portproxy_rules.is_empty() {
-                ui.text("当前无 v4tov4 PortProxy 规则，或当前平台为 macOS。")
+                ui.text("当前没有共享端口规则，或当前系统不支持。")
                     .text_sm()
                     .muted();
             } else {
@@ -1766,7 +1766,7 @@ impl Page {
         // Pending NetworkBroker approval requests
         ui.card().p(12).gap(8).children(|ui| {
             ui.row().w_fill().justify_between().items_center().children(|ui| {
-                ui.text("待审批 NetworkBroker 请求").font_semibold();
+                ui.text("待确认的管理员请求").font_semibold();
                 ui.checkbox(&mut self.show_all_broker_requests, "包含已过期");
             });
             let visible: Vec<&BrokerReqRow> = parsed
@@ -1775,10 +1775,10 @@ impl Page {
                 .filter(|r| self.show_all_broker_requests || !r.expired)
                 .collect();
             if visible.is_empty() {
-                ui.text("暂无待审批请求。").text_sm().muted();
+                ui.text("暂无待确认请求。").text_sm().muted();
             } else {
                 let cols = [
-                    TableColumn::new("令牌").w(90),
+                    TableColumn::new("请求编号").w(90),
                     TableColumn::new("动作").w(76),
                     TableColumn::new("范围").w_fill(),
                     TableColumn::new("过期时间").w(135),
@@ -1802,14 +1802,14 @@ impl Page {
                             } else if !req.valid_for_broker {
                                 ui.badge("格式无效").danger();
                             } else {
-                                ui.badge("待审批").warning();
+                                ui.badge("待确认").warning();
                             }
                         });
                         row.cell(|ui| {
                             ui.row().gap(4).children(|ui| {
                                 if !req.expired
                                     && req.valid_for_broker
-                                    && ui.button("批准").small().ghost().disabled(busy).clicked()
+                                    && ui.button("确认执行").small().ghost().disabled(busy).clicked()
                                 {
                                     let mut args = json!({ "token": req.token });
                                     if !req.digest.is_empty() {
@@ -1821,7 +1821,7 @@ impl Page {
                                         args,
                                     );
                                 }
-                                if ui.button("撤销").small().ghost().disabled(busy).clicked() {
+                                if ui.button("取消").small().ghost().disabled(busy).clicked() {
                                     emit_once(
                                         emitted,
                                         "adb-forwarder.broker.requests.cancel",
@@ -1866,7 +1866,7 @@ impl Page {
         // Logs viewer
         ui.card().p(12).gap(8).children(|ui| {
             ui.row().w_fill().justify_between().items_center().children(|ui| {
-                ui.text("运行日志（已脱敏）").font_semibold();
+                ui.text("运行日志").font_semibold();
                 ui.text_input(&mut self.log_filter)
                     .placeholder("按关键字过滤…")
                     .clearable()
@@ -1989,7 +1989,7 @@ impl Page {
             .iter()
             .any(|e| e.device_id.trim() == device_id)
         {
-            self.local_notice = format!("设备 {device_id} 已在有线配置草稿中，请在“设置”页保存。");
+            self.local_notice = format!("设备 {device_id} 已加入有线配置列表，请在“设置”页保存。");
             return;
         }
         let used: HashSet<u16> = self
@@ -2012,7 +2012,7 @@ impl Page {
         });
         self.config_dirty = true;
         self.local_notice = format!(
-            "已将 {device_id}（共享端口 {port}）填入配置草稿，请切换到“设置”页确认并保存。"
+            "已将 {device_id}（共享端口 {port}）填入配置列表，请切换到“设置”页确认并保存。"
         );
     }
 
@@ -2052,7 +2052,7 @@ impl Page {
         }
         if added > 0 {
             self.mappings_dirty = true;
-            self.local_notice = format!("已导入 {added} 条规则到映射草稿，保存后纳入管理。");
+            self.local_notice = format!("已导入 {added} 条共享规则，保存后即可生效。");
         }
     }
 

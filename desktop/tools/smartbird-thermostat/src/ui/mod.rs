@@ -1,7 +1,6 @@
 //! Native Chinese CPUI 0.4.3 interface for SmartBird Thermostat.
 //!
-//! Renders no global navigation or page title. Emits `(command, args)` intents to the host;
-//! every write or service-control action requires explicit confirmation via `ui.alert_dialog`.
+//! Renders no global navigation or page title. Emits `(command, args)` intents to the host.
 //! Third-party web dashboard access is optional via `("web.open", { "url": ... })`.
 
 mod chart;
@@ -12,15 +11,14 @@ use cpui::{IconName, Ui};
 use serde_json::{Value, json};
 
 use crate::common::{MODULE_ID, cooling_label, mode_label};
-use state::{PendingConfirm, Tab};
+use state::Tab;
 
-const CONFIRM_DIALOG_KEY: &str = "smartbird-confirm";
 const ROUTE_TABS: &[(Tab, &str)] = &[
     (Tab::Overview, "概览与控制"),
     (Tab::Charts, "温度曲线"),
-    (Tab::Events, "事件流"),
-    (Tab::Config, "环境与配置"),
-    (Tab::Logs, "日志与诊断"),
+    (Tab::Events, "运行记录"),
+    (Tab::Config, "参数设置"),
+    (Tab::Logs, "日志与检查"),
 ];
 
 #[derive(Default)]
@@ -44,17 +42,16 @@ impl Page {
         self.state.sync_snapshot(snapshot);
 
         let mut emitted: Option<(String, Value)> = None;
-        let mut requested_confirm: Option<PendingConfirm> = None;
 
         ui.column().w_fill().h_fill().gap(10).children(|ui| {
             // Compact status & quick action strip (no global title or navigation chrome).
-            self.draw_toolbar(ui, busy, &mut emitted, &mut requested_confirm);
+            self.draw_toolbar(ui, busy, &mut emitted);
 
             if !host_error.is_empty() {
                 let (display_error, is_warning) = state::present_host_error(host_error.as_str());
                 let alert = ui.alert(display_error.as_str());
                 if is_warning {
-                    alert.title("本机环境待准备").warning();
+                    alert.title("请先准备组件").warning();
                 } else {
                     alert.title("操作未完成").danger();
                 }
@@ -75,34 +72,16 @@ impl Page {
 
             match self.state.tab {
                 Tab::Overview => {
-                    views::draw_overview(
-                        ui,
-                        &mut self.state,
-                        busy,
-                        &mut emitted,
-                        &mut requested_confirm,
-                    );
+                    views::draw_overview(ui, &mut self.state, busy, &mut emitted);
                 }
                 Tab::Charts => {
-                    views::draw_charts(
-                        ui,
-                        &mut self.state,
-                        busy,
-                        &mut emitted,
-                        &mut requested_confirm,
-                    );
+                    views::draw_charts(ui, &mut self.state, busy, &mut emitted);
                 }
                 Tab::Events => {
                     views::draw_events(ui, &mut self.state, busy, &mut emitted);
                 }
                 Tab::Config => {
-                    views::draw_config(
-                        ui,
-                        &mut self.state,
-                        busy,
-                        &mut emitted,
-                        &mut requested_confirm,
-                    );
+                    views::draw_config(ui, &mut self.state, busy, &mut emitted);
                 }
                 Tab::Logs => {
                     views::draw_logs(ui, &mut self.state, busy, &mut emitted);
@@ -110,48 +89,15 @@ impl Page {
             }
         });
 
-        if let Some(pending) = requested_confirm {
-            self.state.pending_confirm = Some(pending);
-            ui.open_dialog(CONFIRM_DIALOG_KEY);
-        }
-
-        if let Some(pending) = self.state.pending_confirm.clone() {
-            let dialog = ui
-                .alert_dialog(CONFIRM_DIALOG_KEY, pending.title.as_str())
-                .description(pending.description.as_str())
-                .cancel("取消")
-                .confirm(pending.confirm_label.as_str());
-            let confirmed = if pending.danger {
-                dialog.danger().confirmed()
-            } else {
-                dialog.confirmed()
-            };
-            if confirmed {
-                self.state.pending_confirm = None;
-                let mut args = pending.args;
-                if let Some(obj) = args.as_object_mut() {
-                    obj.insert("confirmed".to_string(), Value::Bool(true));
-                }
-                emitted = Some((pending.command, args));
-            } else if ui.dialog_dismissed(CONFIRM_DIALOG_KEY) {
-                self.state.pending_confirm = None;
-            }
-        }
-
-        // First call with `{}`: issue one safe, zero-network, read-only local snapshot query.
+        // Trigger a live status & overview refresh on initial page open.
         if emitted.is_none()
             && !self.state.initial_query_sent
             && !busy
             && host_error.is_empty()
-            && snapshot
-                .as_object()
-                .is_none_or(|m| m.is_empty())
+            && !self.state.has_status
         {
             self.state.initial_query_sent = true;
-            return Some((format!("{MODULE_ID}.snapshot.get"), json!({})));
-        }
-        if snapshot.get("_command").is_some() {
-            self.state.initial_query_sent = true;
+            return Some((format!("{MODULE_ID}.overview.refresh"), json!({})));
         }
 
         emitted
@@ -162,7 +108,6 @@ impl Page {
         ui: &mut Ui<'_>,
         busy: bool,
         emitted: &mut Option<(String, Value)>,
-        _requested_confirm: &mut Option<PendingConfirm>,
     ) {
         let theme = ui.theme();
         ui.flow()
@@ -178,9 +123,9 @@ impl Page {
                 } else if self.state.has_status {
                     ui.badge("服务离线").warning().icon(IconName::Warning);
                 } else if self.state.has_snapshot {
-                    ui.badge("离线待连接").icon(IconName::Info);
+                    ui.badge("等待连接").icon(IconName::Info);
                 } else {
-                    ui.badge("待查询状态").icon(IconName::Info);
+                    ui.badge("等待检测").icon(IconName::Info);
                 }
 
                 if self.state.has_status {
@@ -217,7 +162,7 @@ impl Page {
                     .outline()
                     .small()
                     .disabled(busy)
-                    .tooltip("不联网，读取本地配置、日志和缓存状态")
+                    .tooltip("读取本机已保存的设置和记录")
                     .clicked()
                 {
                     self.state.clear_notice();
@@ -390,12 +335,10 @@ mod tests {
         assert_eq!(s.facade_draft.target_temperature_c, "48.0");
         assert_eq!(s.runtime_draft.loop_sec, "20");
 
-        let (friendly, is_warn) =
+        let (adb_err, is_warn) =
             super::state::present_host_error("adb executable was not found on PATH.");
-        assert!(is_warn);
-        assert!(!friendly.to_ascii_lowercase().contains("not found"));
-        assert!(!friendly.contains("缺失"));
-        assert!(!friendly.contains("未安装"));
+        assert!(!is_warn);
+        assert_eq!(adb_err, "adb executable was not found on PATH.");
 
         let (real_err, is_warn) = super::state::present_host_error("目标温度必须位于 0 到 120 °C。");
         assert!(!is_warn);
@@ -405,9 +348,20 @@ mod tests {
             "SmartBird HTTP status: error sending request; ADB devices: executable was not found on PATH.",
             "Connect SmartBird hardware services or update settings with reachable endpoints.",
         );
-        assert!(!banner.to_ascii_lowercase().contains("not found"));
-        assert!(!banner.to_ascii_lowercase().contains("error sending request"));
-        assert!(banner.contains("重试连接"));
+        assert!(banner.contains("error sending request"));
+        assert!(banner.contains("Connect SmartBird hardware services"));
+
+        // Custom servicePort drives facade_draft.base_url and web.open URL.
+        s.sync_snapshot(&json!({
+            "_command": "smartbird-thermostat.settings.get",
+            "dashboardUrl": "http://127.0.0.1:19015/",
+            "settings": { "servicePort": 19015 }
+        }));
+        assert_eq!(s.facade_draft.base_url, "http://127.0.0.1:19015");
+        assert_eq!(
+            s.validate_browser_url().as_deref(),
+            Some("http://127.0.0.1:19015/")
+        );
     }
 
     #[test]

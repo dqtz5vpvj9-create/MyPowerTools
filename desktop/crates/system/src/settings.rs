@@ -138,7 +138,7 @@ impl SettingsState {
         if settings.fields.is_empty() {
             if self.draft_raw_json.trim() != self.orig_raw_json.trim() {
                 return vec![format!(
-                    "JSON 对象（{} 字符）已修改",
+                    "高级设置（{} 字符）已修改",
                     self.draft_raw_json.chars().count()
                 )];
             }
@@ -240,7 +240,7 @@ pub(crate) fn validate_field(field: &SchemaField, draft: &FieldDraft) -> Option<
             let text = if trimmed.is_empty() { "{}" } else { trimmed };
             match serde_json::from_str::<Value>(text) {
                 Ok(Value::Object(_)) => None,
-                _ => Some(format!("{}必须是有效的 JSON 对象。", field.label)),
+                _ => Some(format!("{}格式不正确，请填写有效的配置内容。", field.label)),
             }
         }
         FieldKind::Array => {
@@ -248,7 +248,7 @@ pub(crate) fn validate_field(field: &SchemaField, draft: &FieldDraft) -> Option<
             let text = if trimmed.is_empty() { "[]" } else { trimmed };
             match serde_json::from_str::<Value>(text) {
                 Ok(Value::Array(_)) => None,
-                _ => Some(format!("{}必须是有效的 JSON 数组。", field.label)),
+                _ => Some(format!("{}格式不正确，请填写有效的列表内容。", field.label)),
             }
         }
         FieldKind::Enum => {
@@ -290,8 +290,8 @@ pub(crate) fn validate_raw_json(raw: &str) -> Option<String> {
     }
     match serde_json::from_str::<Value>(trimmed) {
         Ok(Value::Object(_)) => None,
-        Ok(_) => Some("原始设置必须是 JSON 对象（以 { 开头）。".to_owned()),
-        Err(err) => Some(format!("JSON 语法无效：{err}")),
+        Ok(_) => Some("高级设置格式不正确，请以 { 开头。".to_owned()),
+        Err(err) => Some(format!("格式有误：{err}")),
     }
 }
 
@@ -311,7 +311,7 @@ pub(crate) fn build_settings_patch(
         };
         return match serde_json::from_str::<Value>(text) {
             Ok(val @ Value::Object(_)) => Ok(val),
-            _ => Err(vec!["原始设置必须是 JSON 对象。".to_owned()]),
+            _ => Err(vec!["高级设置格式不正确，请以 { 开头。".to_owned()]),
         };
     }
 
@@ -517,7 +517,7 @@ pub(crate) fn show(
             if data.settings_modules.is_empty() {
                 ui.empty("暂无可配置模块")
                     .icon(IconName::Settings)
-                    .description("宿主尚未提供模块列表或模块设置数据。");
+                    .description("暂时没有可设置的功能组件。");
                 return;
             }
 
@@ -553,7 +553,7 @@ pub(crate) fn show(
                     .items_center()
                     .gap(8)
                     .children(|ui| {
-                        ui.text(format_args!("模块 {module_id} 的设置尚未加载。"))
+                        ui.text("该组件的设置尚未加载。")
                             .text_sm()
                             .muted();
                         if ui
@@ -583,12 +583,12 @@ pub(crate) fn show(
                             ui.text(title).font_semibold();
                         }
                         ui.text(&module_id).mono().font_medium().muted();
-                        ui.badge(format_args!("修订 v{}", state.draft_revision))
+                        ui.badge(format_args!("版本 v{}", state.draft_revision))
                             .primary();
                         if !settings.fields.is_empty() {
-                            ui.badge(format_args!("{} 项字段", settings.fields.len()));
+                            ui.badge(format_args!("{} 项设置", settings.fields.len()));
                         } else {
-                            ui.badge("JSON 对象");
+                            ui.badge("高级设置");
                         }
                     });
                     let dirty_count = state.dirty_summaries(settings).len();
@@ -607,8 +607,7 @@ pub(crate) fn show(
                     .gap(8)
                     .children(|ui| {
                         ui.alert(format_args!(
-                            "检测到远端版本已更新为 v{latest_rev}（当前草稿基于 v{}），可同步最新值以避免覆盖冲突。",
-                            state.draft_revision
+                            "该设置已更新为 v{latest_rev}，建议先同步最新内容后再修改。"
                         ))
                         .warning();
                         if ui.button("同步最新").outline().small().clicked() {
@@ -619,8 +618,8 @@ pub(crate) fn show(
 
             let mut validation_errors: Vec<String> = Vec::new();
             if settings.fields.is_empty() {
-                ui.field("高级 JSON 设置")
-                    .description("该模块未声明结构化 Schema 字段，请直接编辑 JSON 对象。")
+                ui.field("高级设置")
+                    .description("该组件支持直接编辑高级配置内容。")
                     .when_some(validate_raw_json(&state.draft_raw_json), |f, err| {
                         validation_errors.push(err.clone());
                         f.error(err)
@@ -631,7 +630,7 @@ pub(crate) fn show(
                             .mono()
                             .no_wrap()
                             .w_fill()
-                            .aria_label("高级 JSON 设置")
+                            .aria_label("高级设置")
                             .disabled(data.busy);
                     });
             } else {
@@ -757,7 +756,7 @@ pub(crate) fn show(
                         ui.row().gap(8).items_start().w_fill().children(|ui| {
                             ui.icon(IconName::Error).size(15).text_color(t.danger);
                             ui.column().w_fill().gap(2).children(|ui| {
-                                ui.text("保存设置失败，草稿已保留")
+                                ui.text("保存失败，你修改的内容已保留")
                                     .text_sm()
                                     .font_semibold()
                                     .text_color(t.danger);
@@ -787,7 +786,7 @@ pub(crate) fn show(
                     .bg_muted()
                     .rounded_md()
                     .children(|ui| {
-                        ui.text(format_args!("待提交变更（{}）", summaries.len()))
+                        ui.text(format_args!("已修改项（{}）", summaries.len()))
                             .text_sm()
                             .font_medium();
                         for line in &summaries {
@@ -804,23 +803,23 @@ pub(crate) fn show(
                 .children(|ui| {
                     if has_errors {
                         ui.text(format_args!(
-                            "存在 {} 项校验错误，请修正后再保存。",
+                            "有 {} 项填写有误，请修改后再保存。",
                             validation_errors.len()
                         ))
                         .text_sm()
                         .text_color(t.danger);
                     } else {
                         ui.text(if dirty {
-                            "点击保存后将以修订号校验并提交变更。"
+                            "点击“保存设置”立即生效。"
                         } else {
-                            "当前设置与宿主快照一致。"
+                            "所有设置均为最新。"
                         })
                         .text_sm()
                         .muted();
                     }
                     ui.row().gap(8).items_center().children(|ui| {
                         if ui
-                            .button("重置草稿")
+                            .button("放弃修改")
                             .outline()
                             .small()
                             .disabled(!dirty || data.busy)
@@ -862,8 +861,8 @@ pub(crate) fn show(
                     ui.row().gap(8).items_center().children(|ui| {
                         ui.icon(IconName::Keyboard).size(16).text_color(t.accent);
                         ui.column().gap(2).children(|ui| {
-                            ui.text("模块快捷键").font_semibold();
-                            ui.text("在快捷键中心统一查看、录制与排查当前模块及全局快捷键。")
+                            ui.text("组件快捷键").font_semibold();
+                            ui.text("可在快捷键设置中统一查看和修改快捷键。")
                                 .text_sm()
                                 .muted();
                         });

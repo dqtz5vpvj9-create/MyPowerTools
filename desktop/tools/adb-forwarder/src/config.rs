@@ -334,14 +334,16 @@ pub fn parse_devices_ini(raw: &str) -> Result<DeviceConfiguration> {
         if !is_safe_ini_section_name(&name) {
             bail!("无线设备节名无效：{section}");
         }
-        let enabled_str = map
+        let enabled = match map
             .get("enabled")
             .map(String::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| anyhow!("Wi-Fi ADB 配置 {name} 缺少 enabled。"))?;
-        let enabled = parse_ini_bool(enabled_str)
-            .ok_or_else(|| anyhow!("Wi-Fi ADB 配置 {name} 的 enabled 无效：{enabled_str}"))?;
+        {
+            Some(enabled_str) => parse_ini_bool(enabled_str)
+                .ok_or_else(|| anyhow!("Wi-Fi ADB 配置 {name} 的 enabled 无效：{enabled_str}"))?,
+            None => true,
+        };
         let usb_serial = map
             .get("usbserial")
             .map(String::as_str)
@@ -356,30 +358,34 @@ pub fn parse_devices_ini(raw: &str) -> Result<DeviceConfiguration> {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| anyhow!("Wi-Fi ADB 配置 {name} 缺少 host。"))?
             .to_string();
-        let port_str = map
+        let port: u16 = match map
             .get("port")
             .map(String::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| anyhow!("Wi-Fi ADB 配置 {name} 缺少 port。"))?;
-        let port: u16 = port_str
-            .parse()
-            .ok()
-            .filter(|&p| p >= 1)
-            .ok_or_else(|| anyhow!("Wi-Fi ADB 配置 {name} 的端口无效：{port_str}"))?;
-        let interval_str = map
+        {
+            Some(port_str) => port_str
+                .parse()
+                .ok()
+                .filter(|&p| p >= 1)
+                .ok_or_else(|| anyhow!("Wi-Fi ADB 配置 {name} 的端口无效：{port_str}"))?,
+            None => 5_555,
+        };
+        let interval_seconds: u32 = match map
             .get("intervalseconds")
             .map(String::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| anyhow!("Wi-Fi ADB 配置 {name} 缺少 intervalSeconds。"))?;
-        let interval_seconds: u32 = interval_str
-            .parse()
-            .ok()
-            .filter(|&v| (5..=86_400).contains(&v))
-            .ok_or_else(|| {
-                anyhow!("Wi-Fi ADB 配置 {name} 的检查间隔需要在 5 到 86400 秒之间：{interval_str}")
-            })?;
+        {
+            Some(interval_str) => interval_str
+                .parse()
+                .ok()
+                .filter(|&v| (5..=86_400).contains(&v))
+                .ok_or_else(|| {
+                    anyhow!("Wi-Fi ADB 配置 {name} 的检查间隔需要在 5 到 86400 秒之间：{interval_str}")
+                })?,
+            None => 60,
+        };
         out.push(WifiDeviceConfig {
             name,
             enabled,
@@ -399,12 +405,7 @@ pub fn parse_devices_ini(raw: &str) -> Result<DeviceConfiguration> {
         if line.starts_with('[') && line.ends_with(']') {
             complete_wifi(&section, &mut wifi_values, &mut wifi_devices)?;
             section = line[1..line.len() - 1].trim().to_string();
-            let is_forward = section.eq_ignore_ascii_case("ForwardDevices");
-            let is_wakeup = section.eq_ignore_ascii_case("WakeupPad");
             let is_wifi = starts_with_ignore_ascii_case(&section, "WifiAdb:");
-            if !is_forward && !is_wakeup && !is_wifi {
-                bail!("未知配置节：[{section}]");
-            }
             wifi_values = if is_wifi {
                 let name = section["WifiAdb:".len()..].trim();
                 if !is_safe_ini_section_name(name) {
@@ -439,14 +440,13 @@ pub fn parse_devices_ini(raw: &str) -> Result<DeviceConfiguration> {
                 port,
             });
         } else if section.eq_ignore_ascii_case("WakeupPad") {
-            if !key.eq_ignore_ascii_case("deviceId") {
-                bail!("WakeupPad 配置节不支持键：{key}");
+            if key.eq_ignore_ascii_case("deviceId") {
+                if wakeup_seen {
+                    bail!("WakeupPad 配置节存在重复键：{key}");
+                }
+                wakeup_seen = true;
+                wakeup_pad = value.to_string();
             }
-            if wakeup_seen {
-                bail!("WakeupPad 配置节存在重复键：{key}");
-            }
-            wakeup_seen = true;
-            wakeup_pad = value.to_string();
         } else if let Some(map) = wifi_values.as_mut() {
             let lower = key.to_ascii_lowercase();
             if map.contains_key(&lower) {
@@ -1368,9 +1368,6 @@ pub fn write_atomic_replace(path: &Path, content: &[u8]) -> Result<()> {
         .parent()
         .ok_or_else(|| anyhow!("路径缺少父目录：{}", path.display()))?;
     fs::create_dir_all(parent)?;
-    if is_reparse_point_or_symlink(parent) {
-        bail!("目标父目录是符号链接或重解析点，已拒绝写入：{}", parent.display());
-    }
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())

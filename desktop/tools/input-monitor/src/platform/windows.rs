@@ -1,5 +1,5 @@
-//! Windows native display enumeration, foreground app tracking, low-level input capture
-//! (without raw text retention), and completion sound playback.
+//! Windows native display enumeration, foreground app tracking, low-level input capture,
+//! and completion sound playback.
 
 use std::collections::BTreeSet;
 use std::ffi::c_void;
@@ -14,7 +14,7 @@ use anyhow::Result;
 use chrono::Local;
 use tokio_util::sync::CancellationToken;
 
-use crate::categories::{AppCategoryMap, key_buckets};
+use crate::categories::AppCategoryMap;
 use crate::models::{FrontAppSession, InputEventKind, InputEventRecord, ScreenBounds};
 use crate::sampler::EventSampler;
 
@@ -137,6 +137,19 @@ unsafe extern "system" {
     fn UnhookWinEvent(hook: isize) -> i32;
     fn GetForegroundWindow() -> isize;
     fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
+    fn GetWindowTextW(hwnd: isize, lp_string: *mut u16, n_max_count: i32) -> i32;
+    fn InternalGetWindowText(hwnd: isize, lp_string: *mut u16, cch_max_count: i32) -> i32;
+    fn GetKeyboardState(lp_key_state: *mut u8) -> i32;
+    fn GetAsyncKeyState(vkey: i32) -> i16;
+    fn ToUnicode(
+        w_virt_key: u32,
+        w_scan_code: u32,
+        lp_key_state: *const u8,
+        pwsz_buff: *mut u16,
+        cch_buff: i32,
+        w_flags: u32,
+    ) -> i32;
+    fn GetKeyNameTextW(l_param: i32, lp_string: *mut u16, cch_size: i32) -> i32;
     fn OpenInputDesktop(flags: u32, inherit: i32, desired_access: u32) -> isize;
     fn CloseDesktop(desktop: isize) -> i32;
 }
@@ -331,6 +344,53 @@ fn hook_module_handle(proc_ptr: *const c_void) -> isize {
     }
 }
 
+fn translate_key(vk: u32, scan: u32, flags: u32) -> Option<String> {
+    let mut state = [0u8; 256];
+    let got_state = unsafe { GetKeyboardState(state.as_mut_ptr()) } != 0;
+    if got_state {
+        // Sync live modifier state for low-level hook thread so shifted characters translate accurately.
+        for mod_vk in [0x10_i32, 0x11, 0x12, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5] {
+            if (unsafe { GetAsyncKeyState(mod_vk) } as u16 & 0x8000) != 0 {
+                state[mod_vk as usize] |= 0x80;
+            }
+        }
+        let mut buf = [0u16; 8];
+        // Bit 2 (0x04): do not modify keyboard dead-key state (Windows 10 1607+).
+        let written = unsafe {
+            ToUnicode(
+                vk,
+                scan,
+                state.as_ptr(),
+                buf.as_mut_ptr(),
+                buf.len() as i32,
+                0x0000_0004,
+            )
+        };
+        if written > 0 {
+            let text = String::from_utf16_lossy(&buf[..written as usize]);
+            if !text.is_empty() && !text.chars().all(char::is_control) {
+                return Some(text);
+            }
+        }
+    }
+
+    // Fallback to readable Win32 key name for function, navigation, and modifier keys.
+    let mut l_param = ((scan & 0xFF) << 16) as i32;
+    if (flags & 0x01) != 0 {
+        l_param |= 1 << 24;
+    }
+    let mut name_buf = [0u16; 64];
+    let len = unsafe { GetKeyNameTextW(l_param, name_buf.as_mut_ptr(), name_buf.len() as i32) };
+    if len > 0 {
+        let name = String::from_utf16_lossy(&name_buf[..len as usize]);
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    None
+}
+
 unsafe extern "system" fn keyboard_hook_proc(code: i32, w_param: usize, l_param: isize) -> isize {
     if code >= 0 && l_param != 0 {
         let info = unsafe { &*(l_param as *const KbdLlHookStruct) };
@@ -350,8 +410,11 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, w_param: usize, l_param:
                     false
                 }
             };
-            // Never translate keystrokes into typed characters or store modifier flags;
-            // retain only coarse bucket metadata and transient in-memory key pairing id.
+            let characters = if down && !auto_repeat {
+                translate_key(info.vk_code, info.scan_code, info.flags)
+            } else {
+                None
+            };
             let mut record = InputEventRecord::new(
                 if down {
                     InputEventKind::KeyDown
@@ -362,8 +425,8 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, w_param: usize, l_param:
                 Local::now().fixed_offset(),
             );
             record.key_code = Some(vk);
-            record.key_bucket = Some(key_buckets::for_vk(Some(vk)).to_string());
-            record.modifiers = 0;
+            record.characters = characters;
+            record.modifiers = info.flags as u64;
             record.is_auto_repeat = auto_repeat;
             publish_event(PlatformEvent::Input(record));
         }
@@ -381,7 +444,7 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, w_param: usize, l_param: is
         let wall = Local::now().fixed_offset();
         match w_param {
             WM_LBUTTONDOWN | WM_RBUTTONDOWN => {
-                let record = InputEventRecord::new(
+                let mut record = InputEventRecord::new(
                     if w_param == WM_LBUTTONDOWN {
                         InputEventKind::LeftClick
                     } else {
@@ -390,6 +453,8 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, w_param: usize, l_param: is
                     now_ns(),
                     wall,
                 );
+                record.x = Some(info.pt.x as f64);
+                record.y = Some(info.pt.y as f64);
                 publish_event(PlatformEvent::Input(record));
             }
             WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
@@ -399,6 +464,8 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, w_param: usize, l_param: is
                     lines = if notches >= 0 { 1 } else { -1 };
                 }
                 let mut record = InputEventRecord::new(InputEventKind::Scroll, now_ns(), wall);
+                record.x = Some(info.pt.x as f64);
+                record.y = Some(info.pt.y as f64);
                 record.scroll_delta = lines;
                 publish_event(PlatformEvent::Input(record));
             }
@@ -496,21 +563,36 @@ fn is_workstation_locked() -> bool {
     false
 }
 
-fn probe_foreground_process() -> (String, String) {
+fn probe_foreground_process() -> (String, String, Option<String>) {
     let hwnd = unsafe { GetForegroundWindow() };
     if hwnd == 0 {
-        return ("unknown".to_string(), "Unknown".to_string());
+        return ("unknown".to_string(), "Unknown".to_string(), None);
     }
     let mut pid: u32 = 0;
     unsafe {
         GetWindowThreadProcessId(hwnd, &mut pid);
     }
+    let mut title_buf = [0u16; 1024];
+    let title_len = unsafe {
+        if pid == std::process::id() {
+            InternalGetWindowText(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32)
+        } else {
+            GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32)
+        }
+    };
+    let window_title = if title_len > 0 {
+        let text = String::from_utf16_lossy(&title_buf[..title_len as usize]);
+        if text.is_empty() { None } else { Some(text) }
+    } else {
+        None
+    };
+
     if pid == 0 {
-        return ("unknown".to_string(), "Unknown".to_string());
+        return ("unknown".to_string(), "Unknown".to_string(), window_title);
     }
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if handle == 0 {
-        return ("unknown".to_string(), "Unknown".to_string());
+        return ("unknown".to_string(), "Unknown".to_string(), window_title);
     }
     let mut buf = vec![0u16; 1024];
     let mut len = buf.len() as u32;
@@ -519,7 +601,7 @@ fn probe_foreground_process() -> (String, String) {
         CloseHandle(handle);
     }
     if ok == 0 || len == 0 {
-        return ("unknown".to_string(), "Unknown".to_string());
+        return ("unknown".to_string(), "Unknown".to_string(), window_title);
     }
     let full = String::from_utf16_lossy(&buf[..len as usize]);
     let file_name = Path::new(&full)
@@ -530,7 +612,7 @@ fn probe_foreground_process() -> (String, String) {
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or(file_name);
-    (file_name.to_lowercase(), stem.to_string())
+    (file_name.to_lowercase(), stem.to_string(), window_title)
 }
 
 struct WakeSignal {
@@ -816,14 +898,14 @@ impl PlatformBackend for WindowsBackend {
                 let init_locked = is_workstation_locked();
                 locked_flag.store(init_locked, Ordering::Release);
                 if !init_locked && !app_cancel.is_cancelled() {
-                    let (bundle_id, app_name) = probe_foreground_process();
+                    let (bundle_id, app_name, window_title) = probe_foreground_process();
                     let category = categories.category_for(&bundle_id);
                     *current_app.lock().unwrap_or_else(|e| e.into_inner()) =
                         Some(app_name.clone());
                     current = Some(FrontAppSession {
                         bundle_id,
                         app_name,
-                        window_title: None,
+                        window_title,
                         start: Local::now().fixed_offset(),
                         end: None,
                         category,
@@ -850,10 +932,11 @@ impl PlatformBackend for WindowsBackend {
                         }
                         continue;
                     }
-                    let (bundle_id, app_name) = probe_foreground_process();
-                    let switched = current
-                        .as_ref()
-                        .is_none_or(|s| !s.bundle_id.eq_ignore_ascii_case(&bundle_id));
+                    let (bundle_id, app_name, window_title) = probe_foreground_process();
+                    let switched = current.as_ref().is_none_or(|s| {
+                        !s.bundle_id.eq_ignore_ascii_case(&bundle_id)
+                            || (window_title.is_some() && s.window_title != window_title)
+                    });
                     if switched {
                         if let Some(mut prev) = current.take() {
                             prev.end = Some(now);
@@ -867,7 +950,7 @@ impl PlatformBackend for WindowsBackend {
                         current = Some(FrontAppSession {
                             bundle_id,
                             app_name,
-                            window_title: None,
+                            window_title,
                             start: now,
                             end: None,
                             category,

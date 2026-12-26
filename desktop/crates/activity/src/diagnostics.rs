@@ -109,32 +109,32 @@ pub fn show(
                 ui.icon(IconName::Cpu)
                     .size(16)
                     .text_color(palette.accent);
-                ui.heading("系统诊断");
+                ui.heading("系统检测");
                 match diag.connected {
                     Some(true) => {
-                        ui.badge("核心已连接").success().icon(IconName::Success);
+                        ui.badge("服务已连接").success().icon(IconName::Success);
                     }
                     Some(false) => {
-                        ui.badge("核心未连接").danger().icon(IconName::Error);
+                        ui.badge("服务未连接").danger().icon(IconName::Error);
                     }
                     None => {
                         ui.badge("连接状态未知").tone(Tone::Neutral);
                     }
                 }
                 if abnormal > 0 {
-                    ui.badge(format!("{abnormal} 异常模块")).danger();
+                    ui.badge(format!("{abnormal} 个异常组件")).danger();
                 }
                 if audit_issue_count > 0 {
-                    ui.badge(format!("{audit_issue_count} 审计异常")).warning();
+                    ui.badge(format!("{audit_issue_count} 条权限异常")).warning();
                 }
             });
             ui.spacer();
             ui.row().gap(6).items_center().children(|ui| {
                 if ui
                     .button(if state.show_raw_json {
-                        "隐藏 JSON"
+                        "收起诊断数据"
                     } else {
-                        "查看 JSON"
+                        "查看诊断数据"
                     })
                     .icon(IconName::Code)
                     .when(state.show_raw_json, |b| b.primary())
@@ -146,14 +146,14 @@ pub fn show(
                     state.show_raw_json = !state.show_raw_json;
                 }
                 if ui
-                    .button("复制诊断 JSON")
+                    .button("复制诊断信息")
                     .icon(IconName::Copy)
                     .outline()
                     .small()
                     .disabled(raw_json_text.is_empty())
                     .clicked()
                 {
-                    copy_req = Some(("诊断 JSON", raw_json_text.clone()));
+                    copy_req = Some(("诊断信息", raw_json_text.clone()));
                 }
                 if ui
                     .button("刷新")
@@ -178,8 +178,8 @@ pub fn show(
             .items_center()
             .children(|ui| {
                 ui.column().w_fill().children(|ui| {
-                    ui.alert("未能连接到后台核心进程，模块状态可能不是最新结果。")
-                        .title("核心连接已断开")
+                    ui.alert("暂时无法连接到后台服务，当前显示的状态可能不是最新结果。")
+                        .title("后台服务已断开")
                         .danger();
                 });
                 if ui
@@ -197,16 +197,16 @@ pub fn show(
 
     // Compact KPI strip
     ui.grid(140.0).gap(8).children(|ui| {
-        metric_tile(ui, palette, "核心版本", fallback(&diag.version, "—"), None);
+        metric_tile(ui, palette, "软件版本", fallback(&diag.version, "—"), None);
         metric_tile(ui, palette, "操作系统", fallback(&diag.os, "—"), None);
         metric_tile(ui, palette, "运行时长", fallback(&diag.uptime, "—"), None);
-        metric_tile(ui, palette, "核心内存", fallback(&diag.core_mib, "—"), None);
+        metric_tile(ui, palette, "内存占用", fallback(&diag.core_mib, "—"), None);
         let (conn_text, conn_tone) = match diag.connected {
             Some(true) => ("已连接", Some(Tone::Success)),
             Some(false) => ("未连接", Some(Tone::Danger)),
             None => ("未知", None),
         };
-        metric_tile(ui, palette, "IPC 状态", conn_text, conn_tone);
+        metric_tile(ui, palette, "后台连接", conn_text, conn_tone);
         let abnormal_text = format!("{abnormal} / {module_total}");
         let abnormal_tone = if abnormal > 0 {
             Some(Tone::Danger)
@@ -215,7 +215,7 @@ pub fn show(
         } else {
             None
         };
-        metric_tile(ui, palette, "异常模块", &abnormal_text, abnormal_tone);
+        metric_tile(ui, palette, "异常组件", &abnormal_text, abnormal_tone);
 
         if data.has_processes_field || proc_total > 0 {
             let proc_text = proc_total.to_string();
@@ -228,17 +228,17 @@ pub fn show(
                 audit_total.to_string()
             };
             let audit_tone = (audit_issue_count > 0).then_some(Tone::Warning);
-            metric_tile(ui, palette, "提权审计", &audit_text, audit_tone);
+            metric_tile(ui, palette, "系统权限记录", &audit_text, audit_tone);
         }
         if let Some(dropped_logs) = data.logs_dropped {
             let text = dropped_logs.to_string();
             let tone = (dropped_logs > 0).then_some(Tone::Warning);
-            metric_tile(ui, palette, "已淘汰日志", &text, tone);
+            metric_tile(ui, palette, "已清理日志", &text, tone);
         }
         if let Some(dropped_notifs) = data.notifications_dropped {
             let text = dropped_notifs.to_string();
             let tone = (dropped_notifs > 0).then_some(Tone::Warning);
-            metric_tile(ui, palette, "已淘汰通知", &text, tone);
+            metric_tile(ui, palette, "已清理通知", &text, tone);
         }
     });
 
@@ -254,16 +254,16 @@ pub fn show(
             .bordered()
             .children(|ui| {
                 ui.row().w_fill().items_center().children(|ui| {
-                    ui.text("原始诊断 JSON").text_sm().font_medium().muted();
+                    ui.text("诊断详情数据").text_sm().font_medium().muted();
                     ui.spacer();
                     if ui
-                        .button("复制 JSON")
+                        .button("复制数据")
                         .icon(IconName::Copy)
                         .ghost()
                         .small()
                         .clicked()
                     {
-                        copy_req = Some(("诊断 JSON", raw_json_text.clone()));
+                        copy_req = Some(("诊断信息", raw_json_text.clone()));
                     }
                 });
                 ui.scroll().fill().scrollbar_gutter().children(|ui| {
@@ -278,12 +278,12 @@ pub fn show(
 
     // Section tabs
     let audit_label = if audit_issue_count > 0 {
-        format!("提权审计 ({audit_total} · {audit_issue_count} 异常)")
+        format!("权限记录 ({audit_total} · {audit_issue_count} 异常)")
     } else {
-        format!("提权审计 ({audit_total})")
+        format!("权限记录 ({audit_total})")
     };
     let tabs = [
-        (DiagnosticsTab::Modules, format!("模块 ({module_total})")),
+        (DiagnosticsTab::Modules, format!("组件 ({module_total})")),
         (DiagnosticsTab::Processes, format!("进程 ({proc_total})")),
         (DiagnosticsTab::BrokerAudit, audit_label),
     ];
@@ -404,9 +404,9 @@ fn show_modules_tab(
         if !data.error.is_empty() {
             render_error_empty(ui, "诊断数据暂不可用", &data.error, data.busy, cmd);
         } else {
-            ui.empty("暂无模块诊断信息")
+            ui.empty("暂无组件状态信息")
                 .icon(IconName::Modules)
-                .description("核心返回模块清单后，这里将展示运行状态、摘要与重启控制。")
+                .description("连接后台服务后，这里会显示各组件的运行状态。")
                 .children(|ui| {
                     if ui
                         .button("刷新")
@@ -554,7 +554,7 @@ fn show_processes_tab(
         render_stale_cache_note(
             ui,
             palette,
-            "同步异常，当前显示的是上次获取的进程快照。",
+            "同步异常，当前显示的是上次获取的进程列表。",
         );
     }
 
@@ -594,8 +594,6 @@ fn show_processes_tab(
                     group.item(ProcessSort::NameAsc, "按名称");
                 });
 
-            ui.badge("只读视图").tone(Tone::Neutral);
-
             if state.has_active_process_filters()
                 && ui
                     .button("清除筛选")
@@ -625,7 +623,7 @@ fn show_processes_tab(
         let mem_text = total_mem.map_or_else(|| "—".to_owned(), format_mib_total);
         let cpu_text = total_cpu.map_or_else(|| "—".to_owned(), |v| format!("{v:.1}%"));
         ui.text(format!(
-            "显示 {}/{total} 个进程 · 内存合计 {mem_text} · CPU 合计 {cpu_text}（来自快照，不启用后台轮询）",
+            "共显示 {}/{total} 个进程 · 内存合计 {mem_text} · CPU 合计 {cpu_text}",
             filtered.len()
         ))
         .text_sm()
@@ -640,11 +638,11 @@ fn show_processes_tab(
 
     if total == 0 {
         if !data.error.is_empty() {
-            render_error_empty(ui, "进程快照暂不可用", &data.error, data.busy, cmd);
+            render_error_empty(ui, "进程列表暂不可用", &data.error, data.busy, cmd);
         } else {
             ui.empty("暂无进程列表")
                 .icon(IconName::Cpu)
-                .description("当前快照未包含进程数据。禁用进程监控时不会启动额外轮询。")
+                .description("当前暂无进程数据，可点击下方按钮刷新。")
                 .children(|ui| {
                     if ui
                         .button("刷新")
@@ -776,7 +774,7 @@ fn show_broker_audit_tab(
         render_stale_cache_note(
             ui,
             palette,
-            "同步异常，当前显示的是上次获取的提权审计记录。",
+            "同步异常，当前显示的是上次获取的权限记录。",
         );
     }
 
@@ -804,7 +802,7 @@ fn show_broker_audit_tab(
 
             ui.segmented(&mut state.audit_result_filter)
                 .small()
-                .aria_label("审计结果筛选")
+                .aria_label("结果筛选")
                 .children(|group| {
                     group.item(BrokerAuditResultFilter::All, format!("全部 ({total})"));
                     group.item(
@@ -835,7 +833,7 @@ fn show_broker_audit_tab(
             ui.spacer();
 
             if ui
-                .button("复制审计记录")
+                .button("复制权限记录")
                 .icon(IconName::Copy)
                 .outline()
                 .small()
@@ -843,7 +841,7 @@ fn show_broker_audit_tab(
                 .clicked()
             {
                 *copy_req = Some((
-                    "提权审计记录",
+                    "权限记录",
                     format_broker_audit_list_copy(items, &filtered),
                 ));
             }
@@ -860,11 +858,11 @@ fn show_broker_audit_tab(
 
     if total == 0 {
         if !data.error.is_empty() {
-            render_error_empty(ui, "提权审计暂不可用", &data.error, data.busy, cmd);
+            render_error_empty(ui, "权限记录暂不可用", &data.error, data.busy, cmd);
         } else {
-            ui.empty("暂无提权审计记录")
+            ui.empty("暂无权限记录")
                 .icon(IconName::History)
-                .description("核心提权代理产生的操作审计记录会显示在这里。")
+                .description("涉及系统权限的操作记录会显示在这里。")
                 .children(|ui| {
                     if ui
                         .button("刷新")
@@ -879,7 +877,7 @@ fn show_broker_audit_tab(
                 });
         }
     } else if filtered.is_empty() {
-        ui.empty("没有匹配筛选条件的审计记录")
+        ui.empty("没有匹配的权限记录")
             .icon(IconName::ClearResults)
             .description("请调整搜索关键词、结果或模块筛选。")
             .children(|ui| {
@@ -1338,7 +1336,7 @@ fn render_process_detail(
     let Some(entry) = selected else {
         ui.empty("选择一个进程查看详情")
             .icon(IconName::Info)
-            .description("点击左侧进程行可查看 PID、内存与 CPU 快照信息。");
+            .description("点击左侧进程行可查看内存与 CPU 占用信息。");
         return;
     };
 
@@ -1349,15 +1347,6 @@ fn render_process_detail(
         .gap(10)
         .scrollbar_gutter()
         .children(|ui| {
-            ui.row()
-                .w_fill()
-                .gap(6)
-                .items_center()
-                .flex_wrap()
-                .children(|ui| {
-                    ui.badge("只读快照").tone(Tone::Neutral);
-                });
-
             ui.text(entry.display_name())
                 .font_semibold()
                 .mono()
@@ -1408,13 +1397,6 @@ fn render_process_detail(
                 list.item("内存占用").text(fallback(&entry.memory_mib_display, "—"));
                 list.item("CPU 占用").text(fallback(&entry.cpu_display, "—"));
             });
-
-            thin_rule(ui, palette);
-
-            ui.text("此列表为只读快照，不提供终止进程操作，也不会在未启用监控时启动轮询。")
-                .text_sm()
-                .muted()
-                .w_fill();
         });
 }
 
@@ -1471,14 +1453,14 @@ fn render_audit_row(
                             .button("详情")
                             .ghost()
                             .small()
-                            .aria_label(format!("查看审计详情：{}", entry.display_title()))
+                            .aria_label(format!("查看权限记录详情：{}", entry.display_title()))
                             .clicked()
                         {
                             *clicked_key = Some(entry.row_key.clone());
                         }
                     });
                     ui.row().w_fill().gap(8).items_center().children(|ui| {
-                        ui.text(fallback(&entry.module, "broker"))
+                        ui.text(fallback(&entry.module, "系统服务"))
                             .text_sm()
                             .mono()
                             .muted()
@@ -1524,9 +1506,9 @@ fn render_audit_detail(
     copy_req: &mut Option<(&'static str, String)>,
 ) {
     let Some(entry) = selected else {
-        ui.empty("选择一条审计记录查看详情")
+        ui.empty("选择一条权限记录查看详情")
             .icon(IconName::Info)
-            .description("点击左侧审计行可查看来源模块、判定结果与完整原因。");
+            .description("点击左侧记录可查看来源组件、执行结果和详细说明。");
         return;
     };
 
@@ -1560,7 +1542,7 @@ fn render_audit_detail(
                     .small()
                     .clicked()
                 {
-                    *copy_req = Some(("审计详情", format_broker_audit_copy(entry)));
+                    *copy_req = Some(("权限记录详情", format_broker_audit_copy(entry)));
                 }
                 if !entry.module.is_empty()
                     && ui
@@ -1585,8 +1567,8 @@ fn render_audit_detail(
                         .selectable()
                         .w_fill();
                 });
-                list.item("来源模块").children(|ui| {
-                    ui.text(fallback(&entry.module, "broker"))
+                list.item("来源组件").children(|ui| {
+                    ui.text(fallback(&entry.module, "系统服务"))
                         .text_sm()
                         .mono()
                         .selectable()
@@ -1608,7 +1590,7 @@ fn render_audit_detail(
 
             thin_rule(ui, palette);
 
-            ui.text("判定原因").text_sm().font_medium().muted();
+            ui.text("说明").text_sm().font_medium().muted();
             ui.container(
                 Style::column()
                     .w_fill()
@@ -1992,7 +1974,7 @@ mod tests {
         };
         ctx.frame(&mut target, &mut app);
 
-        let header_copy = click_button(&mut ctx, &mut target, &mut app, "复制诊断 JSON")
+        let header_copy = click_button(&mut ctx, &mut target, &mut app, "复制诊断信息")
             .clipboard
             .expect("header copy should populate clipboard");
         assert_eq!(header_copy, formatted);
@@ -2003,7 +1985,7 @@ mod tests {
             );
         }
 
-        click_button(&mut ctx, &mut target, &mut app, "查看 JSON");
+        click_button(&mut ctx, &mut target, &mut app, "查看诊断数据");
         let tree = ctx.accessibility();
         let saw_redacted_preview = tree.nodes.iter().any(|(_, node)| {
             node.label()
@@ -2024,7 +2006,7 @@ mod tests {
             }
         }
 
-        let preview_copy = click_button(&mut ctx, &mut target, &mut app, "复制 JSON")
+        let preview_copy = click_button(&mut ctx, &mut target, &mut app, "复制数据")
             .clipboard
             .expect("preview copy should populate clipboard");
         assert_eq!(preview_copy, formatted);

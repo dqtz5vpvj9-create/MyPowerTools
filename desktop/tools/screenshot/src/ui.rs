@@ -297,12 +297,12 @@ impl Page {
                     .unwrap_or(false);
                 self.feedback_tone = if ok { Tone::Success } else { Tone::Warning };
                 self.feedback_text = if ok {
-                    "已向当前前台应用发送粘贴快捷键。".to_string()
+                    "已自动粘贴到当前窗口。".to_string()
                 } else {
                     snapshot
                         .get("message")
                         .and_then(Value::as_str)
-                        .unwrap_or("发送粘贴快捷键失败。")
+                        .unwrap_or("自动粘贴失败。")
                         .to_string()
                 };
             }
@@ -313,8 +313,9 @@ impl Page {
                         .and_then(Value::as_str)
                         .unwrap_or("auto");
                     self.draft_backend_index = match backend {
-                        "kuaika" => 1,
-                        "native" => 2,
+                        "snow-shot" => 1,
+                        "kuaika" => 2,
+                        "native" => 3,
                         _ => 0,
                     };
                     self.draft_exe_path = values
@@ -456,7 +457,7 @@ impl Page {
         let exe = if !self.loaded {
             "等待查询状态".to_string()
         } else if self.executable_path.is_empty() && self.backend_id == "native" && self.installed {
-            "内置截图组件（无需额外安装）".to_string()
+            "内置截图功能".to_string()
         } else if self.executable_path.is_empty() {
             "可直接点击上方按钮开始截图".to_string()
         } else {
@@ -493,16 +494,16 @@ impl Page {
             Tone::Neutral
         };
         let owner_text = if self.backend_id == "native" {
-            "仅在点击截图时启动，不会后台常驻"
+            "点按截图时自动打开"
         } else if self.running && self.owned_by_module {
-            "进程正在运行（由 MyPowerTools 拉起）"
+            "截图程序运行中"
         } else if self.running {
-            "进程正在运行（外部启动，关闭模块不会终止）"
+            "截图程序运行中"
         } else {
-            "进程未运行"
+            "截图程序未运行"
         };
         let hotkey_note = if self.hotkey_note.is_empty() {
-            "截图快捷键由所选截图程序自行注册。".to_string()
+            "截图快捷键以所选软件设置为准。".to_string()
         } else {
             self.hotkey_note.clone()
         };
@@ -520,7 +521,7 @@ impl Page {
         let render_process = |ui: &mut Ui<'_>| {
             ui.card().p(14).gap(8).children(|ui| {
                 ui.row().w_fill().justify_between().items_center().children(|ui| {
-                    ui.text("进程状态").text_sm().muted();
+                    ui.text("运行状态").text_sm().muted();
                     ui.badge(run_label).tone(run_tone);
                 });
                 ui.text(owner_text).font_medium();
@@ -662,10 +663,11 @@ impl Page {
         busy: bool,
         emitted: &mut Option<(String, Value)>,
     ) {
-        const BACKEND_OPTIONS: [(usize, &str); 3] = [
-            (0, "自动（默认使用内置截图）"),
-            (1, "快咔"),
-            (2, "内置原生截图（区域 / 窗口 / 全屏 / 标注）"),
+        const BACKEND_OPTIONS: [(usize, &str); 4] = [
+            (0, "自动选择（推荐）"),
+            (1, "Snow Shot"),
+            (2, "快咔"),
+            (3, "内置截图（区域 / 窗口 / 全屏 / 标注）"),
         ];
 
         ui.card().p(14).gap(10).children(|ui| {
@@ -675,7 +677,7 @@ impl Page {
                     emit(emitted, "screenshot.settings.get", json!({}));
                 }
             });
-            ui.text("路径留空时自动查找；未找到外部程序时自动改用内置截图，无需额外安装。")
+            ui.text("路径留空将自动查找；未安装外部软件时会自动使用内置截图。")
                 .text_sm()
                 .muted();
             ui.separator();
@@ -690,7 +692,7 @@ impl Page {
                 }
             });
 
-            if self.draft_backend_index == 1 {
+            if self.draft_backend_index == 2 {
                 ui.row().gap(8).items_center().children(|ui| {
                     ui.text(format!("快咔官网：{KUAIKA_WEBSITE}"))
                         .text_sm()
@@ -720,15 +722,16 @@ impl Page {
             });
 
             ui.switch(&mut self.draft_launch_with_mpt, "随 MyPowerTools 启动");
-            ui.text("关闭这项只停止这次由 MyPowerTools 拉起的进程；快捷键以所选程序为准。")
+            ui.text("关闭后不会随主程序自动打开截图工具；快捷键以所选软件为准。")
                 .text_sm()
                 .muted();
 
             ui.row().gap(8).children(|ui| {
                 if ui.button("保存设置").primary().disabled(busy).clicked() {
                     let backend = match self.draft_backend_index {
-                        1 => "kuaika",
-                        2 => "native",
+                        1 => "snow-shot",
+                        2 => "kuaika",
+                        3 => "native",
                         _ => "auto",
                     };
                     emit(
@@ -762,7 +765,7 @@ impl Page {
 
         ui.card().p(14).gap(10).children(|ui| {
             ui.text("本地图片压缩").font_semibold();
-            ui.text("支持多选 PNG、JPEG、WebP、BMP；在原目录另存 -compressed 副本，未变小时跳过。纯 Rust WebP 使用无损编码，质量值仅作用于 JPEG。")
+            ui.text("支持多选 PNG、JPEG、WebP、BMP；压缩后会在原目录保存 -compressed 副本，体积未变小时自动跳过。WebP 默认使用无损压缩，质量设置仅对 JPEG 生效。")
                 .text_sm()
                 .muted();
 
@@ -965,7 +968,7 @@ mod tests {
             }
         });
         ctx.frame(&mut target, &mut harness);
-        assert_eq!(harness.page.draft_backend_index, 2);
+        assert_eq!(harness.page.draft_backend_index, 3);
         assert!(!harness.page.draft_launch_with_mpt);
 
         harness.snapshot = json!({
