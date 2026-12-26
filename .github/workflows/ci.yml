@@ -1,18 +1,6 @@
-name: MyPowerTools CI
+name: MyPowerTools Legacy .NET CI (manual)
 
 on:
-  push:
-    branches:
-      - main
-      - master
-    tags:
-      - "v*"
-  pull_request:
-    paths-ignore:
-      - "docs/**"
-      - "adr/**"
-      - "ota-history/**"
-      - "**/*.md"
   workflow_dispatch:
     inputs:
       channel:

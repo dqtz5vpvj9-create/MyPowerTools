@@ -2414,7 +2414,7 @@ dependencies = [
 
 [[package]]
 name = "mpt-catalog"
-version = "2.0.0-dev.1"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "dirs",
@@ -2443,7 +2443,7 @@ dependencies = [
 
 [[package]]
 name = "mpt-core"
-version = "2.0.0-dev.1"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -2494,7 +2494,7 @@ dependencies = [
 
 [[package]]
 name = "mpt-desktop"
-version = "2.0.0-dev.1"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2834,7 +2834,7 @@ dependencies = [
 
 [[package]]
 name = "mpt-tools"
-version = "2.0.0-dev.1"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "mpt-adb-forwarder",

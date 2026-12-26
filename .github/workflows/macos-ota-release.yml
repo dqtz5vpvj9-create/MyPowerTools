@@ -1,9 +1,6 @@
-name: macOS OTA release assets
+name: Legacy macOS 12 .NET OTA release (manual)
 
 on:
-  push:
-    tags:
-      - "v*"
   workflow_dispatch:
     inputs:
       channel:

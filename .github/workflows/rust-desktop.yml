@@ -2,23 +2,46 @@ name: Rust desktop
 
 on:
   push:
-    branches: ["rust/**"]
-    paths: ["desktop/**", "proto/**", "tools/**", ".github/workflows/rust-desktop.yml", "scripts/Start-MyPowerTools-Dev.ps1"]
+    branches: ["main", "master", "rust/**"]
+    tags: ["v*"]
   pull_request:
-    paths: ["desktop/**", "proto/**", "tools/**", ".github/workflows/rust-desktop.yml", "scripts/Start-MyPowerTools-Dev.ps1"]
+    paths:
+      - "desktop/**"
+      - "proto/**"
+      - "tools/**"
+      - ".github/workflows/rust-desktop.yml"
+      - "scripts/Start-MyPowerTools-Dev.ps1"
+      - "scripts/stage-tool-runtimes.ps1"
+      - "scripts/prepare-runtime-cache.ps1"
+      - "scripts/new-ota-channel-feed.ps1"
+      - "version.json"
   workflow_dispatch:
+    inputs:
+      channel:
+        type: choice
+        description: OTA channel for the official Rust release
+        options:
+          - stable
+          - nightly
+        default: stable
+      version:
+        type: string
+        description: Optional version override (X.Y.Z). Defaults to version.json or the git tag.
+        required: false
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
-  group: rust-desktop-${{ github.ref }}
-  cancel-in-progress: true
+  group: rust-desktop-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   desktop:
     name: Native ${{ matrix.platform }}
     timeout-minutes: 55
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -53,6 +76,16 @@ jobs:
           exclude: |
             external/haidian
             external/NotifyApp
+      - name: Cache Cargo registry and git index
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-${{ matrix.platform }}-${{ hashFiles('desktop/Cargo.lock') }}
+          restore-keys: |
+            cargo-${{ matrix.platform }}-
       - name: Check native compiler
         run: rustc -vV
       - name: Build Rust desktop programs
@@ -76,3 +109,501 @@ jobs:
       - name: Run all native tests including CPUI offscreen tests
         if: ${{ !cancelled() }}
         run: cargo test --workspace --locked --all-targets --all-features --no-fail-fast
+
+  release-windows:
+    name: Publish Windows x64 Rust Release
+    needs: [desktop]
+    if: >
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
+      github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          submodules: false
+      - name: Check out pinned tool submodules
+        uses: ./.github/actions/checkout-submodules
+        with:
+          token: ${{ secrets.MPT_SUBMODULE_PAT }}
+          exclude: |
+            external/haidian
+            external/NotifyApp
+      - name: Cache Cargo registry and git index
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-win-x64-${{ hashFiles('desktop/Cargo.lock') }}
+          restore-keys: |
+            cargo-win-x64-
+      - name: Resolve release version and channel
+        id: release-info
+        shell: pwsh
+        run: |
+          $channel = 'stable'
+          if ('${{ github.event_name }}' -eq 'workflow_dispatch') {
+            $channel = '${{ github.event.inputs.channel }}'
+            if ([string]::IsNullOrWhiteSpace($channel)) { $channel = 'stable' }
+          }
+          $version = ''
+          if ('${{ github.event_name }}' -eq 'push') {
+            if ($env:GITHUB_REF -match '^refs/tags/v([0-9]+\.[0-9]+\.[0-9]+)$') {
+              $version = $Matches[1]
+            } else {
+              throw "Release tag must match vX.Y.Z, got '$env:GITHUB_REF'."
+            }
+          }
+          if ([string]::IsNullOrWhiteSpace($version)) {
+            $version = '${{ github.event.inputs.version }}'
+          }
+          if ([string]::IsNullOrWhiteSpace($version)) {
+            $versionObject = (pwsh.exe -NoLogo -NoProfile -NonInteractive -File scripts/get-product-version.ps1 -RepoRoot $env:GITHUB_WORKSPACE -PreferGitTag | ConvertFrom-Json)
+            $version = [string]$versionObject.version
+          }
+          if ($version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') {
+            throw "Resolved version is invalid: $version"
+          }
+          $tag = "v$version"
+          if ($channel -eq 'nightly') {
+            $tag = "nightly-$version-$(Get-Date -Format 'yyyyMMdd')"
+          }
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "channel=$channel" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Build Windows x64 Rust release binaries
+        working-directory: desktop
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $spec = Get-Content -Raw -LiteralPath ./packaging/windows/layout-spec.json | ConvertFrom-Json
+          $bins = foreach ($name in $spec.rootExecutables) {
+            '--bin'
+            [IO.Path]::GetFileNameWithoutExtension($name)
+          }
+          cargo build --release --locked --features mpt-screenshot/capture-bin @bins
+          if ($LASTEXITCODE -ne 0) { throw "cargo build --release failed with exit code $LASTEXITCODE" }
+
+      - name: Prepare and validate offline tool runtimes
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          pwsh.exe -NoLogo -NoProfile -NonInteractive -File scripts/prepare-runtime-cache.ps1
+          if ($LASTEXITCODE -ne 0) { throw "prepare-runtime-cache.ps1 failed ($LASTEXITCODE)" }
+          $runtimeDir = Join-Path $env:RUNNER_TEMP 'mpt-runtime-payload'
+          if (Test-Path -LiteralPath $runtimeDir) { Remove-Item -LiteralPath $runtimeDir -Recurse -Force }
+          New-Item -ItemType Directory -Path $runtimeDir -Force | Out-Null
+          pwsh.exe -NoLogo -NoProfile -NonInteractive -File scripts/stage-tool-runtimes.ps1 -PublishRoot $runtimeDir
+          if ($LASTEXITCODE -ne 0) { throw "stage-tool-runtimes.ps1 failed ($LASTEXITCODE)" }
+          pwsh.exe -NoLogo -NoProfile -NonInteractive -File desktop/packaging/windows/test-runtime-layout.ps1 -SelfTest
+          if ($LASTEXITCODE -ne 0) { throw "test-runtime-layout.ps1 -SelfTest failed ($LASTEXITCODE)" }
+          pwsh.exe -NoLogo -NoProfile -NonInteractive -File desktop/packaging/windows/test-runtime-layout.ps1 -Root $runtimeDir
+          if ($LASTEXITCODE -ne 0) { throw "test-runtime-layout.ps1 failed ($LASTEXITCODE)" }
+
+      - name: Stage native Windows release, sign OTA feed, and build Setup installer
+        shell: pwsh
+        env:
+          MPT_OTA_SIGNING_KEY_BASE64: ${{ secrets.MPT_OTA_SIGNING_KEY_BASE64 }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = '${{ steps.release-info.outputs.version }}'
+          $channel = '${{ steps.release-info.outputs.channel }}'
+          $releaseRoot = Join-Path $env:RUNNER_TEMP 'mpt-release'
+          $binDir = Join-Path $env:RUNNER_TEMP 'mpt-bins'
+          $nativeDir = Join-Path $releaseRoot 'win-x64-rust'
+          $runtimeDir = Join-Path $env:RUNNER_TEMP 'mpt-runtime-payload'
+          $pubKeySrc = (Resolve-Path -LiteralPath 'ota-history/ota-signing-public-key.txt').Path
+
+          foreach ($dir in @($releaseRoot, $binDir)) {
+            if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
+            New-Item -ItemType Directory -Path $dir -Force | Out-Null
+          }
+
+          $spec = Get-Content -Raw -LiteralPath 'desktop/packaging/windows/layout-spec.json' | ConvertFrom-Json
+          foreach ($exe in $spec.rootExecutables) {
+            Copy-Item -LiteralPath (Join-Path 'desktop/target/release' $exe) -Destination (Join-Path $binDir $exe) -Force
+          }
+
+          pwsh.exe -NoLogo -NoProfile -NonInteractive -File desktop/packaging/windows/test-staging-paths.ps1
+          if ($LASTEXITCODE -ne 0) { throw "test-staging-paths.ps1 failed ($LASTEXITCODE)" }
+
+          pwsh.exe -NoLogo -NoProfile -NonInteractive `
+            -File desktop/packaging/windows/stage-windows-release.ps1 `
+            -BinaryDir $binDir `
+            -OutputDir $nativeDir `
+            -Version $version `
+            -Channel $channel `
+            -PublicKeyFile $pubKeySrc `
+            -CreateZip
+          if ($LASTEXITCODE -ne 0) { throw "stage-windows-release.ps1 failed ($LASTEXITCODE)" }
+
+          $iscc = (Get-Command 'ISCC.exe' -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+          if ([string]::IsNullOrWhiteSpace($iscc)) {
+            foreach ($candidate in @(
+              (Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Inno Setup 6\ISCC.exe'),
+              (Join-Path $env:ProgramFiles 'Inno Setup 6\ISCC.exe'),
+              (Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe')
+            )) {
+              if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+                $iscc = $candidate
+                break
+              }
+            }
+          }
+          if ([string]::IsNullOrWhiteSpace($iscc)) {
+            choco install innosetup -y --no-progress
+            $iscc = Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Inno Setup 6\ISCC.exe'
+          }
+          if (-not (Test-Path -LiteralPath $iscc -PathType Leaf)) {
+            throw 'ISCC.exe (Inno Setup 6) is required to build the Windows installer.'
+          }
+
+          & $iscc `
+            "/DMyAppVersion=$version" `
+            "/DMyStagedDir=$nativeDir" `
+            "/DMyRuntimeDir=$runtimeDir" `
+            "/DMyOutputDir=$releaseRoot" `
+            "/DMyReleaseChannel=$channel" `
+            (Resolve-Path -LiteralPath 'desktop/packaging/windows/MyPowerTools.iss').Path
+          if ($LASTEXITCODE -ne 0) { throw "ISCC.exe failed ($LASTEXITCODE)" }
+
+          $setupExe = Join-Path $releaseRoot "MyPowerTools-Setup-$version-win-x64.exe"
+          if (-not (Test-Path -LiteralPath $setupExe -PathType Leaf)) {
+            throw "Expected Setup installer missing: $setupExe"
+          }
+          $setupSha = (Get-FileHash -LiteralPath $setupExe -Algorithm SHA256).Hash.ToLowerInvariant()
+          [IO.File]::WriteAllText("$setupExe.sha256", "$setupSha  $([IO.Path]::GetFileName($setupExe))`n", [Text.UTF8Encoding]::new($false))
+
+          $key = $env:MPT_OTA_SIGNING_KEY_BASE64
+          $feedArgs = @(
+            '-NoLogo', '-NoProfile', '-NonInteractive',
+            '-File', 'scripts/new-ota-channel-feed.ps1',
+            '-Version', $version,
+            '-Channel', $channel,
+            '-FullZipPath', (Join-Path $releaseRoot 'MyPowerTools-win-x64.zip'),
+            '-FullManifestPath', (Join-Path $releaseRoot 'MyPowerTools-win-x64.manifest.json'),
+            '-OutputPath', (Join-Path $releaseRoot "channel-$channel.json"),
+            '-PublicKeyOutputPath', (Join-Path $releaseRoot "ota-signing-public-key-$channel.txt")
+          )
+          if ([string]::IsNullOrWhiteSpace($key)) {
+            if ($channel -eq 'stable') {
+              throw 'Stable releases require the MPT_OTA_SIGNING_KEY_BASE64 secret for Ed25519 feed signing.'
+            }
+            $feedArgs += '-AllowUnsigned'
+          } else {
+            $feedArgs += @('-SigningKeyBase64', $key)
+          }
+          pwsh.exe @feedArgs
+          if ($LASTEXITCODE -ne 0) { throw "new-ota-channel-feed.ps1 failed ($LASTEXITCODE)" }
+
+          Copy-Item -LiteralPath $pubKeySrc -Destination (Join-Path $releaseRoot 'ota-signing-public-key.txt') -Force
+          if (-not [string]::IsNullOrWhiteSpace($key)) {
+            $expectedPub = (Get-Content -LiteralPath $pubKeySrc -Raw).Trim().ToLowerInvariant()
+            $derivedPub = (Get-Content -LiteralPath (Join-Path $releaseRoot "ota-signing-public-key-$channel.txt") -Raw).Trim().ToLowerInvariant()
+            if ($expectedPub -ne $derivedPub) {
+              throw "Derived Ed25519 public key ($derivedPub) does not match ota-history/ota-signing-public-key.txt ($expectedPub)."
+            }
+          }
+
+          $zipSha = (Get-FileHash -LiteralPath (Join-Path $releaseRoot 'MyPowerTools-win-x64.zip') -Algorithm SHA256).Hash.ToLowerInvariant()
+          $changelog = Get-Content -LiteralPath 'CHANGELOG.md'
+          $notes = [Collections.Generic.List[string]]::new()
+          $inSection = $false
+          foreach ($line in $changelog) {
+            if ($line -match '^##\s+(.+)$') {
+              if ($inSection) { break }
+              $inSection = ($Matches[1].Trim() -eq $version)
+              continue
+            }
+            if ($inSection -and -not [string]::IsNullOrWhiteSpace($line)) {
+              $notes.Add($line)
+            }
+          }
+          if ($notes.Count -eq 0) {
+            $notes.Add("- Native Rust + CPUI MyPowerTools $version release.")
+          }
+          $releaseNotes = @(
+            "# MyPowerTools $version ($channel)"
+            ""
+            "Native Rust + CPUI desktop release (zero .NET runtime dependencies)."
+            ""
+            "## Changes"
+            ""
+          ) + $notes + @(
+            ""
+            "## Windows x64 Checksums (SHA-256)"
+            ""
+            "- ``MyPowerTools-Setup-$version-win-x64.exe``: ``$setupSha``"
+            "- ``MyPowerTools-win-x64.zip``: ``$zipSha``"
+          )
+          [IO.File]::WriteAllText((Join-Path $releaseRoot 'RELEASE_NOTES.md'), ($releaseNotes -join "`n") + "`n", [Text.UTF8Encoding]::new($false))
+
+      - name: Publish Windows assets to GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = '${{ steps.release-info.outputs.version }}'
+          $channel = '${{ steps.release-info.outputs.channel }}'
+          $tag = '${{ steps.release-info.outputs.tag }}'
+          $releaseRoot = Join-Path $env:RUNNER_TEMP 'mpt-release'
+          $assets = @(
+            (Join-Path $releaseRoot "MyPowerTools-Setup-$version-win-x64.exe")
+            (Join-Path $releaseRoot "MyPowerTools-Setup-$version-win-x64.exe.sha256")
+            (Join-Path $releaseRoot 'MyPowerTools-win-x64.zip')
+            (Join-Path $releaseRoot 'MyPowerTools-win-x64.zip.sha256')
+            (Join-Path $releaseRoot 'MyPowerTools-win-x64.manifest.json')
+            (Join-Path $releaseRoot "channel-$channel.json")
+            (Join-Path $releaseRoot "channel-$channel.json.sig")
+            (Join-Path $releaseRoot 'ota-signing-public-key.txt')
+            (Join-Path $releaseRoot "ota-signing-public-key-$channel.txt")
+            (Join-Path $releaseRoot 'RELEASE_NOTES.md')
+          ) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf }
+
+          if ($assets.Count -lt 7) {
+            throw "Expected Windows release assets were not all produced ($($assets.Count) found)."
+          }
+
+          $title = "MyPowerTools $version ($channel)"
+          $notesFile = Join-Path $releaseRoot 'RELEASE_NOTES.md'
+          $existing = gh release view $tag --repo dqtz5vpvj9-create/MyPowerTools --json tagName --jq '.tagName' 2>$null
+          if ($existing -eq $tag) {
+            gh release edit $tag --repo dqtz5vpvj9-create/MyPowerTools --title $title --notes-file $notesFile
+            gh release upload $tag --repo dqtz5vpvj9-create/MyPowerTools $assets --clobber
+          } else {
+            $createArgs = @(
+              'release', 'create', $tag,
+              '--repo', 'dqtz5vpvj9-create/MyPowerTools',
+              '--target', $env:GITHUB_SHA,
+              '--title', $title,
+              '--notes-file', $notesFile
+            )
+            if ($channel -eq 'nightly') {
+              $createArgs += '--prerelease'
+            }
+            $createArgs += $assets
+            gh @createArgs
+          }
+
+  release-macos:
+    name: Publish macOS 13+ ${{ matrix.arch }} Rust Release
+    needs: [desktop, release-windows]
+    if: >
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
+      github.event_name == 'workflow_dispatch'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            arch: arm64
+          - os: macos-15-intel
+            arch: x64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    env:
+      CARGO_INCREMENTAL: "0"
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          submodules: false
+      - name: Check out pinned tool submodules
+        uses: ./.github/actions/checkout-submodules
+        with:
+          token: ${{ secrets.MPT_SUBMODULE_PAT }}
+          exclude: |
+            external/haidian
+            external/NotifyApp
+      - name: Cache Cargo registry and git index
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-macos-${{ matrix.arch }}-${{ hashFiles('desktop/Cargo.lock') }}
+          restore-keys: |
+            cargo-macos-${{ matrix.arch }}-
+      - name: Ensure OpenSSL 3 is on PATH for Ed25519 signing
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! brew --prefix openssl@3 >/dev/null 2>&1 || [ ! -x "$(brew --prefix openssl@3)/bin/openssl" ]; then
+            brew install openssl@3
+          fi
+          OPENSSL_BIN="$(brew --prefix openssl@3)/bin"
+          echo "$OPENSSL_BIN" >> "$GITHUB_PATH"
+          "$OPENSSL_BIN/openssl" version
+      - name: Resolve release version and channel
+        id: release-info
+        shell: bash
+        run: |
+          set -euo pipefail
+          CHANNEL="stable"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            CHANNEL="${{ github.event.inputs.channel }}"
+            [ -n "$CHANNEL" ] || CHANNEL="stable"
+          fi
+          VERSION=""
+          if [ "${{ github.event_name }}" = "push" ]; then
+            case "$GITHUB_REF" in
+              refs/tags/v*) VERSION="${GITHUB_REF#refs/tags/v}" ;;
+              *) echo "Release tag must match vX.Y.Z, got '$GITHUB_REF'" >&2; exit 1 ;;
+            esac
+          fi
+          if [ -z "$VERSION" ]; then
+            VERSION="${{ github.event.inputs.version }}"
+          fi
+          if [ -z "$VERSION" ]; then
+            VERSION="$(python3 -c 'import json; print(json.load(open("version.json"))["version"])')"
+          fi
+          if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "Resolved version is invalid: $VERSION" >&2
+            exit 1
+          fi
+          TAG="v$VERSION"
+          if [ "$CHANNEL" = "nightly" ]; then
+            TAG="nightly-$VERSION-$(date -u +%Y%m%d)"
+          fi
+          {
+            echo "version=$VERSION"
+            echo "channel=$CHANNEL"
+            echo "tag=$TAG"
+          } >> "$GITHUB_OUTPUT"
+      - name: Build macOS Rust release binaries
+        working-directory: desktop
+        run: cargo build --release --locked --workspace --bins --features mpt-screenshot/capture-bin
+      - name: Build, validate, and sign macOS 13+ release assets
+        shell: bash
+        env:
+          MPT_ARCH: ${{ matrix.arch }}
+          MPT_VERSION: ${{ steps.release-info.outputs.version }}
+          MPT_CHANNEL: ${{ steps.release-info.outputs.channel }}
+          MPT_OTA_SIGNING_KEY_BASE64: ${{ secrets.MPT_OTA_SIGNING_KEY_BASE64 }}
+        run: |
+          set -euo pipefail
+          APP_ROOT="$RUNNER_TEMP/mac-app-$MPT_ARCH"
+          INST_ROOT="$RUNNER_TEMP/mac-installer-$MPT_ARCH"
+          OTA_ROOT="$RUNNER_TEMP/mac-ota-$MPT_ARCH"
+          rm -rf "$APP_ROOT" "$INST_ROOT" "$OTA_ROOT"
+
+          bash desktop/packaging/macos/build-bundle.sh \
+            --arch "$MPT_ARCH" \
+            --profile release \
+            --version "$MPT_VERSION" \
+            --bin-dir "$PWD/desktop/target/release" \
+            --output-root "$APP_ROOT"
+
+          bash desktop/packaging/macos/build-installer-bundle.sh \
+            --arch "$MPT_ARCH" \
+            --profile release \
+            --version "$MPT_VERSION" \
+            --bin-dir "$PWD/desktop/target/release" \
+            --output-root "$INST_ROOT" \
+            --archive
+
+          bash desktop/packaging/macos/validate-bundle.sh \
+            --app "$APP_ROOT/MyPowerTools.app" \
+            --arch "$MPT_ARCH" \
+            --version "$MPT_VERSION" \
+            --check-linkage
+
+          bash desktop/packaging/macos/smoke-test.sh \
+            --app "$APP_ROOT/MyPowerTools.app" \
+            --installer "$INST_ROOT/MyPowerTools Installer.app" \
+            --arch "$MPT_ARCH"
+
+          PEM_KEY=""
+          cleanup_key() {
+            if [ -n "$PEM_KEY" ] && [ -f "$PEM_KEY" ]; then
+              rm -f "$PEM_KEY"
+            fi
+          }
+          trap cleanup_key EXIT
+
+          OTA_ARGS=(
+            --arch "$MPT_ARCH"
+            --app "$APP_ROOT/MyPowerTools.app"
+            --channel "$MPT_CHANNEL"
+            --version "$MPT_VERSION"
+            --output-dir "$OTA_ROOT"
+          )
+          if [ -n "${MPT_OTA_SIGNING_KEY_BASE64:-}" ]; then
+            PEM_KEY="$RUNNER_TEMP/mpt-ota-ed25519.pem"
+            python3 - "$PEM_KEY" <<'PY'
+          import base64, os, re, sys
+          raw = os.environ["MPT_OTA_SIGNING_KEY_BASE64"].strip()
+          if re.fullmatch(r"[0-9a-fA-F]{64}", raw):
+              seed = bytes.fromhex(raw)
+          else:
+              seed = base64.b64decode(raw)
+          if len(seed) != 32:
+              raise SystemExit(f"Expected 32-byte Ed25519 seed, got {len(seed)} bytes")
+          der = bytes.fromhex("302e020100300506032b657004220420") + seed
+          b64 = base64.encodebytes(der).decode("ascii")
+          pem = f"-----BEGIN PRIVATE KEY-----\n{b64}-----END PRIVATE KEY-----\n"
+          fd = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+          with os.fdopen(fd, "w", encoding="ascii") as fh:
+              fh.write(pem)
+          PY
+            DERIVED_PUB="$(openssl pkey -in "$PEM_KEY" -pubout -outform DER | tail -c 32 | python3 -c 'import sys; print(sys.stdin.buffer.read().hex())')"
+            EXPECTED_PUB="$(tr -d '\r\n\t ' < ota-history/ota-signing-public-key.txt | tr '[:upper:]' '[:lower:]')"
+            if [ "$DERIVED_PUB" != "$EXPECTED_PUB" ]; then
+              echo "Derived Ed25519 public key ($DERIVED_PUB) does not match ota-history/ota-signing-public-key.txt ($EXPECTED_PUB)" >&2
+              exit 1
+            fi
+            OTA_ARGS+=(--signing-key-path "$PEM_KEY" --public-key-path ota-history/ota-signing-public-key.txt)
+          else
+            if [ "$MPT_CHANNEL" = "stable" ]; then
+              echo "Stable macOS 13+ release requires MPT_OTA_SIGNING_KEY_BASE64" >&2
+              exit 1
+            fi
+            OTA_ARGS+=(--allow-unsigned)
+          fi
+
+          bash desktop/packaging/macos/release-ota.sh "${OTA_ARGS[@]}"
+      - name: Upload macOS 13+ assets to GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MPT_ARCH: ${{ matrix.arch }}
+          MPT_CHANNEL: ${{ steps.release-info.outputs.channel }}
+          MPT_TAG: ${{ steps.release-info.outputs.tag }}
+        run: |
+          set -euo pipefail
+          OTA_ROOT="$RUNNER_TEMP/mac-ota-$MPT_ARCH"
+          INST_ROOT="$RUNNER_TEMP/mac-installer-$MPT_ARCH"
+          ASSETS=()
+          for f in \
+            "$OTA_ROOT/MyPowerTools-macos13-$MPT_ARCH.zip" \
+            "$OTA_ROOT/MyPowerTools-macos13-$MPT_ARCH.zip.sha256" \
+            "$OTA_ROOT/MyPowerTools-macos13-$MPT_ARCH.manifest.json" \
+            "$OTA_ROOT/channel-$MPT_CHANNEL-macos13-$MPT_ARCH.json" \
+            "$OTA_ROOT/channel-$MPT_CHANNEL-macos13-$MPT_ARCH.json.sig" \
+            "$OTA_ROOT/ota-signing-public-key-$MPT_CHANNEL-macos13-$MPT_ARCH.txt" \
+            "$INST_ROOT/MyPowerTools-Installer-macos13-$MPT_ARCH.zip" \
+            "$INST_ROOT/MyPowerTools-Installer-macos13-$MPT_ARCH.zip.sha256"; do
+            if [ -f "$f" ]; then
+              ASSETS+=("$f")
+            fi
+          done
+          if [ "${#ASSETS[@]}" -lt 6 ]; then
+            echo "Expected macOS 13+ release assets missing (${#ASSETS[@]} found)" >&2
+            exit 1
+          fi
+          gh release upload "$MPT_TAG" --repo dqtz5vpvj9-create/MyPowerTools "${ASSETS[@]}" --clobber

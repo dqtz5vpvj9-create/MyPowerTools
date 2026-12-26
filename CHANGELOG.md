@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.0.0
+
+- MyPowerTools 桌面端与常驻后台服务全面迁移至原生 Rust + CPUI 实现，彻底移除 .NET 运行时依赖，显著降低静默内存与 CPU 占用。
+- Windows 正式安装包升级为 10 个原生可执行文件（含 `MyPowerTools.exe`、`mpt-core.exe`、`mpt.exe`、`mpt-broker.exe`、`mpt-remap.exe`、`mpt-transfer-mcp.exe`、`mpt-web.exe`、`mpt-updater.exe`、`mpt-capture.exe`、`mpt-maintenance.exe`）与离线运行时布局，兼容从旧版 .NET 安装目录平滑升级并保留用户数据、配置与 TransferMcp 令牌。
+- 新增一次性受保护维护服务登记（`MyPowerToolsMaintenance`）与可回滚升级事务，后续原生版本更新无需重复触发 UAC。
+- 新增 macOS 13+ 原生 Rust 应用包（`arm64` / `x64`）、安装器与 Ed25519 签名 OTA 通道发布流程。
+
 ## 0.3.26
 
 - 修复运行时、工具依赖和安装包边界问题，固定本轮审查后的十个工具子仓库版本，并保留已确认的远端功能变更。
