@@ -599,10 +599,11 @@ fn offscreen_empty_snapshot_shows_honest_empty_states_and_hides_core_memory() {
     let mut app = Harness::new("home", json!({}));
     ctx.frame(&mut target, &mut app);
 
-    assert!(has_text(&ctx, "当前没有正在执行的任务"));
-    assert!(has_text(&ctx, "运行平稳，暂无待处理提醒"));
+    // Idle tasks, alerts, and raw command activity stay hidden so Home stays uncluttered.
+    assert!(!has_text(&ctx, "当前没有正在执行的任务"));
+    assert!(!has_text(&ctx, "运行平稳，暂无待处理提醒"));
+    assert!(!has_text(&ctx, "暂无最近动态"));
     assert!(has_text(&ctx, "暂无可用工具"));
-    assert!(has_text(&ctx, "暂无最近动态"));
     assert!(has_text(&ctx, "状态未知"));
     assert!(!has_text(&ctx, "后台内存"));
     assert!(!has_text(&ctx, "—"));
@@ -761,9 +762,9 @@ fn offscreen_disabled_tools_render_status_and_cannot_open_from_catalog_or_home()
     let pin_disabled = find_node(&ctx, Role::Button, "固定 禁用工具 到工作台");
     assert!(!node_of(&ctx, pin_disabled).unwrap().is_disabled());
 
-    // Ready filter excludes disabled tool.
-    let ready_seg = find_node(&ctx, Role::RadioButton, "就绪");
-    click_node(&mut ctx, &mut target, &mut app, ready_seg);
+    // Enabled filter excludes disabled tool.
+    let enabled_seg = find_node(&ctx, Role::RadioButton, "已启用");
+    click_node(&mut ctx, &mut target, &mut app, enabled_seg);
     assert!(has_role_label(&ctx, Role::Button, "打开 可用工具"));
     assert!(!has_text(&ctx, "当前已停用"));
 
@@ -792,7 +793,6 @@ fn offscreen_home_actions_emit_expected_events() {
     for (role, label) in [
         (Role::Button, "取消任务 同步工具索引"),
         (Role::Button, "输入法监听降级"),
-        (Role::Button, "已导出 3 张剪贴板图片"),
         (Role::Button, "打开 剪贴板图片"),
     ] {
         let id = find_node(&ctx, role, label);
@@ -800,6 +800,8 @@ fn offscreen_home_actions_emit_expected_events() {
         let h = bounds.y1 - bounds.y0;
         assert!(h >= 20.0, "expected visible height for {label}, got {h}");
     }
+    // Raw command activity log entries stay off Home so background polling never spams the user.
+    assert!(!has_text(&ctx, "已导出 3 张剪贴板图片"));
 
     let cancel_btn = find_node(&ctx, Role::Button, "取消任务 同步工具索引");
     click_node(&mut ctx, &mut target, &mut app, cancel_btn);
@@ -839,14 +841,6 @@ fn offscreen_keyboard_tab_traversal_and_enter_space_activation_on_home() {
     press_key(&mut ctx, &mut target, &mut app, Key::Enter);
     assert_eq!(app.events.pop(), Some(("palette".to_string(), json!({}))));
 
-    // Tab to quick action tile and activate with Space.
-    tab_until(&mut ctx, &mut target, &mut app, Role::Button, "打开 剪贴板图片", 25);
-    press_key(&mut ctx, &mut target, &mut app, Key::Space);
-    assert_eq!(
-        app.events.pop(),
-        Some(("navigate".to_string(), json!({ "id": "paste-image" })))
-    );
-
     // Tab to alert row and activate with Enter.
     tab_until(&mut ctx, &mut target, &mut app, Role::Button, "输入法监听降级", 25);
     press_key(&mut ctx, &mut target, &mut app, Key::Enter);
@@ -855,10 +849,18 @@ fn offscreen_keyboard_tab_traversal_and_enter_space_activation_on_home() {
         Some(("navigate".to_string(), json!({ "id": "ime-manager" })))
     );
 
+    // Tab to quick action tile and activate with Space.
+    tab_until(&mut ctx, &mut target, &mut app, Role::Button, "打开 剪贴板图片", 25);
+    press_key(&mut ctx, &mut target, &mut app, Key::Space);
+    assert_eq!(
+        app.events.pop(),
+        Some(("navigate".to_string(), json!({ "id": "paste-image" })))
+    );
+
     // Shift+Tab moves focus backward reliably.
-    let alert_id = ctx.accessibility().focus;
+    let tile_id = ctx.accessibility().focus;
     press_shift_tab(&mut ctx, &mut target, &mut app);
-    assert_ne!(ctx.accessibility().focus, alert_id);
+    assert_ne!(ctx.accessibility().focus, tile_id);
 
     // Tab to status bar unread link and activate with Enter.
     tab_until(&mut ctx, &mut target, &mut app, Role::Link, "5 条未读", 25);
@@ -920,12 +922,11 @@ fn offscreen_catalog_supports_favorite_open_search_and_filter() {
     assert!(has_role_label(&ctx, Role::Button, "打开 剪贴板图片"));
     assert!(!has_role_label(&ctx, Role::Button, "打开 远程通知"));
 
-    // Switch filter to attention tools.
-    let attention_segment = find_node(&ctx, Role::RadioButton, "需关注");
-    click_node(&mut ctx, &mut target, &mut app, attention_segment);
+    // Switch filter to enabled tools.
+    let enabled_segment = find_node(&ctx, Role::RadioButton, "已启用");
+    click_node(&mut ctx, &mut target, &mut app, enabled_segment);
+    assert!(has_role_label(&ctx, Role::Button, "打开 剪贴板图片"));
     assert!(has_role_label(&ctx, Role::Button, "打开 输入法管理"));
-    assert!(has_role_label(&ctx, Role::Button, "打开 文件传输"));
-    assert!(!has_role_label(&ctx, Role::Button, "打开 剪贴板图片"));
 
     // Switch back to all, then filter by category toggle chip.
     let all_segment = find_node(&ctx, Role::RadioButton, "全部");
@@ -1135,13 +1136,7 @@ fn offscreen_status_bar_and_activity_links_emit_navigate() {
         app.events.pop(),
         Some(("navigate".to_string(), json!({ "id": "home" })))
     );
-
-    let activity_btn = find_node(&ctx, Role::Button, "已导出 3 张剪贴板图片");
-    click_node(&mut ctx, &mut target, &mut app, activity_btn);
-    assert_eq!(
-        app.events.pop(),
-        Some(("navigate".to_string(), json!({ "id": "paste-image" })))
-    );
+    assert!(!has_role_label(&ctx, Role::Button, "已导出 3 张剪贴板图片"));
     assert!(!has_role_label(&ctx, Role::Button, "配置备份已完成"));
 }
 

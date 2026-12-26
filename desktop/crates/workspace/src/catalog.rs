@@ -3,13 +3,11 @@ use cpui::{IconName, Key, Shortcut, Style, Tone, Ui};
 use serde_json::json;
 
 use crate::snapshot::{
-    SnapshotView, ToolEntry, ToolReadState, push_tool_read_state_counts, resolve_tool_icon,
-    search_score, tool_is_enabled_effective, tool_read_hint, tool_read_state, tool_status_for,
+    SnapshotView, ToolEntry, resolve_tool_icon, search_score, tool_is_enabled_effective,
 };
 use crate::theme::WorkspacePalette;
 use crate::widgets::{
-    FocusSurface, focus_surface, panel_card, pin_toggle, star_toggle, status_pill,
-    tone_text_color, tool_icon_tile,
+    FocusSurface, focus_surface, panel_card, pin_toggle, star_toggle, status_pill, tool_icon_tile,
 };
 use crate::{CatalogFilter, Workspace, WorkspaceEvent, emit};
 
@@ -128,13 +126,20 @@ fn render_catalog_header(ui: &mut Ui<'_>, snapshot: &SnapshotView, palette: &Wor
     let subtitle = if snapshot.tools.is_empty() {
         "暂时没有可用工具。".to_string()
     } else {
-        let mut parts = vec![format!("共 {} 个工具", snapshot.tools.len())];
-        push_tool_read_state_counts(snapshot, &mut parts);
-        parts.push(format!("{} 个已收藏", snapshot.favorite_tool_count()));
-        parts.join(" · ")
+        let fav = snapshot.favorite_tool_count();
+        let enabled = snapshot.enabled_tool_count();
+        if enabled < snapshot.tools.len() {
+            format!(
+                "共 {} 个工具 · {} 个已启用 · {} 个已收藏",
+                snapshot.tools.len(),
+                enabled,
+                fav
+            )
+        } else {
+            format!("共 {} 个工具 · {} 个已收藏", snapshot.tools.len(), fav)
+        }
     };
     ui.column().w_fill().gap(3).children(|ui| {
-        ui.title("全部工具");
         ui.text(subtitle)
             .text_sm()
             .text_color(t.muted_foreground)
@@ -149,9 +154,7 @@ fn render_toolbar(
     narrow: bool,
     focus_search: bool,
 ) -> bool {
-    let attention_count = snapshot.attention_tool_count();
-    let ready_count = snapshot.ready_tool_count();
-    let has_read_states = snapshot.has_tool_read_states();
+    let fav_count = snapshot.favorite_tool_count();
 
     let render_search = |ws: &mut Workspace, ui: &mut Ui<'_>| {
         let resp = ui
@@ -173,19 +176,13 @@ fn render_toolbar(
             .aria_label("工具筛选")
             .children(|group| {
                 group.item(CatalogFilter::All, "全部");
-                group.item(CatalogFilter::Favorites, "收藏");
-                let ready_label = if has_read_states && ready_count > 0 {
-                    format!("就绪 {ready_count}")
+                let fav_label = if fav_count > 0 {
+                    format!("收藏 {fav_count}")
                 } else {
-                    "就绪".to_string()
+                    "收藏".to_string()
                 };
-                group.item(CatalogFilter::Ready, ready_label);
-                let attention_label = if attention_count > 0 {
-                    format!("需关注 {attention_count}")
-                } else {
-                    "需关注".to_string()
-                };
-                group.item(CatalogFilter::Attention, attention_label);
+                group.item(CatalogFilter::Favorites, fav_label);
+                group.item(CatalogFilter::Enabled, "已启用");
             });
     };
 
@@ -248,8 +245,7 @@ fn filtered_tools<'a>(ws: &Workspace, snapshot: &'a SnapshotView) -> Vec<&'a Too
         .filter(|(_, tool)| match ws.catalog_filter {
             CatalogFilter::All => true,
             CatalogFilter::Favorites => tool.favorite,
-            CatalogFilter::Ready => tool_status_for(tool).is_ready,
-            CatalogFilter::Attention => tool_status_for(tool).needs_attention,
+            CatalogFilter::Enabled => tool_is_enabled_effective(tool),
         })
         .filter(|(_, tool)| match ws.catalog_category.as_deref() {
             Some(category) => tool.category.eq_ignore_ascii_case(category),
@@ -265,7 +261,7 @@ fn filtered_tools<'a>(ws: &Workspace, snapshot: &'a SnapshotView) -> Vec<&'a Too
 /// Renders one catalog row. Returns `true` when the user toggles the quick-action pin.
 ///
 /// The outer row intentionally has no click handler so clicking or pressing Enter/Space on the
-/// star toggle, pin toggle, status pill, or surrounding padding can never trigger row activation.
+/// star toggle, pin toggle, or surrounding padding can never trigger row activation.
 #[allow(clippy::too_many_arguments)]
 fn render_tool_row(
     ui: &mut Ui<'_>,
@@ -278,20 +274,10 @@ fn render_tool_row(
     event: &mut Option<WorkspaceEvent>,
 ) -> bool {
     let t = &palette.theme;
-    let info = tool_status_for(tool);
     let enabled = tool_is_enabled_effective(tool);
-    let read_hint = tool_read_hint(tool);
-    let read_state = tool_read_state(tool).map(|(state, _)| state);
     let icon = resolve_tool_icon(tool);
-    let open_label = if enabled && read_state == Some(ToolReadState::Retry) {
-        "重试"
-    } else {
-        "打开"
-    };
     let open_aria = if !enabled {
         format!("{}（已禁用）", tool.title)
-    } else if read_state == Some(ToolReadState::Retry) {
-        format!("打开 {}（重试）", tool.title)
     } else {
         format!("打开 {}", tool.title)
     };
@@ -303,15 +289,11 @@ fn render_tool_row(
         format!("{}，{}", tool.title, tool.description)
     };
     let row_desc = if !enabled {
-        Some("该工具已禁用".to_string())
-    } else if let Some(hint) = read_hint.as_deref() {
-        Some(if tool.id.is_empty() {
-            format!("{}：{hint}", info.label)
-        } else {
-            format!("{}：{hint} · {}", info.label, tool.id)
-        })
+        Some("该工具已停用".to_string())
+    } else if !tool.description.is_empty() {
+        Some(tool.description.clone())
     } else {
-        (!tool.id.is_empty()).then(|| tool.id.clone())
+        None
     };
     let inner_r = (t.radius_lg - 1.0).max(0.0);
     let mut pin_changed = false;
@@ -319,7 +301,7 @@ fn render_tool_row(
     ui.row()
         .w_fill()
         .px(if narrow { 12 } else { 14 })
-        .py(11)
+        .py(12)
         .gap(if narrow { 8 } else { 12 })
         .items_center()
         .when(is_first, |c| c.rounded_t(inner_r))
@@ -335,16 +317,16 @@ fn render_tool_row(
                 row_desc.as_deref(),
                 FocusSurface {
                     outer: Style::stack().w_fill().rounded(t.radius),
-                    inner: Style::row().w_fill().gap(11).items_center(),
+                    inner: Style::row().w_fill().gap(12).items_center(),
                     hover_bg: t.surface.alpha(0.0),
                     active_bg: t.surface.alpha(0.0),
                     hover_border: None,
                     disabled: !enabled,
                     radius: t.radius,
                     build: |ui: &mut Ui<'_>| {
-                        tool_icon_tile(ui, palette, icon, 32.0, tool.favorite && enabled);
-                        ui.column().w_fill().gap(2).children(|ui| {
-                            ui.row().w_fill().gap(7).items_center().children(|ui| {
+                        tool_icon_tile(ui, palette, icon, 36.0, tool.favorite && enabled);
+                        ui.column().w_fill().gap(3).children(|ui| {
+                            ui.row().w_fill().gap(8).items_center().children(|ui| {
                                 ui.text(&tool.title)
                                     .font_semibold()
                                     .text_color(t.foreground)
@@ -369,17 +351,6 @@ fn render_tool_row(
                                     .text_color(t.muted_foreground)
                                     .truncate();
                             }
-                            if let Some(hint) = read_hint.as_deref() {
-                                ui.text(hint)
-                                    .text_sm()
-                                    .text_color(match info.tone {
-                                        Tone::Warning | Tone::Danger => {
-                                            tone_text_color(palette, info.tone)
-                                        }
-                                        _ => t.muted_foreground,
-                                    })
-                                    .truncate();
-                            }
                         });
                     },
                 },
@@ -388,12 +359,14 @@ fn render_tool_row(
                 emit(event, "navigate", json!({ "id": tool.id }));
             }
 
-            // Right: status pill + favorite toggle + quick-action pin toggle + open button.
+            // Right: disabled badge (only if disabled) + favorite toggle + pin toggle + open button.
             ui.row()
                 .gap(if narrow { 4 } else { 6 })
                 .items_center()
                 .children(|ui| {
-                    status_pill(ui, palette, &info.label, info.tone);
+                    if !enabled {
+                        status_pill(ui, palette, "已禁用", Tone::Neutral);
+                    }
                     if star_toggle(ui, palette, &tool.title, tool.favorite) {
                         emit(event, "favorite", json!({ "id": tool.id }));
                     }
@@ -402,7 +375,7 @@ fn render_tool_row(
                     }
                     if !narrow
                         && ui
-                            .button(open_label)
+                            .button("打开")
                             .outline()
                             .disabled(!enabled)
                             .aria_label(&open_aria)

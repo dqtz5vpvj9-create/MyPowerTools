@@ -34,14 +34,15 @@ enum CatalogFilter {
     #[default]
     All,
     Favorites,
-    Ready,
-    Attention,
+    Enabled,
 }
 
 /// Top-level workspace chrome and built-in `home` / `tools` views.
 #[derive(Debug, Default)]
 pub struct Workspace {
     sidebar_mode: SidebarMode,
+    home_query: String,
+    home_category: Option<String>,
     catalog_query: String,
     catalog_filter: CatalogFilter,
     catalog_category: Option<String>,

@@ -423,6 +423,7 @@ impl SnapshotView {
             .count()
     }
 
+    #[allow(dead_code)]
     pub(crate) fn attention_tool_count(&self) -> usize {
         self.tools
             .iter()
@@ -546,6 +547,7 @@ pub(crate) fn tool_read_hint(tool: &ToolEntry) -> Option<String> {
     )
 }
 
+#[allow(dead_code)]
 pub(crate) fn push_tool_read_state_counts(snapshot: &SnapshotView, parts: &mut Vec<String>) {
     if snapshot.has_tool_read_states() {
         let ready = snapshot.ready_tool_count();
@@ -1264,10 +1266,10 @@ mod tests {
             events: Vec::new(),
         };
         ctx.frame(&mut target, &mut app);
+        // Internal read-state jargon stays off consumer-facing Home and Catalog cards.
         assert!(!has_text(&ctx, "19 个就绪"));
-        assert!(has_text(&ctx, "19 个工具"));
-        assert!(has_text(&ctx, "19 个可打开"));
-        assert!(has_text(&ctx, "打开后检查实时状态"));
+        assert!(!has_text(&ctx, "19 个可打开"));
+        assert!(!has_text(&ctx, "打开后检查实时状态"));
         let home_tile = find_node(&ctx, Role::Button, "打开 工具 1");
         assert!(!node_of(&ctx, home_tile).unwrap().is_disabled());
         click_node(&mut ctx, &mut target, &mut app, home_tile);
@@ -1278,8 +1280,9 @@ mod tests {
 
         app.route = "tools".to_string();
         ctx.frame(&mut target, &mut app);
+        assert!(has_text(&ctx, "共 19 个工具"));
         assert!(!has_text(&ctx, "19 个就绪"));
-        assert!(has_text(&ctx, "19 个可打开"));
+        assert!(!has_text(&ctx, "19 个可打开"));
         let open_first = find_node(&ctx, Role::Button, "打开 工具 1");
         assert!(!node_of(&ctx, open_first).unwrap().is_disabled());
         click_node(&mut ctx, &mut target, &mut app, open_first);
@@ -1287,8 +1290,8 @@ mod tests {
             app.events.pop(),
             Some(("navigate".to_string(), json!({ "id": "tool-1" })))
         );
-        let ready_filter = find_node(&ctx, Role::RadioButton, "就绪");
-        click_node(&mut ctx, &mut target, &mut app, ready_filter);
+        let fav_filter = find_node(&ctx, Role::RadioButton, "收藏");
+        click_node(&mut ctx, &mut target, &mut app, fav_filter);
         assert!(has_text(&ctx, "未找到匹配的工具"));
 
         let mixed_snapshot = json!({
@@ -1423,12 +1426,8 @@ mod tests {
             "disabled-state".to_string(),
         ]);
         ctx.frame(&mut target, &mut mixed_app);
-        assert!(has_text(&ctx, "8 个工具"));
-        assert!(has_text(&ctx, "1 个就绪"));
-        assert!(has_text(&ctx, "1 个读取中"));
-        assert!(has_text(&ctx, "1 个可打开"));
-        assert!(has_text(&ctx, "2 个工具需关注"));
         assert!(!has_text(&ctx, "不应显示"));
+        assert!(!has_text(&ctx, "上次打开失败，点击重试"));
         assert!(
             node_of(&ctx, find_node(&ctx, Role::Button, "禁用覆盖工具（已禁用）"))
                 .unwrap()
@@ -1442,12 +1441,9 @@ mod tests {
 
         mixed_app.route = "tools".to_string();
         ctx.frame(&mut target, &mut mixed_app);
-        assert!(has_text(&ctx, "共 8 个工具"));
-        assert!(has_role_label(&ctx, Role::RadioButton, "就绪 1"));
-        assert!(has_role_label(&ctx, Role::RadioButton, "需关注 2"));
-        assert!(has_text(&ctx, "请先完成授权步骤"));
-        assert!(has_text(&ctx, "上次打开失败，点击重试"));
+        assert!(has_text(&ctx, "共 8 个工具 · 6 个已启用 · 0 个已收藏"));
         assert!(!has_text(&ctx, "不应显示"));
+        assert!(!has_text(&ctx, "上次打开失败，点击重试"));
 
         let action_btn = find_node(&ctx, Role::Button, "打开 操作工具");
         assert!(!node_of(&ctx, action_btn).unwrap().is_disabled());
@@ -1457,7 +1453,7 @@ mod tests {
             Some(("navigate".to_string(), json!({ "id": "action" })))
         );
 
-        let retry_btn = find_node(&ctx, Role::Button, "打开 重试工具（重试）");
+        let retry_btn = find_node(&ctx, Role::Button, "打开 重试工具");
         assert!(!node_of(&ctx, retry_btn).unwrap().is_disabled());
         click_node(&mut ctx, &mut target, &mut mixed_app, retry_btn);
         assert_eq!(
@@ -1465,25 +1461,13 @@ mod tests {
             Some(("navigate".to_string(), json!({ "id": "retry" })))
         );
 
-        let ready_seg = find_node(&ctx, Role::RadioButton, "就绪 1");
-        click_node(&mut ctx, &mut target, &mut mixed_app, ready_seg);
+        let enabled_seg = find_node(&ctx, Role::RadioButton, "已启用");
+        click_node(&mut ctx, &mut target, &mut mixed_app, enabled_seg);
         assert!(has_role_label(&ctx, Role::Button, "打开 就绪工具"));
-        assert!(!has_role_label(&ctx, Role::Button, "打开 待检工具"));
-        assert!(!has_role_label(&ctx, Role::Button, "打开 读取工具"));
-        assert!(!has_role_label(&ctx, Role::Button, "打开 操作工具"));
-        assert!(!has_role_label(&ctx, Role::Button, "打开 重试工具（重试）"));
+        assert!(has_role_label(&ctx, Role::Button, "打开 待检工具"));
         assert!(!has_role_label(&ctx, Role::Button, "禁用覆盖工具（已禁用）"));
 
-        let attention_seg = find_node(&ctx, Role::RadioButton, "需关注 2");
-        click_node(&mut ctx, &mut target, &mut mixed_app, attention_seg);
-        assert!(has_role_label(&ctx, Role::Button, "打开 操作工具"));
-        assert!(has_role_label(&ctx, Role::Button, "打开 重试工具（重试）"));
-        assert!(!has_role_label(&ctx, Role::Button, "打开 就绪工具"));
-        assert!(!has_role_label(&ctx, Role::Button, "打开 待检工具"));
-        assert!(!has_role_label(&ctx, Role::Button, "打开 读取工具"));
-        assert!(!has_role_label(&ctx, Role::Button, "禁用覆盖工具（已禁用）"));
-
-        // Fixtures without readState preserve all existing behavior.
+        // Fixtures without readState preserve clean catalog copy.
         let legacy_snapshot = json!({
             "tools": [
                 { "id": "legacy-ready", "title": "旧版就绪", "state": "ready" },
@@ -1498,8 +1482,6 @@ mod tests {
         mixed_app.snapshot = legacy_snapshot;
         mixed_app.route = "tools".to_string();
         ctx.frame(&mut target, &mut mixed_app);
-        assert!(has_text(&ctx, "共 2 个工具 · 2 个就绪 · 0 个已收藏"));
-        assert!(has_role_label(&ctx, Role::RadioButton, "就绪"));
-        assert!(!has_role_label(&ctx, Role::RadioButton, "就绪 "));
+        assert!(has_text(&ctx, "共 2 个工具 · 0 个已收藏"));
     }
 }

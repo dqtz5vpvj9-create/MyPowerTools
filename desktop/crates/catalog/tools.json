@@ -8,7 +8,7 @@
       "adb-forwarder.service"
     ],
     "category": "设备与网络",
-    "description": "把 USB 设备转发到本机或局域网，管理 ADB 连接。"
+    "description": "连接安卓手机或局域网设备，一键转发调试端口。"
   },
   {
     "id": "audio-relay",
@@ -17,7 +17,7 @@
     "manifest": "tools/audio-relay/sdk-tool/tool.json",
     "units": [],
     "category": "设备与网络",
-    "description": "启动 AudioRelay，在电脑与手机间共享声音和麦克风。"
+    "description": "把电脑声音传到手机听，或把手机当成电脑麦克风。"
   },
   {
     "id": "doubao-agent",
@@ -27,8 +27,8 @@
     "units": [
       "doubao-agent.controller.service"
     ],
-    "category": "自动化",
-    "description": "连接豆包助手，确认并管理本机操作任务。"
+    "category": "效率与AI",
+    "description": "连接豆包 AI 助手，帮你自动完成电脑操作任务。"
   },
   {
     "id": "file-transfer",
@@ -38,8 +38,8 @@
     "units": [
       "file-transfer.service"
     ],
-    "category": "文件",
-    "description": "通过 Tailscale 直传文件，或使用网盘中转。"
+    "category": "文件与图片",
+    "description": "手机和电脑快速互传文件、图片与文字，支持直传与网盘。"
   },
   {
     "id": "ime-manager",
@@ -47,8 +47,8 @@
     "mac": false,
     "manifest": "tools/ime-manager/sdk-tool/tool.json",
     "units": [],
-    "category": "系统",
-    "description": "切换默认输入法，调整顺序和按键映射。"
+    "category": "系统优化",
+    "description": "管理默认输入法，调整切换顺序和按键习惯。"
   },
   {
     "id": "input-monitor",
@@ -58,8 +58,8 @@
     "units": [
       "input-monitor.service"
     ],
-    "category": "健康",
-    "description": "查看本机输入活动统计，安排休息提醒。"
+    "category": "健康与护眼",
+    "description": "统计每日键鼠使用时长，定时提醒起身休息防疲劳。"
   },
   {
     "id": "local-lag-cleaner",
@@ -67,8 +67,8 @@
     "mac": false,
     "manifest": "tools/local-lag-cleaner/sdk-tool/tool.json",
     "units": [],
-    "category": "系统",
-    "description": "分析卡顿原因，预览和回滚清理方案。"
+    "category": "系统优化",
+    "description": "一键扫描卡顿与系统垃圾，安全清理并支持随时还原。"
   },
   {
     "id": "nssm-manager",
@@ -76,8 +76,8 @@
     "mac": false,
     "manifest": "tools/nssm-manager/sdk-tool/tool.json",
     "units": [],
-    "category": "系统",
-    "description": "安装、配置和管理 Windows 服务包装器。"
+    "category": "系统优化",
+    "description": "把常用程序注册成 Windows 开机后台服务，统一管理启停。"
   },
   {
     "id": "paste-image",
@@ -85,8 +85,8 @@
     "mac": true,
     "manifest": "tools/paste-image/current-integration/modules/paste-image/ui/tool.json",
     "units": [],
-    "category": "文件",
-    "description": "上传剪贴板图片，将远端路径粘贴到当前窗口。"
+    "category": "文件与图片",
+    "description": "一键上传剪贴板里的截图，并自动粘贴链接到当前窗口。"
   },
   {
     "id": "remote-commands",
@@ -94,8 +94,8 @@
     "mac": true,
     "manifest": "tools/remote-commands/current-integration/modules/android-tools-suite/modules/remote-commands/ui/tool.json",
     "units": [],
-    "category": "自动化",
-    "description": "通过 SSH 运行命令模板，查看输出和历史记录。"
+    "category": "效率与AI",
+    "description": "一键向远端电脑发送常用命令，实时查看执行结果。"
   },
   {
     "id": "remote-notifications",
@@ -105,8 +105,8 @@
     "units": [
       "remote-notifications.service"
     ],
-    "category": "通信",
-    "description": "接收已签名的远程消息，按会话查找和阅读通知。"
+    "category": "设备与网络",
+    "description": "在电脑上同步接收和查看手机推送过来的重要通知。"
   },
   {
     "id": "remote-tool-gateway",
@@ -117,7 +117,7 @@
       "remote-tool-gateway.service"
     ],
     "category": "设备与网络",
-    "description": "授权手机调用指定工具，逐项确认敏感操作。"
+    "description": "扫码配对手机，让手机安全远程调用本机指定工具。"
   },
   {
     "id": "screenease",
@@ -127,8 +127,8 @@
     "units": [
       "screenease.service"
     ],
-    "category": "健康",
-    "description": "调节屏幕亮度和色温，设置护眼方案与休息提醒。"
+    "category": "健康与护眼",
+    "description": "调节多台显示器亮度与色温，开启护眼模式与休息提醒。"
   },
   {
     "id": "screenshot",
@@ -136,8 +136,8 @@
     "mac": true,
     "manifest": "tools/screenshot/current-integration/modules/screenshot/ui/tool.json",
     "units": [],
-    "category": "文件",
-    "description": "截取屏幕、添加标注或批量压缩图片。"
+    "category": "文件与图片",
+    "description": "快捷框选截屏、涂鸦标注与批量压缩图片。"
   },
   {
     "id": "smartbird-thermostat",
@@ -146,7 +146,7 @@
     "manifest": "tools/smartbird-thermostat/current-integration/modules/smartbird-thermostat/ui/tool.json",
     "units": [],
     "category": "设备与网络",
-    "description": "查看温度曲线、露点保护、散热状态和能耗。"
+    "description": "实时查看温湿度曲线、防结露保护、散热状态与能耗。"
   },
   {
     "id": "xbrd",
@@ -158,6 +158,6 @@
       "xbrd.codex-quota.service"
     ],
     "category": "设备与网络",
-    "description": "打开圆屏面板，检查信息源及两个采集服务。"
+    "description": "打开桌面副屏面板，实时查看系统状态与配额信息。"
   }
 ]
