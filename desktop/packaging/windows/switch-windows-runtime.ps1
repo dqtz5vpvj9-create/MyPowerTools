@@ -248,8 +248,19 @@ function Start-Checked([bool]$Native, [string[]]$Units=@()) {
         $core = Get-Process -Name $b -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $session -and $_.Path -like "$live\*" } | Select-Object -First 1
         if ($shell -and $core) {
             if (!$Native) { Write-Host "Restored desktop $($shell.Id) runner $($core.Id)"; return }
-            $raw = & (Join-Path $live 'mpt.exe') service list --data-root $data --json 2>$null
-            if ($LASTEXITCODE -eq 0 -and $raw) {
+            $probe = [Diagnostics.ProcessStartInfo]::new()
+            $probe.FileName = Join-Path $live 'mpt.exe'
+            $probe.UseShellExecute = $false
+            $probe.CreateNoWindow = $true
+            $probe.RedirectStandardOutput = $true
+            $probe.StandardOutputEncoding = [Text.Encoding]::UTF8
+            foreach ($arg in @('service','list','--data-root',$data,'--json')) { $probe.ArgumentList.Add($arg) }
+            $reader = [Diagnostics.Process]::Start($probe)
+            $raw = $reader.StandardOutput.ReadToEnd()
+            $reader.WaitForExit()
+            $ok = $reader.ExitCode -eq 0
+            $reader.Dispose()
+            if ($ok -and $raw) {
                 $services = @($raw | ConvertFrom-Json)
                 $running = @($services | Where-Object running | Select-Object -ExpandProperty unitId)
                 $missing = @($Units | Where-Object {$_ -notin $running})
