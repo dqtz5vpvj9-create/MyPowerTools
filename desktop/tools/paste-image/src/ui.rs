@@ -3,12 +3,18 @@
 //! Does not render global navigation/title, performs no network work on paint, holds no
 //! hardcoded mock state, and only writes settings when the user clicks 保存设置.
 
-use cpui::{Bitmap, Tone, Ui};
+use cpui::{Bitmap, ClipboardImage, FileDialog, FileDialogOutcome, Tone, Ui};
 use serde_json::{Value, json};
-use std::path::Path;
+use std::fs::OpenOptions;
+use std::io::{ErrorKind, Write};
+use std::path::{Path, PathBuf};
 
 const MAX_PREVIEW_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_VISIBLE_HISTORY: usize = 20;
+const MAX_SAVE_IMAGE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_SAVE_IMAGE_DECODED_BYTES: u64 = 256 * 1024 * 1024;
+const LOCAL_SAVE_DIALOG_KEY: &str = "paste-image.local-save";
+const DEFAULT_LOCAL_SAVE_NAME: &str = "paste-image.png";
 
 #[derive(Debug, Clone, Default)]
 struct HistoryItem {
@@ -46,6 +52,8 @@ pub struct Page {
     feedback_tone: Tone,
     feedback_text: String,
     last_uploaded_path: String,
+    pending_local_save: Option<ClipboardImage>,
+    local_save_feedback: Option<(Tone, String)>,
 
     history: Vec<HistoryItem>,
     selected_index: usize,
@@ -82,6 +90,8 @@ impl Default for Page {
             feedback_tone: Tone::Neutral,
             feedback_text: String::new(),
             last_uploaded_path: String::new(),
+            pending_local_save: None,
+            local_save_feedback: None,
 
             history: Vec::new(),
             selected_index: 0,
@@ -110,6 +120,7 @@ impl Page {
         let error_text = read_error(snapshot);
 
         self.ingest_snapshot(snapshot, &error_text);
+        self.handle_local_save_dialog(ui);
 
         if !busy {
             if !self.initial_inspect_sent {
@@ -165,6 +176,9 @@ impl Page {
                             });
                         }
                     });
+                }
+                if let Some((tone, text)) = &self.local_save_feedback {
+                    ui.alert(text).tone(*tone);
                 }
 
                 // Collapsible settings panel (user explicitly opens & clicks save).
@@ -428,6 +442,112 @@ impl Page {
             }
             _ => {}
         }
+
+        if matches!(
+            cmd,
+            "paste-image.upload"
+                | "paste-image.clipboard.probe"
+                | "paste-image.notification.test"
+                | "paste-image.settings.set"
+                | "paste-image.clipboard.copy"
+                | "paste-image.paste"
+                | "paste-image.cancel"
+        ) || (cmd == "paste-image.history"
+            && snapshot
+                .get("historyReadError")
+                .and_then(Value::as_bool)
+                .unwrap_or(false))
+        {
+            self.local_save_feedback = None;
+        }
+    }
+
+    fn request_local_save(&mut self, ui: &mut Ui<'_>) {
+        let Some(image) = ui.clipboard_image() else {
+            self.pending_local_save = None;
+            self.set_local_save_feedback(
+                Tone::Warning,
+                "剪贴板中没有可保存的图片，请先复制一张图片。".to_string(),
+            );
+            return;
+        };
+        match validate_save_image(image) {
+            Ok(validated) => {
+                self.pending_local_save = Some(validated);
+                self.local_save_feedback = None;
+                ui.show_file_dialog(
+                    LOCAL_SAVE_DIALOG_KEY,
+                    FileDialog::save_file()
+                        .title("保存剪贴板图片")
+                        .file_name(DEFAULT_LOCAL_SAVE_NAME)
+                        .filter("PNG 图片", &["png"]),
+                );
+            }
+            Err(reason) => {
+                self.pending_local_save = None;
+                self.set_local_save_feedback(Tone::Warning, reason);
+            }
+        }
+    }
+
+    fn handle_local_save_dialog(&mut self, ui: &Ui<'_>) {
+        let Some(outcome) = ui.file_dialog_outcome(LOCAL_SAVE_DIALOG_KEY) else {
+            return;
+        };
+        match outcome {
+            FileDialogOutcome::Chosen([path]) => {
+                let Some(image) = self.pending_local_save.take() else {
+                    self.set_local_save_feedback(
+                        Tone::Warning,
+                        "没有待保存的图片，请重新点击保存。".to_string(),
+                    );
+                    return;
+                };
+                match write_png_exclusively(path, &image) {
+                    Ok(saved_path) => {
+                        let (width, height) = image.size();
+                        self.set_local_save_feedback(
+                            Tone::Success,
+                            format!(
+                                "已保存到本地：{}（{width} × {height} · {}）",
+                                saved_path.display(),
+                                format_bytes(image.png().len() as i64)
+                            ),
+                        );
+                    }
+                    Err(reason) => {
+                        self.set_local_save_feedback(Tone::Warning, reason);
+                    }
+                }
+            }
+            FileDialogOutcome::Chosen(_) => {
+                self.pending_local_save = None;
+                self.set_local_save_feedback(
+                    Tone::Warning,
+                    "保存路径无效，请选择单个文件。".to_string(),
+                );
+            }
+            FileDialogOutcome::Cancelled => {
+                self.pending_local_save = None;
+                self.set_local_save_feedback(Tone::Neutral, "已取消本地保存。".to_string());
+            }
+            FileDialogOutcome::Unavailable => {
+                self.pending_local_save = None;
+                self.set_local_save_feedback(
+                    Tone::Warning,
+                    "当前系统无法打开保存对话框，未写入文件。".to_string(),
+                );
+            }
+            _ => {
+                self.pending_local_save = None;
+            }
+        }
+    }
+
+    fn set_local_save_feedback(&mut self, tone: Tone, text: String) {
+        self.feedback_text.clear();
+        self.last_uploaded_path.clear();
+        self.local_save_feedback = Some((tone, text));
     }
 
     fn sync_draft_from_inspect(&mut self) {
@@ -535,6 +655,14 @@ impl Page {
                 .clicked()
             {
                 emit(emitted, "paste-image.upload", json!({}));
+            }
+            if ui
+                .button("保存剪贴板图片")
+                .outline()
+                .tooltip("仅在点击时读取剪贴板，通过系统保存对话框导出 PNG")
+                .clicked()
+            {
+                self.request_local_save(ui);
             }
             if ui.button("探测剪贴板").outline().disabled(busy).clicked() {
                 emit(emitted, "paste-image.clipboard.probe", json!({}));
@@ -760,6 +888,7 @@ impl Page {
                                 });
                                 if ui.button("复制").outline().small().clicked() {
                                     ui.copy_text(&item.remote_path);
+                                    self.local_save_feedback = None;
                                     self.feedback_tone = Tone::Success;
                                     self.last_uploaded_path = item.remote_path.clone();
                                     self.feedback_text = format!("路径已复制：{}", item.remote_path);
@@ -811,6 +940,81 @@ impl Page {
         let result = load_local_png_preview(path);
         self.preview_cache = Some((path.clone(), result));
     }
+}
+
+fn validate_save_image(image: ClipboardImage) -> Result<ClipboardImage, String> {
+    check_save_image_bounds(image.size(), image.png().len())?;
+    let validated = ClipboardImage::from_png(image.into_png())
+        .ok_or_else(|| "剪贴板图片不是有效的 PNG 数据，无法保存。".to_string())?;
+    check_save_image_bounds(validated.size(), validated.png().len())?;
+    Ok(validated)
+}
+
+fn check_save_image_bounds((width, height): (u32, u32), png_len: usize) -> Result<(), String> {
+    if width == 0 || height == 0 {
+        return Err("剪贴板图片尺寸无效，无法保存。".to_string());
+    }
+    let decoded_bytes = u64::from(width)
+        .checked_mul(u64::from(height))
+        .and_then(|px| px.checked_mul(4));
+    if decoded_bytes.is_none_or(|bytes| bytes > MAX_SAVE_IMAGE_DECODED_BYTES) {
+        return Err("剪贴板图片分辨率过大，无法保存。".to_string());
+    }
+    if png_len == 0 || png_len > MAX_SAVE_IMAGE_BYTES {
+        return Err("剪贴板图片为空或超过 64 MB 限制，无法保存。".to_string());
+    }
+    Ok(())
+}
+
+fn normalize_png_save_path(path: &Path) -> Result<PathBuf, String> {
+    if path.as_os_str().is_empty() || path.file_name().is_none() {
+        return Err("保存路径无效，未写入文件。".to_string());
+    }
+    if path.is_dir() {
+        return Err("保存路径是文件夹，未写入文件。".to_string());
+    }
+    let has_png_ext = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+        || path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case(".png"));
+    if has_png_ext {
+        return Ok(path.to_path_buf());
+    }
+    let mut normalized = path.as_os_str().to_os_string();
+    normalized.push(".png");
+    let target = PathBuf::from(normalized);
+    if target.is_dir() {
+        return Err("保存路径是文件夹，未写入文件。".to_string());
+    }
+    Ok(target)
+}
+
+fn write_png_exclusively(path: &Path, image: &ClipboardImage) -> Result<PathBuf, String> {
+    check_save_image_bounds(image.size(), image.png().len())?;
+    let target = normalize_png_save_path(path)?;
+    let mut file = match OpenOptions::new().write(true).create_new(true).open(&target) {
+        Ok(file) => file,
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+            return Err("目标文件已存在，未覆盖原文件，请选择新的文件名。".to_string());
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            return Err("保存目录不存在，未写入文件。".to_string());
+        }
+        Err(err) if err.kind() == ErrorKind::PermissionDenied => {
+            return Err("没有写入该位置的权限，未写入文件。".to_string());
+        }
+        Err(err) => return Err(format!("无法创建文件：{err}")),
+    };
+    if let Err(err) = file.write_all(image.png()).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = std::fs::remove_file(&target);
+        return Err(format!("写入 PNG 文件失败：{err}"));
+    }
+    Ok(target)
 }
 
 fn load_local_png_preview(path: &str) -> Result<Bitmap, String> {
@@ -973,5 +1177,199 @@ mod tests {
         ctx.frame(&mut target_narrow, &mut harness);
         assert_eq!(harness.page.feedback_tone, Tone::Warning);
         assert!(harness.page.feedback_text.contains("辅助功能"));
+    }
+
+    const ONE_BY_ONE_PNG: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D',
+        b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
+        0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, b'I', b'D', b'A', b'T', 0x78, 0x9C, 0x63, 0xF8,
+        0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0xC9, 0xFE, 0x92, 0xEF, 0x00, 0x00, 0x00,
+        0x00, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
+    ];
+
+    #[derive(Clone)]
+    enum StagedClipboard {
+        Image(ClipboardImage),
+        Text(&'static str),
+    }
+
+    struct LocalSaveHarness {
+        page: Page,
+        snapshot: Value,
+        staged_clipboard: StagedClipboard,
+        emitted: Vec<(String, Value)>,
+    }
+
+    impl App for LocalSaveHarness {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            match &self.staged_clipboard {
+                StagedClipboard::Image(image) => ui.copy_image(image.clone()),
+                StagedClipboard::Text(text) => ui.copy_text(text),
+            }
+            if let Some(cmd) = self.page.show(ui, &self.snapshot) {
+                self.emitted.push(cmd);
+            }
+        }
+    }
+
+    fn click_button(
+        ctx: &mut Context,
+        target: &mut Offscreen,
+        harness: &mut LocalSaveHarness,
+        label: &str,
+    ) -> cpui::FrameOutput {
+        use cpui::accesskit::{Action, ActionRequest, Role, TreeId};
+
+        let tree = ctx.accessibility();
+        let (node_id, _) = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.role() == Role::Button && node.label() == Some(label))
+            .unwrap_or_else(|| panic!("missing button: {label}"));
+        assert!(ctx.accessibility_action(ActionRequest {
+            action: Action::Click,
+            target_tree: TreeId::ROOT,
+            target_node: *node_id,
+            data: None,
+        }));
+        ctx.frame(target, harness)
+    }
+
+    #[test]
+    fn paste_image_local_save_is_explicit() {
+        let dir = tempfile::tempdir().unwrap();
+        let sample = ClipboardImage::from_png(ONE_BY_ONE_PNG).unwrap();
+        assert!(check_save_image_bounds((1, 1), ONE_BY_ONE_PNG.len()).is_ok());
+        assert!(check_save_image_bounds((0, 1), ONE_BY_ONE_PNG.len()).is_err());
+        assert!(check_save_image_bounds((u32::MAX, u32::MAX), ONE_BY_ONE_PNG.len()).is_err());
+        assert!(check_save_image_bounds((1, 1), 0).is_err());
+        assert!(check_save_image_bounds((1, 1), MAX_SAVE_IMAGE_BYTES + 1).is_err());
+        assert!(write_png_exclusively(dir.path(), &sample).is_err());
+
+        let mut harness = LocalSaveHarness {
+            page: Page::default(),
+            snapshot: json!({}),
+            staged_clipboard: StagedClipboard::Image(sample.clone()),
+            emitted: Vec::new(),
+        };
+        let mut target = Offscreen::new(900.0, 700.0, 1.0).unwrap();
+        let mut ctx = Context::new(Theme::light());
+
+        // First render must never read the clipboard or open a save dialog.
+        let output = ctx.frame(&mut target, &mut harness);
+        assert!(output.file_dialog.is_none());
+        assert!(harness.page.pending_local_save.is_none());
+        assert!(harness.page.local_save_feedback.is_none());
+        assert_eq!(harness.emitted.len(), 1);
+        assert_eq!(harness.emitted[0].0, "paste-image.inspect");
+
+        // No remote host configured and upload disabled: still no automatic save/read.
+        harness.snapshot = json!({
+            "_command": "paste-image.inspect",
+            "State": "degraded",
+            "Summary": "未配置远程主机",
+            "remoteHost": "",
+            "remoteDirectory": "/tmp",
+            "uploadTimeoutSeconds": 30,
+            "enabled": false,
+            "checks": []
+        });
+        let output = ctx.frame(&mut target, &mut harness);
+        assert!(!harness.page.ready);
+        assert!(harness.page.destination_host.is_empty());
+        assert!(output.file_dialog.is_none());
+        assert!(harness.page.pending_local_save.is_none());
+        assert!(harness.page.local_save_feedback.is_none());
+        assert_eq!(harness.emitted.len(), 2);
+        assert_eq!(harness.emitted[1].0, "paste-image.history");
+        let emitted_before = harness.emitted.len();
+
+        // Explicit click with no image in clipboard warns and does not open a dialog.
+        harness.staged_clipboard = StagedClipboard::Text("not-an-image");
+        let output = click_button(&mut ctx, &mut target, &mut harness, "保存剪贴板图片");
+        assert!(output.file_dialog.is_none());
+        assert!(harness.page.pending_local_save.is_none());
+        let Some((tone, msg)) = &harness.page.local_save_feedback else {
+            panic!("expected missing-image warning");
+        };
+        assert_eq!(*tone, Tone::Warning);
+        assert!(msg.contains("没有可保存的图片"));
+        assert_eq!(harness.emitted.len(), emitted_before);
+
+        // Explicit click with an image opens native save_file picker without host/network calls.
+        harness.staged_clipboard = StagedClipboard::Image(sample);
+        let output = click_button(&mut ctx, &mut target, &mut harness, "保存剪贴板图片");
+        assert_eq!(harness.emitted.len(), emitted_before);
+        let (dialog_id, dialog) = output.file_dialog.expect("save dialog should open");
+        assert_eq!(dialog.kind, cpui::FileDialogKind::SaveFile);
+        assert_eq!(dialog.title.as_deref(), Some("保存剪贴板图片"));
+        assert_eq!(dialog.file_name.as_deref(), Some(DEFAULT_LOCAL_SAVE_NAME));
+        assert_eq!(dialog.filters.len(), 1);
+        assert_eq!(dialog.filters[0].extensions, ["png"]);
+        assert!(harness.page.pending_local_save.is_some());
+        assert!(harness.page.local_save_feedback.is_none());
+
+        // Cancelling the dialog clears pending state and writes no file.
+        ctx.input.file_dialog = Some((dialog_id, Vec::new()));
+        ctx.frame(&mut target, &mut harness);
+        assert!(harness.page.pending_local_save.is_none());
+        let Some((tone, msg)) = &harness.page.local_save_feedback else {
+            panic!("expected cancel feedback");
+        };
+        assert_eq!(*tone, Tone::Neutral);
+        assert!(msg.contains("已取消"));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+
+        // Existing file is never silently overwritten.
+        let existing = dir.path().join("existing.png");
+        std::fs::write(&existing, b"keep-me").unwrap();
+        let (dialog_id, _) = click_button(&mut ctx, &mut target, &mut harness, "保存剪贴板图片")
+            .file_dialog
+            .expect("save dialog should open for overwrite check");
+        ctx.input.file_dialog = Some((dialog_id, vec![existing.clone()]));
+        ctx.frame(&mut target, &mut harness);
+        assert_eq!(std::fs::read(&existing).unwrap(), b"keep-me");
+        assert!(harness.page.pending_local_save.is_none());
+        let Some((tone, msg)) = &harness.page.local_save_feedback else {
+            panic!("expected overwrite refusal feedback");
+        };
+        assert_eq!(*tone, Tone::Warning);
+        assert!(msg.contains("未覆盖原文件"));
+
+        // Unavailable dialog reports failure without writing.
+        let (dialog_id, _) = click_button(&mut ctx, &mut target, &mut harness, "保存剪贴板图片")
+            .file_dialog
+            .expect("save dialog should open for unavailable check");
+        ctx.input.file_dialog_unavailable = Some(dialog_id);
+        ctx.frame(&mut target, &mut harness);
+        assert!(harness.page.pending_local_save.is_none());
+        let Some((tone, msg)) = &harness.page.local_save_feedback else {
+            panic!("expected unavailable dialog feedback");
+        };
+        assert_eq!(*tone, Tone::Warning);
+        assert!(msg.contains("无法打开保存对话框"));
+
+        // New path without .png extension writes valid PNG and stays visible alongside host error.
+        harness.snapshot = json!({
+            "_command": "paste-image.upload",
+            "_error": "remote host missing"
+        });
+        let (dialog_id, _) = click_button(&mut ctx, &mut target, &mut harness, "保存剪贴板图片")
+            .file_dialog
+            .expect("save dialog should open for export");
+        let chosen = dir.path().join("exported");
+        let expected_saved = dir.path().join("exported.png");
+        ctx.input.file_dialog = Some((dialog_id, vec![chosen]));
+        ctx.frame(&mut target, &mut harness);
+        assert_eq!(std::fs::read(&expected_saved).unwrap(), ONE_BY_ONE_PNG);
+        assert!(harness.page.pending_local_save.is_none());
+        assert!(harness.page.history.is_empty());
+        assert_eq!(harness.emitted.len(), emitted_before);
+        let Some((tone, msg)) = &harness.page.local_save_feedback else {
+            panic!("expected success feedback");
+        };
+        assert_eq!(*tone, Tone::Success);
+        assert!(msg.contains("已保存到本地"));
+        assert!(msg.contains("exported.png"));
     }
 }

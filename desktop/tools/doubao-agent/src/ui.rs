@@ -123,6 +123,36 @@ impl Page {
             .get("runtimeInstalled")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let runtime_root = source
+            .get("runtimeRoot")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("待读取");
+        let runtime_source = source
+            .get("runtimeSource")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let runtime_protected = source
+            .get("runtimeProtected")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let bundled_python_home = source
+            .get("bundledPythonHome")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty());
+        let python_executable = source
+            .get("pythonExecutable")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty());
+        let python_path_valid = source
+            .get("pythonPathValid")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let python_path_detail = source
+            .get("pythonPathDetail")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("");
         let secret_configured = source
             .get("secretConfigured")
             .and_then(Value::as_bool)
@@ -152,6 +182,11 @@ impl Page {
             .and_then(|s| s.get("isSafe"))
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let security_checked = source
+            .get("security")
+            .and_then(|s| s.get("inspectionAvailable"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let security_detail = source
             .get("security")
             .and_then(|s| s.get("detail"))
@@ -166,11 +201,12 @@ impl Page {
             .and_then(Value::as_array)
             .map(|a| a.len())
             .unwrap_or(3);
-        let checked_at = source
+        let raw_checked_at = source
             .get("checkedAt")
             .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("尚未探测");
+            .filter(|s| !s.is_empty());
+        let has_checked_once = raw_checked_at.is_some();
+        let checked_at = raw_checked_at.unwrap_or("尚未探测");
         let action_message = snapshot
             .get("actionMessage")
             .and_then(Value::as_str)
@@ -180,41 +216,30 @@ impl Page {
             .and_then(Value::as_bool)
             .unwrap_or(false);
 
-        let (status_text, status_tone, status_detail) = if !has_snapshot {
-            (
-                if busy { "读取中" } else { "等待查询" },
-                Tone::Neutral,
-                "正在准备本机状态摘要。",
-            )
-        } else if !security_safe {
-            ("端口未验证", Tone::Warning, security_detail)
-        } else if !runtime_installed {
-            ("未安装", Tone::Danger, "本机未找到豆包 Computer Use 运行时目录。")
-        } else if all_online && secret_configured {
-            (
-                "可以执行任务",
-                Tone::Success,
-                "Planner、Tool Server 与 MCP Server 均已连接。",
-            )
-        } else if all_online {
-            (
-                "等待密钥",
-                Tone::Warning,
-                "运行时已就绪，请在“连接与密钥”中配置 ARK_API_KEY。",
-            )
-        } else if restart_exhausted {
-            ("重启已耗尽", Tone::Danger, "自动重启已耗尽，请手动重启。")
-        } else if any_online {
-            (
-                "部分服务异常",
-                Tone::Warning,
-                "当前服务状态不完整，可重新启动整套运行时。",
-            )
+        let banner = compute_runtime_banner(RuntimeBannerInput {
+            has_snapshot,
+            busy,
+            runtime_installed,
+            secret_configured,
+            all_online,
+            any_online,
+            restart_exhausted,
+            security_safe,
+            security_checked,
+            has_checked_once,
+            security_detail,
+            python_path_detail,
+        });
+        let can_start =
+            can_one_click_start(runtime_installed, any_online, busy, task_running);
+        let primary_start_label = if restart_exhausted
+            || has_action_error
+            || (has_checked_once && !security_safe)
+        {
+            "重试启动"
         } else {
-            ("服务已停止", Tone::Neutral, "启动运行时后即可提交电脑操作任务。")
+            "启动本地服务"
         };
-
-        let can_start = runtime_installed && security_safe && !any_online && !busy && !task_running;
         let can_stop = has_owned && !busy && !task_running;
         let can_restart = runtime_installed && security_safe && has_owned && !busy && !task_running;
         let tool_online = source
@@ -253,7 +278,7 @@ impl Page {
                         .children(|ui| {
                             ui.column().gap(4).children(|ui| {
                                 ui.row().gap(8).items_center().flex_wrap().children(|ui| {
-                                    ui.badge(status_text).tone(status_tone);
+                                    ui.badge(banner.status_text).tone(banner.status_tone);
                                     ui.badge(format!("{online_count} / {total_services} 在线"))
                                         .tone(if all_online {
                                             Tone::Success
@@ -271,13 +296,17 @@ impl Page {
                                         .muted();
                                     }
                                 });
-                                ui.text(status_detail).text_sm().muted();
+                                ui.text(banner.status_detail).text_sm().muted();
                                 ui.text(format!("上次探测：{checked_at}")).text_sm().muted();
                             });
 
                             ui.flow().gap(8).children(|ui| {
                                 if ui
-                                    .button("刷新状态")
+                                    .button(if has_checked_once && !security_safe {
+                                        "重试检查"
+                                    } else {
+                                        "刷新状态"
+                                    })
                                     .icon(IconName::Refresh)
                                     .outline()
                                     .disabled(busy || task_running)
@@ -285,8 +314,18 @@ impl Page {
                                 {
                                     emitted = Some(("doubao-agent.refresh".to_string(), json!({})));
                                 }
-                                if ui
-                                    .button("启动")
+                                if !runtime_installed {
+                                    if ui
+                                        .button("重新检查")
+                                        .primary()
+                                        .disabled(busy || task_running)
+                                        .clicked()
+                                    {
+                                        emitted =
+                                            Some(("doubao-agent.refresh".to_string(), json!({})));
+                                    }
+                                } else if ui
+                                    .button(primary_start_label)
                                     .primary()
                                     .disabled(!can_start)
                                     .clicked()
@@ -335,12 +374,90 @@ impl Page {
                 }
 
                 if has_snapshot && !runtime_installed {
-                    ui.alert("本机缺少豆包 Computer Use 运行时，启动、任务执行和屏幕标记功能当前不可用。")
+                    ui.alert("当前还无法直接启动本地运行环境。可先在下方查看并保存本地设置，点击“重新检查”再次识别随附组件。")
                         .warning();
+                    ui.flow().gap(8).children(|ui| {
+                        if ui
+                            .button("重新检查")
+                            .small()
+                            .outline()
+                            .disabled(busy || task_running)
+                            .clicked()
+                        {
+                            emitted = Some(("doubao-agent.refresh".to_string(), json!({})));
+                        }
+                        if ui.button("查看本地设置").small().outline().clicked() {
+                            self.active_tab = 2;
+                        }
+                    });
                 }
                 if has_snapshot && !secret_configured {
-                    ui.alert("缺少模型密钥：请切换到“连接与密钥”录入 ARK_API_KEY。已保存密钥永远不会回显。")
+                    ui.alert("尚未填写模型密钥。可先一键启动本地服务或调整下方本地设置；执行任务前请在“连接与密钥”填写 ARK_API_KEY（已保存密钥不会回显）。")
                         .warning();
+                    ui.flow().gap(8).children(|ui| {
+                        if ui.button("配置模型密钥").small().outline().clicked() {
+                            self.active_tab = 2;
+                        }
+                    });
+                }
+
+                if has_snapshot && !all_online {
+                    let cfg = source.get("configuration");
+                    let auth_configured = cfg
+                        .and_then(|c| c.get("authKeyConfigured"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let settings_path = cfg
+                        .and_then(|c| c.get("settingsFilePath"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or("用户数据目录/settings.json");
+                    let source_label = runtime_source_label(runtime_source);
+                    let python_summary = format_python_summary(
+                        python_executable,
+                        bundled_python_home,
+                        python_path_valid,
+                        python_path_detail,
+                        runtime_protected,
+                    );
+                    let api_base = if self.planner_api_base_url.trim().is_empty() {
+                        crate::constants::DEFAULT_PLANNER_API_BASE_URL
+                    } else {
+                        self.planner_api_base_url.trim()
+                    };
+                    ui.card().gap(8).children(|ui| {
+                        ui.row()
+                            .w_fill()
+                            .justify_between()
+                            .items_center()
+                            .gap(8)
+                            .flex_wrap()
+                            .children(|ui| {
+                                ui.text("本地运行与常用设置").font_semibold();
+                                ui.flow().gap(8).children(|ui| {
+                                    if ui.button("连接与密钥").small().outline().clicked() {
+                                        self.active_tab = 2;
+                                    }
+                                    if ui.button("服务与端口").small().outline().clicked() {
+                                        self.active_tab = 1;
+                                    }
+                                });
+                            });
+                        ui.description_list().children(|list| {
+                            list.item("运行目录")
+                                .text(format!("{runtime_root}（{source_label}）"));
+                            list.item("Python 环境").text(python_summary);
+                            list.item("本地地址")
+                                .text("127.0.0.1:38189 / 38102 / 38080（仅本机回环，无需管理员权限）");
+                            list.item("模型接口").text(api_base);
+                            list.item("密钥状态").text(format!(
+                                "ARK_API_KEY：{}；本地鉴权：{}",
+                                if secret_configured { "已配置" } else { "待填写" },
+                                if auth_configured { "已配置" } else { "默认继承" }
+                            ));
+                            list.item("偏好文件").text(settings_path);
+                        });
+                    });
                 }
 
                 ui.tabs(&mut self.active_tab, &TABS).line();
@@ -1149,6 +1266,34 @@ impl Page {
             .and_then(|c| c.get("secretFilePath"))
             .and_then(Value::as_str)
             .unwrap_or("—");
+        let runtime_root = source
+            .get("runtimeRoot")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("—");
+        let runtime_protected = source
+            .get("runtimeProtected")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let python_summary = format_python_summary(
+            source
+                .get("pythonExecutable")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty()),
+            source
+                .get("bundledPythonHome")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty()),
+            source
+                .get("pythonPathValid")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            source
+                .get("pythonPathDetail")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+            runtime_protected,
+        );
 
         ui.grid(320).gap(12).children(|ui| {
             ui.card().gap(10).children(|ui| {
@@ -1195,6 +1340,13 @@ impl Page {
                         .placeholder("https://ark.cn-beijing.volces.com/api/v3")
                         .max_length(2048);
                 });
+                ui.text(format!("运行目录：{runtime_root}"))
+                    .text_sm()
+                    .mono()
+                    .muted();
+                ui.text(format!("Python 环境：{python_summary}"))
+                    .text_sm()
+                    .muted();
                 ui.text(format!("密钥文件：{secret_path}"))
                     .text_sm()
                     .mono()
@@ -1438,6 +1590,141 @@ impl Page {
     }
 }
 
+struct RuntimeBannerInput<'a> {
+    has_snapshot: bool,
+    busy: bool,
+    runtime_installed: bool,
+    secret_configured: bool,
+    all_online: bool,
+    any_online: bool,
+    restart_exhausted: bool,
+    security_safe: bool,
+    security_checked: bool,
+    has_checked_once: bool,
+    security_detail: &'a str,
+    python_path_detail: &'a str,
+}
+
+struct RuntimeBanner<'a> {
+    status_text: &'static str,
+    status_tone: Tone,
+    status_detail: &'a str,
+}
+
+fn can_one_click_start(
+    runtime_installed: bool,
+    any_online: bool,
+    busy: bool,
+    task_running: bool,
+) -> bool {
+    runtime_installed && !any_online && !busy && !task_running
+}
+
+fn compute_runtime_banner<'a>(input: RuntimeBannerInput<'a>) -> RuntimeBanner<'a> {
+    if !input.has_snapshot {
+        return RuntimeBanner {
+            status_text: if input.busy { "读取中" } else { "等待查询" },
+            status_tone: Tone::Neutral,
+            status_detail: "正在读取本地设置与运行环境。",
+        };
+    }
+    if input.has_checked_once && !input.security_safe {
+        return RuntimeBanner {
+            status_text: "端口待重试",
+            status_tone: Tone::Warning,
+            status_detail: input.security_detail,
+        };
+    }
+    if !input.runtime_installed {
+        return RuntimeBanner {
+            status_text: "待准备环境",
+            status_tone: Tone::Warning,
+            status_detail: if !input.python_path_detail.is_empty() {
+                input.python_path_detail
+            } else {
+                "随附运行组件尚未就绪，可点击“重新检查”重试，并在下方查看本地目录与设置。"
+            },
+        };
+    }
+    if input.all_online && input.secret_configured {
+        return RuntimeBanner {
+            status_text: "可以执行任务",
+            status_tone: Tone::Success,
+            status_detail: "Planner、Tool Server 与 MCP Server 均已连接。",
+        };
+    }
+    if input.all_online {
+        return RuntimeBanner {
+            status_text: "等待填写密钥",
+            status_tone: Tone::Warning,
+            status_detail: "本地服务已连接，请在“连接与密钥”中填写 ARK_API_KEY。",
+        };
+    }
+    if input.restart_exhausted {
+        return RuntimeBanner {
+            status_text: "需要手动重试",
+            status_tone: Tone::Danger,
+            status_detail: "自动恢复已停止，可点击“重试启动”手动恢复。",
+        };
+    }
+    if input.any_online {
+        return RuntimeBanner {
+            status_text: "部分服务未连接",
+            status_tone: Tone::Warning,
+            status_detail: "当前仅部分本地服务在线，可点击“重新启动”恢复。",
+        };
+    }
+    if !input.has_checked_once && !input.security_checked {
+        return RuntimeBanner {
+            status_text: "可一键启动",
+            status_tone: Tone::Accent,
+            status_detail: "已识别随附本地运行环境，点击“启动本地服务”即可完成检查并启动（无需管理员权限）。",
+        };
+    }
+    RuntimeBanner {
+        status_text: "服务已停止",
+        status_tone: Tone::Neutral,
+        status_detail: "点击“启动本地服务”即可在本地启动（无需管理员权限）。",
+    }
+}
+
+fn runtime_source_label(source: &str) -> &'static str {
+    match source {
+        "bundled" => "随附目录（自动识别）",
+        "data-root" => "用户数据目录",
+        "env" => "环境变量指定",
+        "custom" => "自定义目录",
+        _ => "默认目录",
+    }
+}
+
+fn format_python_summary(
+    python_executable: Option<&str>,
+    bundled_python_home: Option<&str>,
+    python_path_valid: bool,
+    python_path_detail: &str,
+    runtime_protected: bool,
+) -> String {
+    let target = python_executable.or(bundled_python_home);
+    let mut text = if let Some(path) = target {
+        if python_path_valid {
+            path.to_string()
+        } else if !python_path_detail.is_empty() {
+            format!("{path}（{python_path_detail}）")
+        } else {
+            format!("{path}（待校验）")
+        }
+    } else if !python_path_detail.is_empty() {
+        python_path_detail.to_string()
+    } else {
+        "待识别随附 Runtimes/Python312".to_string()
+    };
+    if runtime_protected && python_path_valid {
+        text.push_str("（只读保护，不修改安装目录）");
+    }
+    text
+}
+
 fn metric_tile(ui: &mut Ui<'_>, label: &str, value: String) {
     ui.card().gap(4).children(|ui| {
         ui.text(label).text_sm().muted();
@@ -1613,5 +1900,54 @@ mod tests {
         assert!(!page.notification_published);
         assert_eq!(page.notification_event_id, "doubao-agent-notification-test-1");
         assert_eq!(page.notification_result, "待宿主发布测试通知");
+    }
+
+    #[test]
+    fn initial_local_snapshot_allows_one_click_start_without_dead_end_copy() {
+        let banner = compute_runtime_banner(RuntimeBannerInput {
+            has_snapshot: true,
+            busy: false,
+            runtime_installed: true,
+            secret_configured: false,
+            all_online: false,
+            any_online: false,
+            restart_exhausted: false,
+            security_safe: false,
+            security_checked: false,
+            has_checked_once: false,
+            security_detail: "尚未读取本机服务端口状态。",
+            python_path_detail: "已启用随附 Runtimes/Python312（未写入安装目录）。",
+        });
+        assert_eq!(banner.status_text, "可一键启动");
+        assert!(!banner.status_text.contains("未安装"));
+        assert!(!banner.status_detail.contains("缺少"));
+        assert!(can_one_click_start(true, false, false, false));
+
+        let unready = compute_runtime_banner(RuntimeBannerInput {
+            has_snapshot: true,
+            busy: false,
+            runtime_installed: false,
+            secret_configured: false,
+            all_online: false,
+            any_online: false,
+            restart_exhausted: false,
+            security_safe: false,
+            security_checked: false,
+            has_checked_once: false,
+            security_detail: "尚未读取本机服务端口状态。",
+            python_path_detail: "Python 目录中尚未包含可验证的解释器文件。",
+        });
+        assert_eq!(unready.status_text, "待准备环境");
+        assert!(!unready.status_text.contains("未安装"));
+        assert!(!unready.status_detail.contains("missing"));
+        assert!(!can_one_click_start(false, false, false, false));
+        assert!(format_python_summary(
+            Some(r"C:\Programs\MyPowerTools\Runtimes\Python312\python.exe"),
+            Some(r"C:\Programs\MyPowerTools\Runtimes\Python312"),
+            true,
+            "ok",
+            true,
+        )
+        .contains("只读保护"));
     }
 }

@@ -25,10 +25,13 @@ pub const WINDOWS_RUST_EXECUTABLES: &[&str] = &[
     "mpt-transfer-mcp.exe",
     "mpt-web.exe",
     "mpt-updater.exe",
+    "mpt-maintenance.exe",
+    "mpt-capture.exe",
 ];
 
 /// Optional Windows executables staged only when present in the build output.
-pub const WINDOWS_OPTIONAL_RUST_EXECUTABLES: &[&str] = &["mpt-capture.exe"];
+/// Empty now that all ten canonical Windows executables are required.
+pub const WINDOWS_OPTIONAL_RUST_EXECUTABLES: &[&str] = &[];
 
 /// Pointer file written at `install_root` for Rust-only version-pinned dev layouts.
 pub const ACTIVE_VERSION_POINTER_FILE: &str = "active-version.json";
@@ -321,8 +324,8 @@ mod tests {
     }
 
     #[test]
-    fn windows_rust_layout_contains_all_eight_executables() {
-        assert_eq!(WINDOWS_RUST_EXECUTABLES.len(), 8);
+    fn windows_rust_layout_contains_all_ten_executables() {
+        assert_eq!(WINDOWS_RUST_EXECUTABLES.len(), 10);
         for name in [
             "MyPowerTools.exe",
             "mpt-core.exe",
@@ -332,10 +335,219 @@ mod tests {
             "mpt-transfer-mcp.exe",
             "mpt-web.exe",
             "mpt-updater.exe",
+            "mpt-maintenance.exe",
+            "mpt-capture.exe",
         ] {
             assert!(WINDOWS_RUST_EXECUTABLES.contains(&name));
         }
-        assert_eq!(WINDOWS_OPTIONAL_RUST_EXECUTABLES, &["mpt-capture.exe"]);
+        assert!(WINDOWS_OPTIONAL_RUST_EXECUTABLES.is_empty());
+    }
+
+    #[test]
+    fn required_windows_payload_has_maintenance_and_capture() {
+        use std::collections::BTreeSet;
+
+        use crate::engine::{EngineConfig, LocalInstallOptions, OtaEngine, build_health_report};
+        use crate::error::UpdaterError;
+        use crate::transaction::{ExistingInstall, detect_existing_install};
+
+        const PREVIOUS_EIGHT: &[&str] = &[
+            "MyPowerTools.exe",
+            "mpt-core.exe",
+            "mpt.exe",
+            "mpt-broker.exe",
+            "mpt-remap.exe",
+            "mpt-transfer-mcp.exe",
+            "mpt-web.exe",
+            "mpt-updater.exe",
+        ];
+
+        assert_eq!(WINDOWS_RUST_EXECUTABLES.len(), 10);
+        let unique: BTreeSet<&str> = WINDOWS_RUST_EXECUTABLES.iter().copied().collect();
+        assert_eq!(unique.len(), 10);
+        assert!(WINDOWS_RUST_EXECUTABLES.contains(&"mpt-maintenance.exe"));
+        assert!(WINDOWS_RUST_EXECUTABLES.contains(&"mpt-capture.exe"));
+        assert!(WINDOWS_OPTIONAL_RUST_EXECUTABLES.is_empty());
+
+        for marker in WINDOWS_LEGACY_DOTNET_MARKERS {
+            let leaf = marker.rsplit('/').next().unwrap_or(*marker);
+            assert!(
+                !WINDOWS_RUST_EXECUTABLES
+                    .iter()
+                    .any(|exe| exe.eq_ignore_ascii_case(leaf)),
+                "legacy .NET marker '{marker}' must not match native executable '{leaf}'"
+            );
+        }
+
+        let root = tempfile::tempdir().expect("tempdir");
+        let empty_state = root.path().join("empty-state");
+
+        // An earlier eight-file Rust installation is recognized as native Rust, not .NET.
+        let install_root = root.path().join("install");
+        fs::create_dir_all(&install_root).unwrap();
+        for name in PREVIOUS_EIGHT {
+            fs::write(install_root.join(name), b"rust-v1").unwrap();
+        }
+        fs::write(
+            install_root.join("install.manifest.json"),
+            r#"{"version":"1.0.0"}"#,
+        )
+        .unwrap();
+
+        let existing =
+            detect_existing_install(&install_root, &empty_state, WINDOWS_RUST_EXECUTABLES);
+        assert_eq!(
+            existing,
+            ExistingInstall::Rust {
+                version: Some("1.0.0".to_owned()),
+                missing_executables: vec![
+                    "mpt-maintenance.exe".to_owned(),
+                    "mpt-capture.exe".to_owned(),
+                ],
+            }
+        );
+        assert!(!existing.is_legacy_dotnet());
+
+        // Version-pinned eight-file Rust layouts are also recognized as native Rust.
+        let pinned_root = root.path().join("pinned-legacy");
+        let pinned_app = pinned_root.join("app-1.0.0");
+        fs::create_dir_all(&pinned_app).unwrap();
+        for name in PREVIOUS_EIGHT {
+            fs::write(pinned_app.join(name), b"rust-v1").unwrap();
+        }
+        let detected_pinned =
+            detect_existing_install(&pinned_root, &empty_state, WINDOWS_RUST_EXECUTABLES);
+        assert_eq!(
+            detected_pinned,
+            ExistingInstall::Rust {
+                version: Some("1.0.0".to_owned()),
+                missing_executables: vec![
+                    "mpt-maintenance.exe".to_owned(),
+                    "mpt-capture.exe".to_owned(),
+                ],
+            }
+        );
+        assert!(!detected_pinned.is_legacy_dotnet());
+
+        // Native CLI alias alone without legacy host markers is not classified as .NET.
+        let alias_only = root.path().join("alias-only");
+        fs::create_dir_all(&alias_only).unwrap();
+        fs::write(alias_only.join("mpt.exe"), b"native-cli").unwrap();
+        let detected_alias =
+            detect_existing_install(&alias_only, &empty_state, WINDOWS_RUST_EXECUTABLES);
+        assert!(matches!(detected_alias, ExistingInstall::Rust { .. }));
+        assert!(!detected_alias.is_legacy_dotnet());
+
+        // Actual legacy .NET host markers continue to classify as LegacyDotNet.
+        let legacy_dotnet = root.path().join("legacy-dotnet");
+        let legacy_shell = legacy_dotnet.join("Shell");
+        fs::create_dir_all(&legacy_shell).unwrap();
+        fs::write(
+            legacy_shell.join("MyPowerTools.Shell.Avalonia.exe"),
+            b"dotnet-host",
+        )
+        .unwrap();
+        let detected_dotnet =
+            detect_existing_install(&legacy_dotnet, &empty_state, WINDOWS_RUST_EXECUTABLES);
+        assert!(detected_dotnet.is_legacy_dotnet());
+
+        // Nine-file payloads missing either new required executable fail health checks.
+        for missing in ["mpt-maintenance.exe", "mpt-capture.exe"] {
+            let pkg_incomplete = root.path().join(format!("pkg-missing-{missing}"));
+            fs::create_dir_all(&pkg_incomplete).unwrap();
+            for &name in WINDOWS_RUST_EXECUTABLES {
+                if name != missing {
+                    fs::write(pkg_incomplete.join(name), b"rust-v2").unwrap();
+                }
+            }
+            let report =
+                build_health_report(&pkg_incomplete, "1.1.0", WINDOWS_RUST_EXECUTABLES, None)
+                    .expect("health report");
+            assert!(!report.ok);
+            assert_eq!(report.failed_count, 1);
+            assert!(
+                report
+                    .checks
+                    .iter()
+                    .any(|check| check.path == missing && !check.ok)
+            );
+        }
+
+        // Updating from an eight-file native Rust install to a ten-file package succeeds
+        // without flagging legacy .NET migration.
+        let data_root = root.path().join("data");
+        let pkg_full = root.path().join("pkg-1.1.0");
+        fs::create_dir_all(&pkg_full).unwrap();
+        for &name in WINDOWS_RUST_EXECUTABLES {
+            fs::write(pkg_full.join(name), b"rust-v2").unwrap();
+        }
+
+        let mut cfg = EngineConfig::new(install_root.clone(), data_root);
+        cfg.runtime_identifier = WINDOWS_X64.to_owned();
+        let state_root = cfg.state_root.clone();
+        let engine = OtaEngine::offline(cfg);
+
+        let upgrade = engine
+            .install_local_package(
+                &LocalInstallOptions {
+                    package_root: pkg_full,
+                    version: "1.1.0".to_owned(),
+                    channel: "stable".to_owned(),
+                    force: false,
+                    dry_run: false,
+                    keep_backup: false,
+                    create_desktop_shortcut: false,
+                    create_start_menu_shortcut: false,
+                    enable_autostart: false,
+                    explicit_yes: true,
+                    is_interactive: false,
+                },
+                || Ok("y".to_owned()),
+                &mut |_ev| {},
+            )
+            .expect("upgrade from 8-file native install to 10-file payload");
+        assert!(upgrade.success);
+        assert!(!upgrade.fresh_install);
+        assert!(!upgrade.legacy_migrated);
+        assert_eq!(upgrade.version, "1.1.0");
+        let health = upgrade.health.expect("health report");
+        assert!(health.ok);
+        assert_eq!(health.checks.len(), 10);
+
+        let upgraded =
+            detect_existing_install(&install_root, &state_root, WINDOWS_RUST_EXECUTABLES);
+        assert_eq!(
+            upgraded,
+            ExistingInstall::Rust {
+                version: Some("1.1.0".to_owned()),
+                missing_executables: Vec::new(),
+            }
+        );
+
+        // An eight-file payload is rejected as a new target package.
+        let pkg_eight = root.path().join("pkg-1.2.0-eight");
+        fs::create_dir_all(&pkg_eight).unwrap();
+        for name in PREVIOUS_EIGHT {
+            fs::write(pkg_eight.join(name), b"rust-v3").unwrap();
+        }
+        let rejected = engine.install_local_package(
+            &LocalInstallOptions {
+                package_root: pkg_eight,
+                version: "1.2.0".to_owned(),
+                channel: "stable".to_owned(),
+                force: false,
+                dry_run: false,
+                keep_backup: false,
+                create_desktop_shortcut: false,
+                create_start_menu_shortcut: false,
+                enable_autostart: false,
+                explicit_yes: true,
+                is_interactive: false,
+            },
+            || Ok("y".to_owned()),
+            &mut |_ev| {},
+        );
+        assert!(matches!(rejected, Err(UpdaterError::HealthCheckFailed(_))));
     }
 
     #[test]

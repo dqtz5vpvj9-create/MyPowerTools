@@ -765,17 +765,29 @@ impl ElevatedFileHandleDiagnosticClient {
             .and_then(Value::as_i64)
             .unwrap_or(0) as i32;
 
-        if total == 0
-            || !(1..=MAX_SAMPLES as i32).contains(&requested)
-            || (!requires_kernel_driver && attempted != requested)
-            || (requires_kernel_driver && attempted != 0)
-            || duplicated < 0
-            || duplicated > attempted
-            || resolved < 0
-            || resolved > duplicated
-            || summary.is_empty()
-            || summary.len() > 4096
-        {
+        let protected_inaccessible = !requires_kernel_driver
+            && native_error_code == 5
+            && attempted == 0
+            && duplicated == 0
+            && resolved == 0;
+        let counts_valid = if protected_inaccessible {
+            (0..=MAX_SAMPLES as i32).contains(&requested) && (total > 0 || requested == 0)
+        } else if requires_kernel_driver {
+            total > 0
+                && (1..=MAX_SAMPLES as i32).contains(&requested)
+                && attempted == 0
+                && duplicated == 0
+                && resolved == 0
+        } else {
+            total > 0
+                && (1..=MAX_SAMPLES as i32).contains(&requested)
+                && attempted == requested
+                && duplicated >= 0
+                && duplicated <= attempted
+                && resolved >= 0
+                && resolved <= duplicated
+        };
+        if !counts_valid || summary.is_empty() || summary.len() > 4096 {
             return Err("Diagnostic result counts are inconsistent.".to_owned());
         }
 
@@ -884,7 +896,7 @@ impl ElevatedFileHandleDiagnosticClient {
                 attempted_samples: attempted,
                 duplicated_samples: duplicated,
                 resolved_path_samples: resolved,
-                requires_administrator: false,
+                requires_administrator: protected_inaccessible,
                 requires_kernel_driver,
                 native_error_code,
                 summary,
@@ -898,7 +910,8 @@ impl ElevatedFileHandleDiagnosticClient {
         })
     }
 
-    /// Runs the elevated diagnostic end-to-end via UAC (`runas`).
+    /// Runs the file-handle diagnostic end-to-end with the current process token using the
+    /// prevalidated fixed Rust broker GUI executable.
     #[cfg(windows)]
     pub fn run_elevated(
         file_type_index: u16,
@@ -913,8 +926,17 @@ impl ElevatedFileHandleDiagnosticClient {
         }
         let broker_path = resolve_broker_executable()?;
         is_trusted_broker(&broker_path)?;
+        let name_ok = broker_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case(crate::protected::RUST_BROKER_FILE_NAME));
+        if !name_ok {
+            return Err(
+                "Broker binary must be the fixed Rust mpt-broker.exe executable.".to_owned(),
+            );
+        }
         if !is_gui_pe_executable(&broker_path)? {
-            return Err("Elevated broker binary is not a Windows GUI executable.".to_owned());
+            return Err("Broker binary is not a Windows GUI executable.".to_owned());
         }
         let broker_hash = sha256_file(&broker_path)
             .map_err(|e| format!("Failed to hash broker executable: {e}"))?;
@@ -975,9 +997,7 @@ impl ElevatedFileHandleDiagnosticClient {
         );
         let outcome = match exit_res {
             Ok(0) => Self::validate_and_read_result(&res_path, &token, &digest),
-            Ok(code) => Err(format!(
-                "Elevated broker rejected diagnostic (exit code {code})."
-            )),
+            Ok(code) => Err(format!("Broker rejected diagnostic (exit code {code}).")),
             Err(err) => Err(err),
         };
         try_delete_file(&req_path);

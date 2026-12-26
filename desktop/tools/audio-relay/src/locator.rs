@@ -1,7 +1,21 @@
 //! Installation discovery helpers ported from `AudioRelayInstallationLocator.cs`.
 
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
+
+/// Trusted Windows directories searched for AudioRelay installations.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WindowsSearchRoots {
+    /// Directory containing the host executable, used for the trusted sibling
+    /// `Runtimes/AudioRelay/AudioRelay.exe` and sibling portable layouts.
+    pub exe_dir: Option<PathBuf>,
+    pub program_files: Option<PathBuf>,
+    pub program_files_x86: Option<PathBuf>,
+    pub local_app_data: Option<PathBuf>,
+    pub app_data: Option<PathBuf>,
+    pub user_profile: Option<PathBuf>,
+    pub scoop_dir: Option<PathBuf>,
+}
 
 /// Product uninstall registration entry on Windows.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -160,6 +174,234 @@ fn decode_basic_xml_entities(value: &str) -> String {
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
         .replace("&apos;", "'")
+}
+
+/// Returns candidate paths for the parent-provided trusted sibling runtime
+/// `<base_dir>/Runtimes/AudioRelay/AudioRelay.exe`.
+pub fn trusted_sibling_paths(base_dir: &Path) -> Vec<String> {
+    if !is_usable_root(base_dir) {
+        return Vec::new();
+    }
+    vec![
+        base_dir
+            .join("Runtimes")
+            .join("AudioRelay")
+            .join("AudioRelay.exe")
+            .to_string_lossy()
+            .into_owned(),
+    ]
+}
+
+/// Builds Windows candidate executable paths in discovery order:
+/// trusted sibling runtime, per-user, portable, and standard installs.
+pub fn windows_known_paths(roots: &WindowsSearchRoots) -> Vec<String> {
+    let mut out = Vec::new();
+
+    if let Some(exe_dir) = roots.exe_dir.as_deref() {
+        out.extend(trusted_sibling_paths(exe_dir));
+    }
+    for base in [roots.local_app_data.as_deref(), roots.app_data.as_deref()]
+        .into_iter()
+        .flatten()
+        .filter(|dir| is_usable_root(dir))
+    {
+        push_windows_exe(&mut out, base.join("Programs").join("AudioRelay"));
+        push_windows_exe(&mut out, base.join("AudioRelay"));
+    }
+    if let Some(exe_dir) = roots.exe_dir.as_deref().filter(|dir| is_usable_root(dir)) {
+        push_windows_exe(&mut out, exe_dir.join("AudioRelay"));
+    }
+    if let Some(scoop_dir) = roots.scoop_dir.as_deref().filter(|dir| is_usable_root(dir)) {
+        push_windows_exe(&mut out, scoop_dir.join("apps").join("audiorelay").join("current"));
+    }
+    if let Some(user_profile) = roots
+        .user_profile
+        .as_deref()
+        .filter(|dir| is_usable_root(dir))
+    {
+        push_windows_exe(
+            &mut out,
+            user_profile
+                .join("scoop")
+                .join("apps")
+                .join("audiorelay")
+                .join("current"),
+        );
+        push_windows_exe(&mut out, user_profile.join("PortableApps").join("AudioRelay"));
+    }
+    for base in [
+        roots.program_files.as_deref(),
+        roots.program_files_x86.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|dir| is_usable_root(dir))
+    {
+        push_windows_exe(&mut out, base.join("AudioRelay"));
+        push_windows_exe(&mut out, base.join("Programs").join("AudioRelay"));
+    }
+
+    dedup_preserve_order(out)
+}
+
+/// Classifies how an AudioRelay executable path was discovered for user-facing copy.
+pub fn classify_install_source(executable_path: &str, roots: &WindowsSearchRoots) -> &'static str {
+    let target = normalize_for_compare(executable_path);
+
+    if let Some(exe_dir) = roots.exe_dir.as_deref()
+        && trusted_sibling_paths(exe_dir)
+            .into_iter()
+            .any(|candidate| normalize_for_compare(&candidate) == target)
+    {
+        return "bundled-runtime";
+    }
+
+    for base in [roots.local_app_data.as_deref(), roots.app_data.as_deref()]
+        .into_iter()
+        .flatten()
+        .filter(|dir| is_usable_root(dir))
+    {
+        let mut candidates = Vec::new();
+        push_windows_exe(&mut candidates, base.join("Programs").join("AudioRelay"));
+        push_windows_exe(&mut candidates, base.join("AudioRelay"));
+        if candidates
+            .into_iter()
+            .any(|candidate| normalize_for_compare(&candidate) == target)
+        {
+            return "per-user";
+        }
+    }
+
+    let mut portable = Vec::new();
+    if let Some(exe_dir) = roots.exe_dir.as_deref().filter(|dir| is_usable_root(dir)) {
+        push_windows_exe(&mut portable, exe_dir.join("AudioRelay"));
+    }
+    if let Some(scoop_dir) = roots.scoop_dir.as_deref().filter(|dir| is_usable_root(dir)) {
+        push_windows_exe(
+            &mut portable,
+            scoop_dir.join("apps").join("audiorelay").join("current"),
+        );
+    }
+    if let Some(user_profile) = roots
+        .user_profile
+        .as_deref()
+        .filter(|dir| is_usable_root(dir))
+    {
+        push_windows_exe(
+            &mut portable,
+            user_profile
+                .join("scoop")
+                .join("apps")
+                .join("audiorelay")
+                .join("current"),
+        );
+        push_windows_exe(
+            &mut portable,
+            user_profile.join("PortableApps").join("AudioRelay"),
+        );
+    }
+    if portable
+        .into_iter()
+        .any(|candidate| normalize_for_compare(&candidate) == target)
+    {
+        return "portable";
+    }
+
+    for base in [
+        roots.program_files.as_deref(),
+        roots.program_files_x86.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|dir| is_usable_root(dir))
+    {
+        let mut candidates = Vec::new();
+        push_windows_exe(&mut candidates, base.join("AudioRelay"));
+        push_windows_exe(&mut candidates, base.join("Programs").join("AudioRelay"));
+        if candidates
+            .into_iter()
+            .any(|candidate| normalize_for_compare(&candidate) == target)
+        {
+            return "standard";
+        }
+    }
+
+    "registered"
+}
+
+/// Returns `true` when `path` is a local absolute Windows executable path
+/// targeting `AudioRelay.exe` without traversal segments, quotes, or UNC hosts.
+pub fn is_safe_windows_audiorelay_exe(path: &str) -> bool {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c == '"') {
+        return false;
+    }
+
+    // Reject raw UNC paths (`\\server\...`) and extended UNC prefixes (`\\?\UNC\...`).
+    let without_verbatim = if let Some(rest) = trimmed.strip_prefix(r"\\?\") {
+        let prefix = rest.as_bytes();
+        if prefix.len() >= 4 && prefix[..4].eq_ignore_ascii_case(br"UNC\") {
+            return false;
+        }
+        rest
+    } else {
+        trimmed
+    };
+
+    let bytes = without_verbatim.as_bytes();
+    if bytes.len() < 4
+        || !bytes[0].is_ascii_alphabetic()
+        || bytes[1] != b':'
+        || (bytes[2] != b'\\' && bytes[2] != b'/')
+    {
+        return false;
+    }
+
+    let remainder = &without_verbatim[3..];
+    if remainder.ends_with(['\\', '/']) || remainder.contains(':') {
+        return false;
+    }
+
+    let segments: Vec<&str> = remainder
+        .split(['\\', '/'])
+        .filter(|seg| !seg.is_empty())
+        .collect();
+    if segments.is_empty() || segments.iter().any(|&seg| seg == ".." || seg == ".") {
+        return false;
+    }
+
+    segments
+        .last()
+        .is_some_and(|name| name.eq_ignore_ascii_case("audiorelay.exe"))
+}
+
+fn is_usable_root(dir: &Path) -> bool {
+    !dir.as_os_str().is_empty()
+        && dir.is_absolute()
+        && !dir
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+}
+
+fn push_windows_exe(out: &mut Vec<String>, dir: PathBuf) {
+    out.push(dir.join("AudioRelay.exe").to_string_lossy().into_owned());
+}
+
+fn dedup_preserve_order(paths: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::with_capacity(paths.len());
+    let mut out = Vec::with_capacity(paths.len());
+    for path in paths {
+        if seen.insert(path.to_ascii_lowercase()) {
+            out.push(path);
+        }
+    }
+    out
+}
+
+fn normalize_for_compare(path: &str) -> String {
+    let trimmed = path.trim();
+    let without_verbatim = trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed);
+    without_verbatim.replace('/', "\\").to_ascii_lowercase()
 }
 
 fn join_exe_path(location: &str, exe: &str) -> String {

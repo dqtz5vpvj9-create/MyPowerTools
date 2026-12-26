@@ -49,6 +49,10 @@ impl Page {
             .and_then(Value::as_str)
             .unwrap_or("unknown");
         let platform_supported = matches!(platform, "windows" | "macos");
+        let local_settings_supported = status_source
+            .get("localAudioSettingsSupported")
+            .and_then(Value::as_bool)
+            .unwrap_or(platform == "windows");
         let installed = status_source
             .get("installed")
             .and_then(Value::as_bool)
@@ -67,6 +71,15 @@ impl Page {
             .and_then(Value::as_str)
             .filter(|v| !v.is_empty())
             .unwrap_or("—");
+        let install_source_label = match status_source.get("installSource").and_then(Value::as_str)
+        {
+            Some("bundled-runtime") => "内置便携组件",
+            Some("per-user") => "当前用户目录",
+            Some("portable") => "便携目录",
+            Some("standard") => "标准安装目录",
+            Some("registered") => "已注册安装",
+            _ => "自动识别",
+        };
         let process_ids: Vec<String> = status_source
             .get("processIds")
             .and_then(Value::as_array)
@@ -91,7 +104,7 @@ impl Page {
             (
                 if busy { "检测中" } else { "等待查询" },
                 Tone::Neutral,
-                "尚未读取本机 AudioRelay 状态。",
+                "正在读取本机音频与可选组件状态。",
             )
         } else if !platform_supported {
             (
@@ -99,19 +112,29 @@ impl Page {
                 Tone::Warning,
                 "AudioRelay 桌面管理当前仅支持 Windows 和 macOS。",
             )
+        } else if !installed && local_settings_supported {
+            (
+                "本机音频可用",
+                Tone::Success,
+                "可直接打开 Windows 声音输出或蓝牙配对设置，无需管理员权限。需要电脑与手机互传声音时，再按需启用可选的 AudioRelay。",
+            )
         } else if !installed {
             (
-                "未安装",
-                Tone::Warning,
-                "未检测到 AudioRelay 桌面端，请先从官网下载安装。",
+                "按需启用",
+                Tone::Neutral,
+                "AudioRelay 为可选第三方应用；准备就绪后点击“刷新状态”即可自动识别并启动。",
             )
         } else if running {
-            ("正在运行", Tone::Success, "AudioRelay 桌面端正在运行。")
+            (
+                "正在运行",
+                Tone::Success,
+                "AudioRelay 正在运行，可在其界面选择音频源与接收设备。",
+            )
         } else {
             (
-                "未运行",
+                "已就绪",
                 Tone::Neutral,
-                "AudioRelay 已安装，当前未运行。",
+                "已自动识别本机 AudioRelay，点击“启动 AudioRelay”前会重新检测。",
             )
         };
 
@@ -158,20 +181,6 @@ impl Page {
                                 }
                                 if has_status
                                     && platform_supported
-                                    && !installed
-                                    && ui
-                                        .button("下载 AudioRelay")
-                                        .primary()
-                                        .disabled(busy)
-                                        .clicked()
-                                {
-                                    emitted = Some((
-                                        "audio-relay.open-downloads".to_string(),
-                                        json!({}),
-                                    ));
-                                }
-                                if has_status
-                                    && platform_supported
                                     && installed
                                     && ui
                                         .button("启动 AudioRelay")
@@ -181,55 +190,139 @@ impl Page {
                                 {
                                     emitted =
                                         Some(("audio-relay.launch".to_string(), json!({})));
+                                } else if has_status && !installed && local_settings_supported {
+                                    if ui
+                                        .button("打开声音输出设置")
+                                        .primary()
+                                        .disabled(busy)
+                                        .clicked()
+                                    {
+                                        emitted = Some((
+                                            "audio-relay.open-sound-settings".to_string(),
+                                            json!({}),
+                                        ));
+                                    }
+                                    if ui
+                                        .button("打开蓝牙配对设置")
+                                        .outline()
+                                        .disabled(busy)
+                                        .clicked()
+                                    {
+                                        emitted = Some((
+                                            "audio-relay.open-bluetooth-settings".to_string(),
+                                            json!({}),
+                                        ));
+                                    }
                                 }
                             });
                         });
                 });
 
                 if let Some(err) = error {
-                    ui.alert(err).danger().title("操作失败");
+                    ui.alert(err).danger().title("操作未完成");
                 } else if launched {
                     ui.alert("已启动 AudioRelay。请在 AudioRelay 中选择音频源和接收设备。")
                         .success();
                 } else if let Some(url) = opened_url {
-                    ui.alert(format!("已在默认浏览器打开：{url}")).success();
+                    let message = if url == crate::WINDOWS_SOUND_SETTINGS_URI {
+                        "已打开 Windows 声音输出设置，可直接切换扬声器、耳机或录音设备。"
+                            .to_string()
+                    } else if url == crate::WINDOWS_BLUETOOTH_SETTINGS_URI {
+                        "已打开 Windows 蓝牙配对设置，可添加或连接蓝牙音频设备。".to_string()
+                    } else {
+                        format!("已在默认浏览器打开：{url}")
+                    };
+                    ui.alert(message).success();
                 }
 
                 // Compact 2-column content cards.
                 ui.grid(260).gap(12).children(|ui| {
                     ui.card().gap(10).children(|ui| {
-                        ui.text("桌面端状态").font_semibold();
+                        ui.text(if local_settings_supported {
+                            "本机音频与状态"
+                        } else {
+                            "桌面端状态"
+                        })
+                        .font_semibold();
                         ui.description_list().children(|list| {
                             list.item("运行平台").text(platform_label);
-                            list.item("安装版本").text(version);
-                            list.item("运行状态").text(badge_text);
-                            if !process_ids.is_empty() {
-                                list.item("进程 PID")
-                                    .children(|ui| {
+                            if installed {
+                                list.item("识别来源").text(install_source_label);
+                                list.item("应用版本").text(version);
+                                list.item("运行状态").text(badge_text);
+                                if !process_ids.is_empty() {
+                                    list.item("进程 PID").children(|ui| {
                                         ui.text(process_ids.join(", ")).mono().selectable();
                                     });
+                                }
+                                list.item("应用路径").children(|ui| {
+                                    ui.text(executable_path).mono().selectable().w_fill();
+                                });
+                            } else if local_settings_supported {
+                                list.item("日常音频").text("系统自带，立即可用");
+                                list.item("可选应用").text("AudioRelay（按需启用）");
+                                list.item("权限需求").text("无需管理员权限");
+                            } else {
+                                list.item("可选应用").text("AudioRelay（按需启用）");
                             }
-                            list.item("安装路径").children(|ui| {
-                                ui.text(executable_path).mono().selectable().w_fill();
-                            });
                         });
-                        ui.separator();
-                        ui.text(if installed {
-                            "MyPowerTools 只负责检测和启动；音频源、手机连接与延迟参数仍由 AudioRelay 管理。"
-                        } else {
-                            "安装完成后回到这里点击“刷新状态”，MyPowerTools 会自动识别官方安装。"
-                        })
-                        .text_sm()
-                        .muted();
+                        if local_settings_supported {
+                            if ui
+                                .button("打开声音输出设置")
+                                .outline()
+                                .w_fill()
+                                .icon_end(IconName::ChevronRight)
+                                .disabled(busy)
+                                .clicked()
+                            {
+                                emitted = Some((
+                                    "audio-relay.open-sound-settings".to_string(),
+                                    json!({}),
+                                ));
+                            }
+                            if ui
+                                .button("打开蓝牙配对设置")
+                                .outline()
+                                .w_fill()
+                                .icon_end(IconName::ChevronRight)
+                                .disabled(busy)
+                                .clicked()
+                            {
+                                emitted = Some((
+                                    "audio-relay.open-bluetooth-settings".to_string(),
+                                    json!({}),
+                                ));
+                            }
+                            ui.text(
+                                "可先在声音输出设置里切换扬声器或耳机，或在蓝牙设置里完成设备配对，普通用户即可直接操作。",
+                            )
+                            .text_sm()
+                            .muted();
+                        }
+                        if installed {
+                            ui.separator();
+                            ui.text(
+                                "MyPowerTools 仅在点击启动时检测并拉起 AudioRelay；音频源、手机连接与延迟参数仍由 AudioRelay 管理。",
+                            )
+                            .text_sm()
+                            .muted();
+                        }
                     });
 
                     ui.card().gap(10).children(|ui| {
-                        ui.text("选择使用方式").font_semibold();
+                        ui.text("可选扩展：AudioRelay").font_semibold();
                         ui.text(
-                            "AudioRelay 的连接与音频设备选择仍在它自己的界面完成。下方入口会打开对应官方向导。",
+                            "AudioRelay 是可选的第三方应用，用于把电脑声音传到手机或把手机用作电脑麦克风。不启用也不影响 Windows 本机声音与蓝牙功能。",
                         )
                         .text_sm()
                         .muted();
+                        if !installed {
+                            ui.text(
+                                "打开或刷新时会自动检测内置组件、当前用户目录、便携目录和标准安装目录；准备就绪后点击“刷新状态”即可启动。",
+                            )
+                            .text_sm()
+                            .muted();
+                        }
                         if ui
                             .button("电脑声音传到手机")
                             .outline()
@@ -257,7 +350,7 @@ impl Page {
                             ));
                         }
                         if ui
-                            .button("打开官网下载页")
+                            .button("查看官网说明与获取方式")
                             .ghost()
                             .w_fill()
                             .disabled(busy)
@@ -269,9 +362,11 @@ impl Page {
                             ));
                         }
                         ui.separator();
-                        ui.text(
-                            "同一局域网即可连接；需要更稳定、低延迟的链路时，可按官方说明使用 USB 网络共享。",
-                        )
+                        ui.text(if local_settings_supported {
+                            "移除方式：可随时在 Windows“设置 → 应用”中卸载（便携版或内置组件删除对应文件夹即可），不会保留后台常驻服务。"
+                        } else {
+                            "移除方式：可随时删除对应应用或文件夹，不会保留后台常驻服务。"
+                        })
                         .text_sm()
                         .muted();
                     });

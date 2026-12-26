@@ -455,17 +455,21 @@ impl Page {
         };
         let exe = if !self.loaded {
             "等待查询状态".to_string()
+        } else if self.executable_path.is_empty() && self.backend_id == "native" && self.installed {
+            "内置截图组件（无需额外安装）".to_string()
         } else if self.executable_path.is_empty() {
-            "尚未找到可执行文件".to_string()
+            "可直接点击上方按钮开始截图".to_string()
         } else {
             self.executable_path.clone()
         };
         let status_label = if !self.loaded {
-            "未检查"
+            "检查中"
         } else if self.installed {
-            "已安装"
+            "已就绪"
+        } else if self.backend_id == "native" {
+            "需授权"
         } else {
-            "未安装"
+            "待准备"
         };
         let status_tone = if !self.loaded {
             Tone::Neutral
@@ -476,6 +480,8 @@ impl Page {
         };
         let run_label = if !self.loaded {
             "检查中"
+        } else if self.backend_id == "native" {
+            "按需启动"
         } else if self.running {
             "运行中"
         } else {
@@ -486,7 +492,9 @@ impl Page {
         } else {
             Tone::Neutral
         };
-        let owner_text = if self.running && self.owned_by_module {
+        let owner_text = if self.backend_id == "native" {
+            "仅在点击截图时启动，不会后台常驻"
+        } else if self.running && self.owned_by_module {
             "进程正在运行（由 MyPowerTools 拉起）"
         } else if self.running {
             "进程正在运行（外部启动，关闭模块不会终止）"
@@ -594,26 +602,46 @@ impl Page {
         emitted: &mut Option<(String, Value)>,
     ) {
         let installing = self.install_state == "installing";
+        let needs_permission = self.backend_id == "native" && !self.installed && !installing;
         ui.card().p(14).gap(8).children(|ui| {
             ui.text(if installing {
                 "正在安装 Snow Shot"
+            } else if needs_permission {
+                "开启截图权限"
             } else {
-                "还没有安装截图程序"
+                "开始使用截图"
             })
             .font_semibold();
-            if !self.install_hint.is_empty() {
-                ui.text(&self.install_hint).text_sm().muted();
-            }
+            let hint = if !self.install_hint.is_empty() {
+                self.install_hint.clone()
+            } else if needs_permission {
+                "请在系统设置中允许屏幕录制后重试。".to_string()
+            } else {
+                "可以直接使用全屏截图；如需其他截图程序，可在下方设置中选择或刷新。".to_string()
+            };
+            ui.text(&hint).text_sm().muted();
             ui.row().gap(8).children(|ui| {
-                if self.can_install
-                    && !installing
-                    && ui
-                        .button("下载并安装 Snow Shot")
-                        .primary()
-                        .disabled(busy)
-                        .clicked()
-                {
-                    emit(emitted, "screenshot.install", json!({}));
+                if needs_permission {
+                    if ui.button("检查权限").primary().disabled(busy).clicked() {
+                        emit(emitted, "screenshot.permissions", json!({}));
+                    }
+                } else if !installing {
+                    if ui.button("全屏截图").primary().disabled(busy).clicked() {
+                        emit(
+                            emitted,
+                            "screenshot.capture.native",
+                            json!({ "mode": "fullscreen", "copyToClipboard": true }),
+                        );
+                    }
+                    if self.can_install
+                        && ui
+                            .button("下载并安装 Snow Shot")
+                            .outline()
+                            .disabled(busy)
+                            .clicked()
+                    {
+                        emit(emitted, "screenshot.install", json!({}));
+                    }
                 }
                 if installing && ui.button("取消安装").danger().small().clicked() {
                     emit(emitted, "screenshot.install.cancel", json!({}));
@@ -635,7 +663,7 @@ impl Page {
         emitted: &mut Option<(String, Value)>,
     ) {
         const BACKEND_OPTIONS: [(usize, &str); 3] = [
-            (0, "Snow Shot / Flameshot（平台默认）"),
+            (0, "自动（默认使用内置截图）"),
             (1, "快咔"),
             (2, "内置原生截图（区域 / 窗口 / 全屏 / 标注）"),
         ];
@@ -647,7 +675,7 @@ impl Page {
                     emit(emitted, "screenshot.settings.get", json!({}));
                 }
             });
-            ui.text("路径留空时自动查找；便携版可填写可执行文件绝对路径，macOS 可选择 .app。")
+            ui.text("路径留空时自动查找；未找到外部程序时自动改用内置截图，无需额外安装。")
                 .text_sm()
                 .muted();
             ui.separator();

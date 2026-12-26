@@ -21,7 +21,8 @@ if (-not $IsWindows -or $session -eq 0 -or
     $SyncedSource.Commit -notmatch '^[a-f0-9]{40}$') {
     throw 'Start via scripts/Start-MyPowerTools-Dev.ps1 -Rust only.'
 }
-function Assert-LocalEntry([string]$Path) {
+function Assert-LocalEntry {
+    param([string]$Path)
     $item = Get-Item -LiteralPath $Path -Force
     if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Linked path: $Path" }
     if ($item.FullName -ne [IO.Path]::GetFullPath($Path)) { throw 'Unexpected resolved installation path' }
@@ -53,7 +54,8 @@ function Move-InstallTree([string]$Source, [string]$Destination) {
     Assert-LocalEntry $Destination
     $movedItems = [Collections.Generic.List[string]]::new()
     $items = @('MyPowerTools.exe','mpt.exe','mpt-core.exe','mpt-transfer-mcp.exe','mpt-remap.exe',
-        'mpt-web.exe','mpt-updater.exe','mpt-broker.exe','mpt-capture.exe','Cli','TransferMcpCLI',
+        'mpt-web.exe','mpt-updater.exe','mpt-broker.exe','mpt-capture.exe','mpt-maintenance.exe',
+        'mpt-maintenance.pkg','Cli','TransferMcpCLI',
         'TransferMcp\Server','build-provenance.json','dev-update.manifest.json')
     # Shared interpreter assets belong to the installation, not a particular
     # build. Keep their absolute paths stable, including during rollback.
@@ -98,6 +100,72 @@ function Get-OwnedProcess([string]$Base) {
         $_.SessionId -eq $session -and $_.Path -and $_.Path.StartsWith($Base+'\',[StringComparison]::OrdinalIgnoreCase)
     }
 }
+function Invoke-MaintenanceCheck([string]$Base, [string]$Mode) {
+    Assert-InstallPath $Base
+    if ($Mode -notin '--ensure','--status','--update') { throw 'Invalid maintenance request' }
+    $psi = [Diagnostics.ProcessStartInfo]::new()
+    $psi.FileName = Join-Path $Base 'mpt-maintenance.exe'
+    Assert-LocalEntry $psi.FileName
+    $psi.WorkingDirectory = $Base
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.StandardOutputEncoding = $psi.StandardErrorEncoding = [Text.Encoding]::UTF8
+    $psi.ArgumentList.Add($Mode)
+    $check = [Diagnostics.Process]::Start($psi)
+    try {
+        $out = $check.StandardOutput.ReadToEndAsync()
+        $err = $check.StandardError.ReadToEndAsync()
+        $check.WaitForExit()
+        if ($check.ExitCode -ne 0) {
+            throw "Windows maintenance failed $($check.ExitCode) $($err.GetAwaiter().GetResult())"
+        }
+        if ($Mode -eq '--status') {
+            $record = $out.GetAwaiter().GetResult() | ConvertFrom-Json
+            if (!$record.enrolled -or $record.sequence -lt 1) { throw 'Windows maintenance health check failed' }
+            Write-Host "Protected component verified, sequence $($record.sequence)."
+        }
+    } finally { $check.Dispose() }
+}
+function Test-RemapEnabled {
+    $config = Join-Path $data 'state\tools\ime-manager\win-space-shift.json'
+    if (!(Test-Path -LiteralPath $config)) { return $false }
+    Assert-LocalEntry $config
+    $item = Get-Content -Raw -LiteralPath $config | ConvertFrom-Json -AsHashtable
+    return $item['enabled'] -is [bool] -and $item['enabled']
+}
+function Restore-Companions([bool]$Transfer) {
+    $supervised = Test-Path -LiteralPath (Join-Path $live 'mpt-maintenance.exe')
+    $expected = @()
+    if ($Transfer -and (Test-Path -LiteralPath (Join-Path $live 'TransferMcp\http.token'))) {
+        $unit = Join-Path $data 'ServiceManager\units\mpt-transfer-mcp.service.json'
+        if (Test-Path -LiteralPath $unit) {
+            $spec = Get-Content -Raw -LiteralPath $unit | ConvertFrom-Json -AsHashtable
+            if (!$supervised -or !$spec.autostart) {
+                if (!(Get-OwnedProcess $live | Where-Object ProcessName -eq 'mpt-transfer-mcp')) {
+                    $null = Start-Installed 'mpt-transfer-mcp.exe'
+                }
+            }
+            $expected += 'mpt-transfer-mcp'
+        }
+    }
+    if (Test-RemapEnabled) {
+        if (!$supervised -and !(Get-OwnedProcess $live | Where-Object ProcessName -eq 'mpt-remap')) {
+            $null = Start-Installed 'mpt-remap.exe' @('--data-root',$data)
+        }
+        $expected += 'mpt-remap'
+    }
+    if (!$expected.Count) { return }
+    $limit = [DateTime]::UtcNow.AddSeconds(18)
+    do {
+        $running = @(Get-OwnedProcess $live | Select-Object -ExpandProperty ProcessName)
+        $bad = @($expected | Where-Object { $key = $_; @($running | Where-Object {$_ -eq $key}).Count -ne 1 })
+        if (!$bad.Count) { Write-Host "Restored $($expected -join ',')"; return }
+        Start-Sleep -Milliseconds 300
+    } while ([DateTime]::UtcNow -lt $limit)
+    throw "Companion health failed: $($bad -join ',')"
+}
 function Start-Installed([string]$Relative,[string[]]$Arguments=@(),[switch]$Wait) {
     $psi = [Diagnostics.ProcessStartInfo]::new()
     $psi.FileName = Join-Path $live $Relative
@@ -127,18 +195,22 @@ function Stop-Installed([bool]$Native) {
     $names = @($old | Select-Object -ExpandProperty ProcessName)
     if ($Native) {
         foreach ($p in $old) {
-            if ($p.Path -eq (Join-Path $live 'mpt-transfer-mcp.exe') -and !$p.HasExited) {
-                $p.Kill()
-                [void]$p.WaitForExit(5000)
-            }
-        }
-        foreach ($p in $old) {
             if ($p.Path -eq (Join-Path $live 'MyPowerTools.exe')) {
                 [void]$p.CloseMainWindow()
                 [void]$p.WaitForExit(5000)
             }
         }
         if ('mpt-core' -in $names) { Start-Installed 'mpt.exe' @('service','shutdown','--data-root',$data) -Wait }
+        # The current core reaps its own children. Older releases started
+        # the MCP bridge outside the supervisor. Reap only those exact images.
+        foreach ($p in $old) {
+            if (!$p.HasExited -and $p.Path -in @((Join-Path $live 'mpt-transfer-mcp.exe'),(Join-Path $live 'mpt-remap.exe'))) {
+                if (!$p.WaitForExit(3500)) {
+                    $p.Kill()
+                    [void]$p.WaitForExit(5000)
+                }
+            }
+        }
     } else {
         $shell = 'Shell\MyPowerTools.Shell.Avalonia.exe'
         $cli = 'Cli\MyPowerTools.Cli.exe'
@@ -351,6 +423,51 @@ function Set-InitialUnits([string[]]$Active) {
 function Test-IsNative([string]$Directory) {
     return [IO.File]::Exists((Join-Path $Directory 'mpt-core.exe')) -and [IO.File]::Exists((Join-Path $Directory 'mpt.exe'))
 }
+function Test-CurrentRelease {
+    param($Expected)
+    # A repeated install of the same working build should not interrupt an
+    # open window, file transfer or active service. Never trust a receipt
+    # alone. Verify the exact staged program hashes and compatibility paths.
+    $path = Join-Path $live 'dev-update.manifest.json'
+    if (![IO.File]::Exists($path)) { return $false }
+    Assert-LocalEntry $path
+    $actual = Get-Content -Raw -LiteralPath $path | ConvertFrom-Json -AsHashtable
+    if ($actual['sourceCommit'] -cne $Expected.sourceCommit -or
+        $actual['configuration'] -ne 'Release' -or $actual['appSubdir'] -ne '.' -or
+        $actual['dataRoot'] -ne $data -or $actual['runtime'] -ne 'rust-native') { return $false }
+    $spec = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'layout-spec.json') | ConvertFrom-Json
+    $hashes = @{}
+    foreach ($name in $spec.rootExecutables) { $hashes[$name] = $Expected.files[$name] }
+    $hashes['Cli\MyPowerTools.Cli.exe'] = $hashes['mpt.exe']
+    $hashes['TransferMcpCLI\MyPowerTools.Cli.exe'] = $hashes['mpt.exe']
+    $hashes['TransferMcp\Server\MyPowerTools.TransferMcp.exe'] = $hashes['mpt-transfer-mcp.exe']
+    foreach ($name in $hashes.Keys) {
+        if (!$actual['files'] -or $actual.files[$name] -ne $hashes[$name]) { return $false }
+        $file = $live
+        foreach ($component in $name.Split('\')) {
+            $file = Join-Path $file $component
+            if (!(Test-Path -LiteralPath $file)) { return $false }
+            Assert-LocalEntry $file
+        }
+        if (![IO.File]::Exists($file) -or (Get-FileHash -LiteralPath $file).Hash -ne $hashes[$name]) { return $false }
+    }
+    $running = @(Get-OwnedProcess $live)
+    $apps = @('MyPowerTools.exe','mpt-core.exe')
+    if (Test-RemapEnabled) { $apps += 'mpt-remap.exe' }
+    $unit = Join-Path $data 'ServiceManager\units\mpt-transfer-mcp.service.json'
+    if ([IO.File]::Exists($unit) -and [IO.File]::Exists((Join-Path $live 'TransferMcp\http.token'))) {
+        Assert-LocalEntry $unit
+        if ((Get-Content -Raw -LiteralPath $unit | ConvertFrom-Json -AsHashtable)['autostart']) {
+            $apps += 'mpt-transfer-mcp.exe'
+        }
+    }
+    foreach ($appName in $apps) {
+        $exe = Join-Path $live $appName
+        if (@($running | Where-Object Path -eq $exe).Count -ne 1) { return $false }
+    }
+    $units = @(Read-NativeUnits)
+    return ($units.Count -gt 0 -and @($units | Where-Object { $_.running -and $_.lastError }).Count -eq 0)
+}
 function Test-RuntimeLayout([string]$Directory) {
     Assert-LocalEntry $Directory
     $required = @('Python312\python.exe','Doubao\.venv\Scripts\python.exe',
@@ -424,6 +541,7 @@ try {
     if ($RepairComponents) {
         if (!$native -or !$previous -or $Rollback -or $Staged) { throw 'Expected a live native installation' }
         Restore-SharedRuntime $previous
+        & (Join-Path $PSScriptRoot 'prepare-native-tools.ps1') -AppRoot $live -RepoRoot $SyncedSource.RepositoryRoot
         return
     }
     $ota = Get-LegacyOta
@@ -463,6 +581,20 @@ try {
     if (!$native) {
         Assert-LocalEntry (Join-Path $live 'Cli\MyPowerTools.Cli.exe')
         Assert-LocalEntry (Join-Path $live 'Shell\MyPowerTools.Shell.Avalonia.exe')
+    }
+    Restore-SharedRuntime $previous
+    & (Join-Path $PSScriptRoot 'prepare-native-tools.ps1') -AppRoot $live -RepoRoot $SyncedSource.RepositoryRoot
+    & (Join-Path $PSScriptRoot 'prepare-personal-audio.ps1') -RepoRoot $SyncedSource.RepositoryRoot
+    # Complete enrollment before stopping any user processes. An existing
+    # enrollment takes the query-only branch and can never trigger UAC.
+    $previouslyEnrolled = [IO.File]::Exists((Join-Path $live 'mpt-maintenance.exe')) -or
+        [IO.File]::Exists((Join-Path $env:ProgramFiles 'MyPowerTools\Maintenance\enrolled.json'))
+    if ($previouslyEnrolled) { Invoke-MaintenanceCheck $Staged '--update' }
+    else { Invoke-MaintenanceCheck $Staged '--ensure' }
+    Invoke-MaintenanceCheck $Staged '--status'
+    if ($native -and $previouslyEnrolled -and (Test-CurrentRelease $receipt)) {
+        Write-Host "Release already active. Verified installed files and reused registration without restarting."
+        return
     }
     $key = [guid]::NewGuid().ToString('N')
     $old = Join-Path $parent ('MyPowerTools.previous-' + $key)
@@ -523,9 +655,8 @@ try {
         $installed = $true
         if (!$native) { Set-InitialUnits $active }
         Start-Checked $true $active
-        if ($wasMcp -and (Test-Path -LiteralPath (Join-Path $live 'TransferMcp\http.token'))) {
-            $null = Start-Installed 'mpt-transfer-mcp.exe'
-        }
+        Restore-Companions $wasMcp
+        Invoke-MaintenanceCheck $live '--status'
         if ($run.manager -or $run.runner) { Set-LaunchInfo @{manager=$null;runner=('"'+$live+'\mpt-core.exe"')} }
         foreach ($link in $links) {
             $link.TargetPath = $app
@@ -554,9 +685,7 @@ try {
         Restore-Links $saved
         if ($pausedOta) { $ota.Enabled = $true }
         Start-Checked $native $active
-        if ($native -and $wasMcp -and (Test-Path -LiteralPath (Join-Path $live 'TransferMcp\http.token'))) {
-            $null = Start-Installed 'mpt-transfer-mcp.exe'
-        }
+        if ($native) { Restore-Companions $wasMcp }
         throw $failure
     }
 } finally { $lease.Dispose() }

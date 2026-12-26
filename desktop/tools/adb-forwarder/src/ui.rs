@@ -9,12 +9,14 @@
 //!   requests, USB/device events, and filtered logs.
 
 use std::collections::HashSet;
+use std::time::{Duration, Instant};
 
 use cpui::{Align, IconName, TableColumn, Tone, Ui};
 use serde_json::{Value, json};
 
 const MAX_FORWARD_PORT: u16 = 50_535;
 const INTERNAL_PORT_OFFSET: u16 = 15_000;
+const AUTO_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
 const DEFAULT_REMOTE_HOST: &str = "r743";
 const DEFAULT_REMOTE_ADB_PATH: &str = "/android/aosp/out/soong/host/linux-x86/bin/adb";
 
@@ -75,8 +77,14 @@ pub struct Page {
     include_ssh: bool,
     remote_host: String,
     remote_adb_path: String,
-    show_socket_rules: bool,
     show_workflow_panel: bool,
+    show_pairing_guide: bool,
+    auto_refresh_enabled: bool,
+    last_auto_refresh_at: Option<Instant>,
+    quick_wifi_name: String,
+    quick_wifi_host: String,
+    quick_wifi_port: String,
+    quick_wifi_usb_serial: String,
     new_forward_serial: String,
     new_forward_local: String,
     new_forward_remote: String,
@@ -118,8 +126,14 @@ impl Default for Page {
             include_ssh: false,
             remote_host: DEFAULT_REMOTE_HOST.to_string(),
             remote_adb_path: DEFAULT_REMOTE_ADB_PATH.to_string(),
-            show_socket_rules: false,
             show_workflow_panel: false,
+            show_pairing_guide: false,
+            auto_refresh_enabled: true,
+            last_auto_refresh_at: None,
+            quick_wifi_name: String::new(),
+            quick_wifi_host: String::new(),
+            quick_wifi_port: "5555".to_string(),
+            quick_wifi_usb_serial: String::new(),
             new_forward_serial: String::new(),
             new_forward_local: String::new(),
             new_forward_remote: String::new(),
@@ -178,22 +192,57 @@ impl Page {
             emitted = Some(("state".to_string(), json!({})));
         }
 
+        // Gentle auto-refresh on the main view after a baseline snapshot is loaded.
+        if route == "forward"
+            && self.auto_refresh_enabled
+            && !is_empty_snapshot
+            && !busy
+            && host_error.is_empty()
+            && emitted.is_none()
+        {
+            let now = Instant::now();
+            match self.last_auto_refresh_at {
+                None => self.last_auto_refresh_at = Some(now),
+                Some(prev) if now.duration_since(prev) >= AUTO_REFRESH_INTERVAL => {
+                    self.last_auto_refresh_at = Some(now);
+                    emit_once(&mut emitted, "refresh", json!({}));
+                }
+                _ => {}
+            }
+        }
+
         let parsed = ParsedSnapshot::from_value(snapshot);
         self.sync_drafts_from_snapshot(&parsed);
 
         ui.scroll().w_fill().h_fill().children(|ui| {
             ui.column().w_fill().p(12).gap(10).children(|ui| {
                 if !host_error.is_empty() {
-                    ui.alert(host_error.as_str()).danger().title("操作失败");
+                    if route == "forward" {
+                        ui.alert(friendly_forward_error(&host_error))
+                            .danger()
+                            .title("操作未完成");
+                    } else {
+                        ui.alert(host_error.as_str()).danger().title("操作失败");
+                    }
                 }
                 if !parsed.config_error.is_empty() {
-                    let msg = format!("{}\n{}", parsed.config_error, parsed.config_path);
-                    ui.alert(msg.as_str()).warning().title("设备配置需要处理");
+                    if route == "forward" {
+                        ui.alert("已保存的设备列表暂未读取，可正常使用下方本机转发，或到“设置”页检查。")
+                            .warning();
+                    } else {
+                        let msg = format!("{}\n{}", parsed.config_error, parsed.config_path);
+                        ui.alert(msg.as_str()).warning().title("设备配置需要处理");
+                    }
                 }
                 if !parsed.settings_error.is_empty() {
-                    ui.alert(parsed.settings_error.as_str())
-                        .warning()
-                        .title("设置文件需要处理");
+                    if route == "forward" {
+                        ui.alert("偏好设置暂未读取，可正常使用下方本机转发，或到“设置”页检查。")
+                            .warning();
+                    } else {
+                        ui.alert(parsed.settings_error.as_str())
+                            .warning()
+                            .title("设置文件需要处理");
+                    }
                 }
                 if !self.local_notice.is_empty() {
                     ui.alert(self.local_notice.as_str()).primary();
@@ -313,6 +362,22 @@ impl Page {
                 } else {
                     ConnectionMode::Wired
                 };
+                if self.new_forward_serial.is_empty() {
+                    self.new_forward_serial = first.id.clone();
+                }
+                if self.new_reverse_serial.is_empty() {
+                    self.new_reverse_serial = first.id.clone();
+                }
+            }
+        }
+        if self.quick_wifi_usb_serial.is_empty() {
+            if let Some(usb) = parsed
+                .detected_devices
+                .iter()
+                .find(|d| !d.is_wireless && d.authorized)
+                .or_else(|| parsed.detected_devices.iter().find(|d| !d.is_wireless))
+            {
+                self.quick_wifi_usb_serial = usb.id.clone();
             }
         }
     }
@@ -334,19 +399,24 @@ impl Page {
             let (label, tone) = health_badge(&parsed.health);
             ui.badge(label).tone(tone);
             if parsed.workflow_active {
-                ui.badge("工作流执行中").tone(Tone::Accent);
+                ui.badge("局域网共享运行中").tone(Tone::Accent);
             }
             if busy {
                 ui.spinner().size(14);
-                ui.text("正在处理…").text_sm().muted();
+                ui.text("正在扫描/更新…").text_sm().muted();
             } else if !parsed.summary.is_empty() {
-                ui.text(parsed.summary.as_str()).text_sm().muted();
+                ui.text(friendly_forward_summary(&parsed.summary))
+                    .text_sm()
+                    .muted();
             } else {
-                ui.text("尚未读取服务状态，请点击刷新。").text_sm().muted();
+                ui.text("连接手机后会自动检测，也可点击“扫描设备”。")
+                    .text_sm()
+                    .muted();
             }
             ui.spacer();
+            ui.switch(&mut self.auto_refresh_enabled, "自动刷新（10秒）");
             if parsed.workflow_active
-                && ui.button("取消工作流").small().danger().clicked()
+                && ui.button("取消共享").small().danger().clicked()
             {
                 emit_once(emitted, "adb-forwarder.workflow.cancel", json!({}));
             }
@@ -357,6 +427,7 @@ impl Page {
                 .disabled(busy)
                 .clicked()
             {
+                self.last_auto_refresh_at = Some(Instant::now());
                 emit_once(emitted, "state", json!({}));
             }
             if ui
@@ -368,38 +439,10 @@ impl Page {
                 .disabled(busy)
                 .clicked()
             {
+                self.last_auto_refresh_at = Some(Instant::now());
                 emit_once(emitted, "refresh", json!({}));
             }
         });
-
-        // Permission-required / pending broker approval / broker unavailability callout
-        if parsed.broker_available == Some(false) && !parsed.broker_message.is_empty() {
-            ui.alert(parsed.broker_message.as_str())
-                .warning()
-                .title("管理员 Broker 当前不可用");
-        }
-        if let Some(msg) = &parsed.permission_required_message {
-            let detail = match &parsed.permission_required_token {
-                Some(tok) if tok.len() >= 8 => {
-                    format!(
-                        "{msg}（审批令牌 {}，仅通过 mpt-broker 执行）",
-                        tok.get(..8).unwrap_or(tok)
-                    )
-                }
-                _ => format!("{msg}（仅通过 mpt-broker 执行）"),
-            };
-            ui.alert(detail.as_str())
-                .warning()
-                .title("等待管理员 Broker 审批");
-        } else if !parsed.broker_requests.is_empty() {
-            let active_count = parsed.broker_requests.iter().filter(|r| !r.expired).count();
-            if active_count > 0 {
-                let text = format!(
-                    "当前有 {active_count} 条待审批 PortProxy 请求；本工具不会直接提权执行系统命令。"
-                );
-                ui.alert(text.as_str()).primary().title("存在待处理审批请求");
-            }
-        }
 
         // Primary 2-column overview: Wired Forward Devices | Wi-Fi ADB Devices
         ui.grid_cols(2).gap(10).children(|ui| {
@@ -410,7 +453,7 @@ impl Page {
                 });
                 if parsed.forward_devices.is_empty() {
                     ui.row().w_fill().py(14).justify_center().children(|ui| {
-                        ui.text("暂无已配置的有线转发设备").text_sm().muted();
+                        ui.text("暂无已保存的有线设备").text_sm().muted();
                     });
                 } else {
                     let cols = [
@@ -468,7 +511,7 @@ impl Page {
                 });
                 if parsed.wifi_devices.is_empty() {
                     ui.row().w_fill().py(14).justify_center().children(|ui| {
-                        ui.text("暂无已配置的 Wi-Fi ADB 设备").text_sm().muted();
+                        ui.text("暂无已保存的 Wi-Fi 设备").text_sm().muted();
                     });
                 } else {
                     let cols = [
@@ -502,7 +545,16 @@ impl Page {
             });
         });
 
-        // Detected live ADB devices
+        // Detected live ADB devices + direct Wi-Fi add/connect
+        let unauthorized_ids: Vec<&str> = parsed
+            .detected_devices
+            .iter()
+            .filter(|d| d.state.eq_ignore_ascii_case("unauthorized"))
+            .map(|d| d.id.as_str())
+            .collect();
+        let needs_pairing_guide =
+            parsed.detected_devices.is_empty() || !unauthorized_ids.is_empty();
+
         ui.card().p(12).gap(8).children(|ui| {
             ui.row().w_fill().justify_between().items_center().children(|ui| {
                 ui.text("已检测到的 ADB 设备").font_semibold();
@@ -515,13 +567,21 @@ impl Page {
                         .disabled(busy)
                         .clicked()
                     {
+                        self.last_auto_refresh_at = Some(Instant::now());
                         emit_once(emitted, "adb-forwarder.devices.scan", json!({}));
                     }
                 });
             });
+            if !unauthorized_ids.is_empty() {
+                let notice = format!(
+                    "检测到待授权设备 {}：请在手机屏幕上勾选“一律允许”并点击“允许 USB 调试”，完成后会自动更新。",
+                    unauthorized_ids.join("、")
+                );
+                ui.alert(notice.as_str()).warning();
+            }
             if parsed.detected_devices.is_empty() {
                 ui.row().w_fill().py(10).justify_center().children(|ui| {
-                    ui.text("当前未检测到设备。连接 USB 并确认调试授权后点击“扫描设备”。")
+                    ui.text("当前未检测到设备。连接 USB 并按下方指引开启调试后，列表会自动刷新。")
                         .text_sm()
                         .muted();
                 });
@@ -530,7 +590,7 @@ impl Page {
                     TableColumn::new("序列号 / 端点").w(180),
                     TableColumn::new("连接方式").w(70),
                     TableColumn::new("型号").w(130),
-                    TableColumn::new("授权状态").w(82),
+                    TableColumn::new("授权状态").w(92),
                     TableColumn::new("产品").w_fill(),
                     TableColumn::new("操作").w(120),
                 ];
@@ -552,7 +612,9 @@ impl Page {
                             if dev.authorized {
                                 ui.badge("已授权").success();
                             } else if dev.state.eq_ignore_ascii_case("unauthorized") {
-                                ui.badge("待授权").warning();
+                                ui.badge("待手机授权").warning();
+                            } else if dev.state.eq_ignore_ascii_case("offline") {
+                                ui.badge("离线").danger();
                             } else {
                                 ui.badge(dev.state.as_str()).danger();
                             }
@@ -578,179 +640,285 @@ impl Page {
                     };
                     self.new_forward_serial = id.clone();
                     self.new_reverse_serial = id.clone();
-                    self.show_workflow_panel = true;
-                    self.local_notice = format!("已选定设备 {id}，可在下方执行预检或转发。");
+                    if !is_wireless {
+                        self.quick_wifi_usb_serial = id.clone();
+                    }
+                    self.local_notice = format!("已选定设备 {id}，可直接在下方添加本机转发。");
                 }
                 if let Some(id) = add_dev {
                     self.add_device_to_config_draft(&id);
                 }
             }
+
+            ui.separator();
+            ui.text("快捷添加无线设备（自动连接）")
+                .font_semibold()
+                .text_sm();
+            let mut add_quick_wifi = false;
+            ui.flow().w_fill().gap(6).children(|ui| {
+                ui.text_input(&mut self.quick_wifi_name)
+                    .placeholder("名称（可选）")
+                    .small()
+                    .w(110);
+                ui.text_input(&mut self.quick_wifi_host)
+                    .placeholder("手机 IP 或主机名")
+                    .small()
+                    .mono()
+                    .w(150);
+                ui.text_input(&mut self.quick_wifi_port)
+                    .placeholder("5555")
+                    .small()
+                    .mono()
+                    .w(72);
+                ui.text_input(&mut self.quick_wifi_usb_serial)
+                    .placeholder("配对 USB 序列号")
+                    .small()
+                    .mono()
+                    .w(140);
+                let ready = !self.quick_wifi_host.trim().is_empty()
+                    && !self.quick_wifi_usb_serial.trim().is_empty();
+                if ui
+                    .button("添加并连接")
+                    .small()
+                    .icon(IconName::Plus)
+                    .disabled(busy || !ready)
+                    .clicked()
+                {
+                    add_quick_wifi = true;
+                }
+            });
+            if add_quick_wifi {
+                self.quick_add_wifi_device(emitted);
+            }
         });
 
-        // Collapsible ADB forward / reverse manager (non-elevated)
-        let socket_title = format!(
-            "ADB 端口转发 / 反向转发（forward {} · reverse {}）",
-            parsed.forward_rules.len(),
-            parsed.reverse_rules.len()
-        );
-        ui.collapsible(socket_title.as_str())
-            .open(&mut self.show_socket_rules)
-            .children(|ui| {
-                ui.grid_cols(2).gap(10).children(|ui| {
-                    // Forward rules
-                    ui.card().p(10).gap(6).children(|ui| {
-                        ui.row().w_fill().justify_between().items_center().children(|ui| {
-                            ui.text("Forward（主机 → 设备）").font_semibold().text_sm();
-                            if ui.button("刷新").small().outline().disabled(busy).clicked() {
-                                emit_once(emitted, "adb-forwarder.forwards.list", json!({}));
-                            }
-                        });
-                        if parsed.forward_rules.is_empty() {
-                            ui.text("暂无 forward 规则").text_sm().muted();
-                        } else {
-                            let cols = [
-                                TableColumn::new("设备").w(120),
-                                TableColumn::new("本机").w(90),
-                                TableColumn::new("设备端").w(90),
-                                TableColumn::new("操作").w(56),
-                            ];
-                            let h = ((parsed.forward_rules.len() + 1) * 28 + 6).min(150) as f32;
-                            ui.table(&cols, parsed.forward_rules.len())
-                                .row_height(28)
-                                .h(h)
-                                .show(|row, i| {
-                                    let r = &parsed.forward_rules[i];
-                                    row.text(r.serial.as_str()).mono().text_sm().truncate();
-                                    row.text(r.local.as_str()).mono().text_sm();
-                                    row.text(r.remote.as_str()).mono().text_sm();
-                                    row.cell(|ui| {
-                                        if ui.button("移除").small().ghost().disabled(busy).clicked() {
-                                            emit_once(
-                                                emitted,
-                                                "adb-forwarder.forward.remove",
-                                                json!({ "serial": r.serial, "local": r.local }),
-                                            );
-                                        }
-                                    });
-                                });
+        // Always-available device pairing guidance (expanded when no ready device or waiting for phone auth)
+        if needs_pairing_guide {
+            render_pairing_guidance_card(ui);
+        } else {
+            let mut show_pairing_guide = self.show_pairing_guide;
+            ui.collapsible("连接与配对指引")
+                .open(&mut show_pairing_guide)
+                .children(|ui| {
+                    render_pairing_guidance_steps(ui);
+                });
+            self.show_pairing_guide = show_pairing_guide;
+        }
+
+        // Direct local ADB forward / reverse manager (always visible, ordinary current-user actions)
+        ui.card().p(12).gap(8).children(|ui| {
+            ui.row().w_fill().justify_between().items_center().children(|ui| {
+                ui.text(format!(
+                    "本机端口转发 / 反向转发（forward {} · reverse {}）",
+                    parsed.forward_rules.len(),
+                    parsed.reverse_rules.len()
+                ))
+                .font_semibold();
+            });
+            ui.text("直接在当前账户下添加或移除本机端口映射，无需先配置局域网共享。")
+                .text_sm()
+                .muted();
+            ui.grid_cols(2).gap(10).children(|ui| {
+                // Forward rules
+                ui.card().p(10).gap(6).children(|ui| {
+                    ui.row().w_fill().justify_between().items_center().children(|ui| {
+                        ui.text("Forward（电脑 → 手机）").font_semibold().text_sm();
+                        if ui.button("刷新").small().outline().disabled(busy).clicked() {
+                            emit_once(emitted, "adb-forwarder.forwards.list", json!({}));
                         }
-                        ui.flow().w_fill().gap(6).children(|ui| {
-                            ui.text_input(&mut self.new_forward_serial)
-                                .placeholder("序列号（可选）")
-                                .small()
-                                .mono()
-                                .w(110);
-                            ui.text_input(&mut self.new_forward_local)
-                                .placeholder("tcp:15556")
-                                .small()
-                                .mono()
-                                .w(96);
-                            ui.text_input(&mut self.new_forward_remote)
-                                .placeholder("tcp:5555")
-                                .small()
-                                .mono()
-                                .w(96);
-                            if ui
-                                .button("添加")
-                                .small()
-                                .icon(IconName::Plus)
-                                .disabled(busy || self.new_forward_local.trim().is_empty() || self.new_forward_remote.trim().is_empty())
-                                .clicked()
-                            {
+                    });
+                    if parsed.forward_rules.is_empty() {
+                        ui.text("暂无 forward 规则").text_sm().muted();
+                    } else {
+                        let cols = [
+                            TableColumn::new("设备").w(120),
+                            TableColumn::new("本机").w(90),
+                            TableColumn::new("设备端").w(90),
+                            TableColumn::new("操作").w(56),
+                        ];
+                        let h = ((parsed.forward_rules.len() + 1) * 28 + 6).min(150) as f32;
+                        ui.table(&cols, parsed.forward_rules.len())
+                            .row_height(28)
+                            .h(h)
+                            .show(|row, i| {
+                                let r = &parsed.forward_rules[i];
+                                row.text(r.serial.as_str()).mono().text_sm().truncate();
+                                row.text(r.local.as_str()).mono().text_sm();
+                                row.text(r.remote.as_str()).mono().text_sm();
+                                row.cell(|ui| {
+                                    if ui.button("移除").small().ghost().disabled(busy).clicked() {
+                                        emit_once(
+                                            emitted,
+                                            "adb-forwarder.forward.remove",
+                                            json!({ "serial": r.serial, "local": r.local }),
+                                        );
+                                    }
+                                });
+                            });
+                    }
+                    let mut add_fwd = false;
+                    ui.flow().w_fill().gap(6).children(|ui| {
+                        ui.text_input(&mut self.new_forward_serial)
+                            .placeholder("序列号（可选）")
+                            .small()
+                            .mono()
+                            .w(110);
+                        ui.text_input(&mut self.new_forward_local)
+                            .placeholder("本机端口（如 15556）")
+                            .small()
+                            .mono()
+                            .w(126);
+                        ui.text_input(&mut self.new_forward_remote)
+                            .placeholder("手机端口（如 5555）")
+                            .small()
+                            .mono()
+                            .w(120);
+                        if ui
+                            .button("添加转发")
+                            .small()
+                            .primary()
+                            .icon(IconName::Plus)
+                            .disabled(
+                                busy || self.new_forward_local.trim().is_empty()
+                                    || self.new_forward_remote.trim().is_empty(),
+                            )
+                            .clicked()
+                        {
+                            add_fwd = true;
+                        }
+                    });
+                    if add_fwd {
+                        match (
+                            normalize_socket_spec_input(&self.new_forward_local),
+                            normalize_socket_spec_input(&self.new_forward_remote),
+                        ) {
+                            (Ok(local), Ok(remote)) => {
+                                self.local_notice.clear();
                                 emit_once(
                                     emitted,
                                     "adb-forwarder.forward.add",
                                     json!({
                                         "serial": self.new_forward_serial.trim(),
-                                        "local": self.new_forward_local.trim(),
-                                        "remote": self.new_forward_remote.trim(),
+                                        "local": local,
+                                        "remote": remote,
                                     }),
                                 );
                             }
-                        });
-                    });
-
-                    // Reverse rules
-                    ui.card().p(10).gap(6).children(|ui| {
-                        ui.row().w_fill().justify_between().items_center().children(|ui| {
-                            ui.text("Reverse（设备 → 主机）").font_semibold().text_sm();
-                            if ui.button("刷新").small().outline().disabled(busy).clicked() {
-                                emit_once(emitted, "adb-forwarder.reverses.list", json!({}));
+                            (Err(msg), _) | (_, Err(msg)) => {
+                                self.local_notice = msg.to_string();
                             }
-                        });
-                        if parsed.reverse_rules.is_empty() {
-                            ui.text("暂无 reverse 规则").text_sm().muted();
-                        } else {
-                            let cols = [
-                                TableColumn::new("设备").w(120),
-                                TableColumn::new("设备端").w(90),
-                                TableColumn::new("本机").w(90),
-                                TableColumn::new("操作").w(56),
-                            ];
-                            let h = ((parsed.reverse_rules.len() + 1) * 28 + 6).min(150) as f32;
-                            ui.table(&cols, parsed.reverse_rules.len())
-                                .row_height(28)
-                                .h(h)
-                                .show(|row, i| {
-                                    let r = &parsed.reverse_rules[i];
-                                    row.text(r.serial.as_str()).mono().text_sm().truncate();
-                                    row.text(r.local.as_str()).mono().text_sm();
-                                    row.text(r.remote.as_str()).mono().text_sm();
-                                    row.cell(|ui| {
-                                        if ui.button("移除").small().ghost().disabled(busy).clicked() {
-                                            emit_once(
-                                                emitted,
-                                                "adb-forwarder.reverse.remove",
-                                                json!({ "serial": r.serial, "remote": r.local }),
-                                            );
-                                        }
-                                    });
-                                });
                         }
-                        ui.flow().w_fill().gap(6).children(|ui| {
-                            ui.text_input(&mut self.new_reverse_serial)
-                                .placeholder("序列号（可选）")
-                                .small()
-                                .mono()
-                                .w(110);
-                            ui.text_input(&mut self.new_reverse_remote)
-                                .placeholder("tcp:8080")
-                                .small()
-                                .mono()
-                                .w(96);
-                            ui.text_input(&mut self.new_reverse_local)
-                                .placeholder("tcp:8080")
-                                .small()
-                                .mono()
-                                .w(96);
-                            if ui
-                                .button("添加")
-                                .small()
-                                .icon(IconName::Plus)
-                                .disabled(busy || self.new_reverse_remote.trim().is_empty() || self.new_reverse_local.trim().is_empty())
-                                .clicked()
-                            {
+                    }
+                });
+
+                // Reverse rules
+                ui.card().p(10).gap(6).children(|ui| {
+                    ui.row().w_fill().justify_between().items_center().children(|ui| {
+                        ui.text("Reverse（手机 → 电脑）").font_semibold().text_sm();
+                        if ui.button("刷新").small().outline().disabled(busy).clicked() {
+                            emit_once(emitted, "adb-forwarder.reverses.list", json!({}));
+                        }
+                    });
+                    if parsed.reverse_rules.is_empty() {
+                        ui.text("暂无 reverse 规则").text_sm().muted();
+                    } else {
+                        let cols = [
+                            TableColumn::new("设备").w(120),
+                            TableColumn::new("设备端").w(90),
+                            TableColumn::new("本机").w(90),
+                            TableColumn::new("操作").w(56),
+                        ];
+                        let h = ((parsed.reverse_rules.len() + 1) * 28 + 6).min(150) as f32;
+                        ui.table(&cols, parsed.reverse_rules.len())
+                            .row_height(28)
+                            .h(h)
+                            .show(|row, i| {
+                                let r = &parsed.reverse_rules[i];
+                                row.text(r.serial.as_str()).mono().text_sm().truncate();
+                                row.text(r.local.as_str()).mono().text_sm();
+                                row.text(r.remote.as_str()).mono().text_sm();
+                                row.cell(|ui| {
+                                    if ui.button("移除").small().ghost().disabled(busy).clicked() {
+                                        emit_once(
+                                            emitted,
+                                            "adb-forwarder.reverse.remove",
+                                            json!({ "serial": r.serial, "remote": r.local }),
+                                        );
+                                    }
+                                });
+                            });
+                    }
+                    let mut add_rev = false;
+                    ui.flow().w_fill().gap(6).children(|ui| {
+                        ui.text_input(&mut self.new_reverse_serial)
+                            .placeholder("序列号（可选）")
+                            .small()
+                            .mono()
+                            .w(110);
+                        ui.text_input(&mut self.new_reverse_remote)
+                            .placeholder("手机端口（如 8080）")
+                            .small()
+                            .mono()
+                            .w(120);
+                        ui.text_input(&mut self.new_reverse_local)
+                            .placeholder("本机端口（如 8080）")
+                            .small()
+                            .mono()
+                            .w(126);
+                        if ui
+                            .button("添加反向")
+                            .small()
+                            .primary()
+                            .icon(IconName::Plus)
+                            .disabled(
+                                busy || self.new_reverse_remote.trim().is_empty()
+                                    || self.new_reverse_local.trim().is_empty(),
+                            )
+                            .clicked()
+                        {
+                            add_rev = true;
+                        }
+                    });
+                    if add_rev {
+                        match (
+                            normalize_socket_spec_input(&self.new_reverse_remote),
+                            normalize_socket_spec_input(&self.new_reverse_local),
+                        ) {
+                            (Ok(remote), Ok(local)) => {
+                                self.local_notice.clear();
                                 emit_once(
                                     emitted,
                                     "adb-forwarder.reverse.add",
                                     json!({
                                         "serial": self.new_reverse_serial.trim(),
-                                        "remote": self.new_reverse_remote.trim(),
-                                        "local": self.new_reverse_local.trim(),
+                                        "remote": remote,
+                                        "local": local,
                                     }),
                                 );
                             }
-                        });
-                    });
+                            (Err(msg), _) | (_, Err(msg)) => {
+                                self.local_notice = msg.to_string();
+                            }
+                        }
+                    }
                 });
             });
+        });
 
-        // Collapsible bounded forwarding workflow
-        let mut show_workflow_panel=self.show_workflow_panel;
-        ui.collapsible("共享转发工作流（预检 / 启动 / 清理）")
+        // Explicit, distinct higher-risk LAN/remote sharing workflow (collapsed by default)
+        let mut show_workflow_panel = self.show_workflow_panel;
+        ui.collapsible("局域网共享转发（可选高级 · 需单独确认）")
             .open(&mut show_workflow_panel)
             .children(|ui| {
                 ui.card().p(12).gap(8).children(|ui| {
+                    ui.alert("此项会修改系统级局域网共享端口或远程隧道，仅在需要让其他设备访问时才使用。日常本机转发请直接使用上方功能。")
+                        .primary();
+                    if parsed.permission_required_message.is_some()
+                        || parsed.workflow_approval_required
+                    {
+                        ui.alert("局域网共享规则尚未生效，需要单独确认后才会修改系统网络设置；不影响上方本机端口转发。")
+                            .warning();
+                    }
                     ui.flow().w_fill().gap(10).children(|ui| {
                         ui.segmented(&mut self.connection_mode)
                             .small()
@@ -865,7 +1033,7 @@ impl Page {
                         if parsed.workflow_can_retry
                             && ui
                                 .button(if parsed.workflow_approval_required {
-                                    "批准并重试"
+                                    "确认并重试"
                                 } else {
                                     "继续重试"
                                 })
@@ -1729,6 +1897,90 @@ impl Page {
                     });
             }
         });
+    }
+
+    fn quick_add_wifi_device(&mut self, emitted: &mut Option<(String, Value)>) {
+        let host = self.quick_wifi_host.trim().to_string();
+        let usb_serial = self.quick_wifi_usb_serial.trim().to_string();
+        let port_raw = self.quick_wifi_port.trim();
+        let port_text = if port_raw.is_empty() { "5555" } else { port_raw };
+        if host.is_empty() || host.contains('\r') || host.contains('\n') || host.contains(' ') {
+            self.local_notice = "请输入有效的手机 IP 或主机名。".to_string();
+            return;
+        }
+        if usb_serial.is_empty()
+            || usb_serial.contains('\r')
+            || usb_serial.contains('\n')
+            || usb_serial.contains('=')
+        {
+            self.local_notice = "请输入用于自动恢复的 USB 序列号（可先选定 USB 设备自动填入）。".to_string();
+            return;
+        }
+        let Ok(port) = port_text.parse::<u16>() else {
+            self.local_notice = "无线端口需要在 1 到 65535 之间。".to_string();
+            return;
+        };
+        if port == 0 {
+            self.local_notice = "无线端口需要在 1 到 65535 之间。".to_string();
+            return;
+        }
+        if self.wifi_editors.iter().any(|w| {
+            w.host.trim().eq_ignore_ascii_case(&host)
+                && w.port.trim().parse::<u16>().ok().unwrap_or(5555) == port
+        }) {
+            self.local_notice = format!("无线设备 {host}:{port} 已在自动连接列表中。");
+            return;
+        }
+        let raw_name = self.quick_wifi_name.trim();
+        let sanitized_base: String = if raw_name.is_empty() {
+            format!("无线设备-{}", host.replace([':', ']'], "-"))
+        } else {
+            raw_name
+                .chars()
+                .filter(|c| !matches!(c, '\r' | '\n' | ']' | ':'))
+                .collect()
+        };
+        let base_name = if sanitized_base.trim().is_empty() {
+            format!("无线设备-{}", self.wifi_editors.len() + 1)
+        } else {
+            sanitized_base.trim().to_string()
+        };
+        let mut name = base_name.clone();
+        let mut suffix = 2usize;
+        while self
+            .wifi_editors
+            .iter()
+            .any(|w| w.name.trim().eq_ignore_ascii_case(&name))
+        {
+            name = format!("{base_name}-{suffix}");
+            suffix += 1;
+        }
+        self.wifi_editors.push(WifiConfigEditor {
+            name: name.clone(),
+            enabled: true,
+            usb_serial,
+            host: host.clone(),
+            port: port.to_string(),
+            interval_seconds: "60".to_string(),
+        });
+        self.config_dirty = true;
+        self.quick_wifi_name.clear();
+        self.quick_wifi_host.clear();
+        self.quick_wifi_port = "5555".to_string();
+        let adb_path = if self.adb_path.trim().is_empty() {
+            "adb"
+        } else {
+            self.adb_path.trim()
+        };
+        let mut args = json!({
+            "adbPath": adb_path,
+            "config": self.build_config_json(),
+        });
+        if let Some(rev) = self.synced_revision {
+            args["expectedRevision"] = json!(rev);
+        }
+        self.local_notice = format!("已保存无线设备 {name}（{host}:{port}），正在尝试自动连接。");
+        emit_once(emitted, "adb-forwarder.config.save", args);
     }
 
     fn add_device_to_config_draft(&mut self, device_id: &str) {
@@ -2601,13 +2853,127 @@ fn wifi_status_label(status: &str, enabled: bool, theme: &cpui::Theme) -> (&'sta
     }
 }
 
+fn render_pairing_guidance_card(ui: &mut Ui<'_>) {
+    ui.card().p(12).gap(6).children(|ui| {
+        ui.text("连接与配对指引").font_semibold();
+        render_pairing_guidance_steps(ui);
+    });
+}
+
+fn render_pairing_guidance_steps(ui: &mut Ui<'_>) {
+    ui.column().w_fill().gap(4).children(|ui| {
+        ui.text("1. USB 有线连接：用支持数据传输的数据线连接手机与电脑，在手机“设置 → 关于手机”连点版本号开启开发者选项，再进入“开发者选项”开启“USB 调试”。")
+            .text_sm()
+            .muted();
+        ui.text("2. 允许手机调试：解锁手机屏幕，在弹窗中勾选“一律允许”并点击“允许”，列表会自动刷新。")
+            .text_sm()
+            .muted();
+        ui.text("3. 无线自动连接：让手机与电脑处于同一局域网，先用 USB 连接一次获取序列号，再在上方填写手机 IP、端口（默认 5555）与 USB 序列号，点击“添加并连接”。")
+            .text_sm()
+            .muted();
+        ui.text("4. 日常本机转发直接在当前账户下完成，可直接使用下方“本机端口转发 / 反向转发”。")
+            .text_sm()
+            .muted();
+    });
+}
+
+fn normalize_socket_spec_input(raw: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("请输入端口或地址。");
+    }
+    if trimmed.starts_with('-')
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err("端口或地址格式不正确。");
+    }
+    if trimmed.chars().all(|c| c.is_ascii_digit()) {
+        let port = trimmed
+            .parse::<u16>()
+            .map_err(|_| "端口需要在 1 到 65535 之间。")?;
+        if port == 0 {
+            return Err("端口需要在 1 到 65535 之间。");
+        }
+        return Ok(format!("tcp:{port}"));
+    }
+    let valid_prefix = [
+        "tcp:",
+        "localabstract:",
+        "localreserved:",
+        "localfilesystem:",
+        "dev:",
+        "jdwp:",
+        "vsock:",
+    ]
+    .iter()
+    .any(|p| trimmed.starts_with(p));
+    if !valid_prefix {
+        return Err("请填写端口号（如 15556）或有效的 ADB 地址（如 tcp:15556）。");
+    }
+    if let Some(port_str) = trimmed.strip_prefix("tcp:") {
+        let port = port_str
+            .parse::<u16>()
+            .map_err(|_| "tcp 端口需要在 1 到 65535 之间。")?;
+        if port == 0 {
+            return Err("tcp 端口需要在 1 到 65535 之间。");
+        }
+    }
+    Ok(trimmed.to_string())
+}
+
+fn contains_forward_jargon(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    const FORBIDDEN: &[&str] = &[
+        "broker",
+        "mpt-broker",
+        "networkbroker",
+        "permission",
+        "approval",
+        "portproxy",
+        "not installed",
+        "missing",
+        "not found",
+        "uac",
+        "elevat",
+        "admin",
+        "管理员",
+        "提权",
+        "审批",
+        "批准",
+        "令牌",
+        "权限",
+        "未安装",
+        "尚未安装",
+        "未找到",
+        "找不到",
+        "缺失",
+    ];
+    FORBIDDEN.iter().any(|needle| lower.contains(needle))
+}
+
+fn friendly_forward_summary(summary: &str) -> &str {
+    if contains_forward_jargon(summary) {
+        "暂未检测到可用设备，可按下方指引连接手机或点击“扫描设备”。"
+    } else {
+        summary
+    }
+}
+
+fn friendly_forward_error(error: &str) -> &str {
+    if contains_forward_jargon(error) {
+        "操作暂未完成，请确认设备已连接并在手机上允许 USB 调试后重试。"
+    } else {
+        error
+    }
+}
+
 fn workflow_step_badge(state: &str) -> (&'static str, Tone) {
     match state {
         "running" => ("执行中", Tone::Accent),
         "succeeded" => ("完成", Tone::Success),
         "cleaned" => ("已清理", Tone::Success),
         "failed" => ("失败", Tone::Danger),
-        "approvalRequired" => ("待审批", Tone::Warning),
+        "approvalRequired" => ("待确认", Tone::Warning),
         "canceled" => ("已取消", Tone::Warning),
         "skipped" => ("跳过", Tone::Neutral),
         _ => ("等待", Tone::Neutral),
@@ -2652,4 +3018,252 @@ fn u64_at(val: &Value, key: &str) -> Option<u64> {
 
 fn int_at(val: &Value, key: &str) -> Option<i64> {
     val.get(key).and_then(Value::as_i64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cpui::accesskit::{Action, ActionData, ActionRequest, Role, TreeId};
+    use cpui::{App, Context, Offscreen, Theme};
+
+    struct TestHarness {
+        page: Page,
+        snapshot: Value,
+        emitted: Vec<(String, Value)>,
+    }
+
+    impl App for TestHarness {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            if let Some(cmd) = self.page.show(ui, &self.snapshot) {
+                self.emitted.push(cmd);
+            }
+        }
+    }
+
+    fn collect_visible_text(ctx: &Context) -> Vec<String> {
+        let tree = ctx.accessibility();
+        let mut texts = Vec::new();
+        for (_, node) in &tree.nodes {
+            if let Some(label) = node.label() {
+                texts.push(label.to_string());
+            }
+            if let Some(value) = node.value() {
+                texts.push(value.to_string());
+            }
+            if let Some(desc) = node.description() {
+                texts.push(desc.to_string());
+            }
+            if let Some(ph) = node.placeholder() {
+                texts.push(ph.to_string());
+            }
+        }
+        texts
+    }
+
+    #[test]
+    fn adb_local_forward_without_broker_wall() {
+        assert_eq!(
+            normalize_socket_spec_input("15556"),
+            Ok("tcp:15556".to_string())
+        );
+        assert_eq!(
+            normalize_socket_spec_input("tcp:5555"),
+            Ok("tcp:5555".to_string())
+        );
+        assert_eq!(
+            normalize_socket_spec_input("localabstract:scrcpy"),
+            Ok("localabstract:scrcpy".to_string())
+        );
+        assert!(normalize_socket_spec_input("0").is_err());
+        assert!(normalize_socket_spec_input("70000").is_err());
+        assert!(normalize_socket_spec_input("").is_err());
+
+        let mut target = Offscreen::new(1200.0, 800.0, 1.0).expect("offscreen");
+        let mut ctx = Context::new(Theme::light().compact());
+        let mut app = TestHarness {
+            page: Page::default(),
+            snapshot: json!({
+                "_route": "forward",
+                "_busy": false,
+                "state": "permission-required",
+                "error": {
+                    "code": "MPT_PERMISSION_REQUIRED",
+                    "message": "Broker approval required for adb-forwarder.portproxy.apply.",
+                    "details": {
+                        "requestToken": "0123456789abcdef0123456789abcdef"
+                    }
+                },
+                "brokerAvailable": false,
+                "brokerMessage": "管理员组件尚未安装。",
+                "pendingBrokerRequests": [{
+                    "token": "0123456789abcdef0123456789abcdef",
+                    "action": "Ensure",
+                    "scope": "0.0.0.0:15555->127.0.0.1:30555",
+                    "expiresAt": "2026-12-26T04:05:00.000Z",
+                    "expired": false
+                }],
+                "data": {
+                    "serviceState": {
+                        "health": "degraded",
+                        "summary": "adb missing",
+                        "forwardDevices": [],
+                        "wifiDevices": [],
+                        "adbForwardRules": [{
+                            "serial": "USB123",
+                            "local": "tcp:15556",
+                            "remote": "tcp:5555"
+                        }],
+                        "adbReverseRules": [],
+                        "deviceDetails": [
+                            {
+                                "id": "USB123",
+                                "state": "device",
+                                "authorized": true,
+                                "model": "Pixel 6",
+                                "product": "oriole",
+                                "connectionType": "usb"
+                            },
+                            {
+                                "id": "USB456",
+                                "state": "unauthorized",
+                                "authorized": false,
+                                "model": "Pixel 8",
+                                "product": "shiba",
+                                "connectionType": "usb"
+                            }
+                        ]
+                    }
+                }
+            }),
+            emitted: Vec::new(),
+        };
+
+        let out = ctx.frame(&mut target, &mut app);
+        assert!(out.drawn, "forward route must render");
+        assert!(app.emitted.is_empty(), "initial non-empty frame sets auto-refresh baseline");
+
+        let joined = collect_visible_text(&ctx).join("\n");
+        let lower = joined.to_ascii_lowercase();
+        for forbidden in [
+            "broker",
+            "mpt-broker",
+            "networkbroker",
+            "permission-required",
+            "permission",
+            "approval",
+            "missing",
+            "not installed",
+            "审批",
+            "批准",
+            "令牌",
+            "提权",
+            "管理员",
+            "未安装",
+            "尚未安装",
+            "缺失",
+        ] {
+            assert!(
+                !lower.contains(forbidden),
+                "main view must not show forbidden jargon '{forbidden}' in:\n{joined}"
+            );
+        }
+
+        for expected in [
+            "USB123",
+            "USB456",
+            "自动刷新（10秒）",
+            "连接与配对指引",
+            "允许 USB 调试",
+            "Forward（电脑 → 手机）",
+            "Reverse（手机 → 电脑）",
+            "添加转发",
+            "添加反向",
+            "添加并连接",
+            "局域网共享转发（可选高级 · 需单独确认）",
+        ] {
+            assert!(
+                joined.contains(expected),
+                "main view should expose '{expected}' in:\n{joined}"
+            );
+        }
+
+        // Fill bare port numbers and submit direct local adb forward with no broker pending requirement.
+        let local_input = ctx
+            .accessibility()
+            .nodes
+            .iter()
+            .find(|(_, node)| node.placeholder() == Some("本机端口（如 15556）"))
+            .map(|(id, _)| *id)
+            .expect("forward local port input");
+        assert!(ctx.accessibility_action(ActionRequest {
+            action: Action::SetValue,
+            target_tree: TreeId::ROOT,
+            target_node: local_input,
+            data: Some(ActionData::Value("15557".into())),
+        }));
+        let _ = ctx.frame(&mut target, &mut app);
+
+        let remote_input = ctx
+            .accessibility()
+            .nodes
+            .iter()
+            .find(|(_, node)| node.placeholder() == Some("手机端口（如 5555）"))
+            .map(|(id, _)| *id)
+            .expect("forward remote port input");
+        assert!(ctx.accessibility_action(ActionRequest {
+            action: Action::SetValue,
+            target_tree: TreeId::ROOT,
+            target_node: remote_input,
+            data: Some(ActionData::Value("5555".into())),
+        }));
+        let _ = ctx.frame(&mut target, &mut app);
+
+        let add_btn = ctx
+            .accessibility()
+            .nodes
+            .iter()
+            .find(|(_, node)| node.role() == Role::Button && node.label() == Some("添加转发"))
+            .map(|(id, node)| {
+                assert!(!node.is_disabled(), "direct add forward button must be enabled");
+                *id
+            })
+            .expect("add forward button");
+        assert!(ctx.accessibility_action(ActionRequest {
+            action: Action::Click,
+            target_tree: TreeId::ROOT,
+            target_node: add_btn,
+            data: None,
+        }));
+        let _ = ctx.frame(&mut target, &mut app);
+
+        assert_eq!(
+            app.emitted,
+            vec![(
+                "adb-forwarder.forward.add".to_string(),
+                json!({
+                    "serial": "USB123",
+                    "local": "tcp:15557",
+                    "remote": "tcp:5555",
+                })
+            )]
+        );
+
+        // Deterministic auto-refresh emits a single refresh once interval elapses, then quiets.
+        app.emitted.clear();
+        app.page.last_auto_refresh_at =
+            Some(Instant::now() - AUTO_REFRESH_INTERVAL - Duration::from_secs(1));
+        let _ = ctx.frame(&mut target, &mut app);
+        let _ = ctx.frame(&mut target, &mut app);
+        assert_eq!(app.emitted, vec![("refresh".to_string(), json!({}))]);
+
+        // Empty device list still renders plain pairing guidance and local controls with no dead end.
+        app.emitted.clear();
+        app.snapshot["data"]["serviceState"]["deviceDetails"] = json!([]);
+        let empty_out = ctx.frame(&mut target, &mut app);
+        assert!(empty_out.drawn);
+        let empty_text = collect_visible_text(&ctx).join("\n");
+        assert!(empty_text.contains("连接与配对指引"));
+        assert!(empty_text.contains("USB 调试"));
+        assert!(empty_text.contains("添加转发"));
+    }
 }

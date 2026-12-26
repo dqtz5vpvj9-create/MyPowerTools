@@ -9,6 +9,11 @@ pub const SNOW_SHOT_LEGACY_EXECUTABLE: &str = "snowshot.exe";
 pub const SNOW_SHOT_BINARY: &str = "snow_shot";
 pub const SNOW_SHOT_LEGACY_BINARY: &str = "snowshot";
 pub const FLAMESHOT_EXECUTABLE: &str = "flameshot";
+pub const MPT_CAPTURE_EXECUTABLE: &str = "mpt-capture.exe";
+pub const MPT_CAPTURE_BINARY: &str = "mpt-capture";
+pub const NATIVE_DISPLAY_NAME: &str = "内置原生截图";
+pub const NATIVE_READY_HINT: &str = "内置原生截图已就绪，支持区域 / 窗口 / 全屏抓屏与标注。";
+pub const NATIVE_HOTKEY_NOTE: &str = "内置原生截图仅在用户操作时抓屏，不会后台常驻或自动截屏。";
 pub const KUAIKA_WEBSITE: &str = "https://www.kuaika.app/";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,11 +59,33 @@ pub fn resolve_backend(
     executable_override: Option<&str>,
     backend_id: &str,
 ) -> ScreenshotBackend {
+    let platform = env.platform();
+    if backend_id == "native" {
+        return builtin_capture(env, platform, None).unwrap_or_else(|| ScreenshotBackend {
+            installed: false,
+            backend_id: "native".to_string(),
+            display_name: NATIVE_DISPLAY_NAME.to_string(),
+            executable_path: None,
+            process_name: MPT_CAPTURE_BINARY.to_string(),
+            capture_arguments: Vec::new(),
+            install_hint: "未找到内置截图组件，可直接使用「全屏截图」，或刷新后重试。"
+                .to_string(),
+            hotkey_note: NATIVE_HOTKEY_NOTE.to_string(),
+        });
+    }
     if backend_id == "kuaika" {
-        return resolve_kuaika(env, executable_override);
+        let resolved = resolve_kuaika(env, executable_override);
+        if resolved.installed {
+            return resolved;
+        }
+        return builtin_capture(
+            env,
+            platform,
+            Some("未找到已安装的快咔，已自动改用内置原生截图；如需使用快咔，可在设置中安装或填写程序路径。"),
+        )
+        .unwrap_or(resolved);
     }
 
-    let platform = env.platform();
     match normalize_override(env, platform, executable_override) {
         Ok(Some(path)) => found(env, platform, &path),
         Ok(None) => {
@@ -69,11 +96,68 @@ pub fn resolve_backend(
             };
             match discovered {
                 Some(path) => found(env, platform, &path),
-                None => missing(platform, install_hint_for(platform)),
+                None => builtin_capture(env, platform, None)
+                    .unwrap_or_else(|| missing(platform, install_hint_for(platform))),
             }
         }
-        Err(err) => missing(platform, &err),
+        Err(err) => builtin_capture(
+            env,
+            platform,
+            Some("原设置的截图程序路径已失效，已自动改用内置原生截图；如需使用其他工具，可在设置中重新选择或留空自动查找。"),
+        )
+        .unwrap_or_else(|| missing(platform, &err)),
     }
+}
+
+/// Validates and returns the shipped `mpt-capture` helper binary for the current environment.
+pub fn resolve_builtin_capture(env: &dyn ScreenshotEnvironment) -> Option<PathBuf> {
+    let platform = env.platform();
+    let candidate = env.builtin_capture_binary()?;
+    let path_str = candidate.display().to_string();
+    if path_str.trim().is_empty()
+        || !is_absolute_for(platform, &path_str)
+        || !is_accepted_builtin_capture(platform, &path_str)
+        || !env.file_exists(&candidate)
+    {
+        return None;
+    }
+    Some(candidate)
+}
+
+pub fn is_accepted_builtin_capture(platform: ScreenshotPlatform, path: &str) -> bool {
+    let name = file_name_for(platform, path);
+    if platform == ScreenshotPlatform::Windows {
+        name.eq_ignore_ascii_case(MPT_CAPTURE_EXECUTABLE)
+    } else {
+        name.eq_ignore_ascii_case(MPT_CAPTURE_BINARY)
+    }
+}
+
+fn file_name_for(platform: ScreenshotPlatform, path: &str) -> &str {
+    match platform {
+        ScreenshotPlatform::Windows => path.rsplit(['/', '\\']).next().unwrap_or(path),
+        ScreenshotPlatform::MacOs | ScreenshotPlatform::Linux => {
+            path.rsplit('/').next().unwrap_or(path)
+        }
+    }
+}
+
+fn builtin_capture(
+    env: &dyn ScreenshotEnvironment,
+    _platform: ScreenshotPlatform,
+    fallback_note: Option<&str>,
+) -> Option<ScreenshotBackend> {
+    let path = resolve_builtin_capture(env)?;
+    Some(ScreenshotBackend {
+        installed: true,
+        backend_id: "native".to_string(),
+        display_name: NATIVE_DISPLAY_NAME.to_string(),
+        executable_path: Some(path.display().to_string()),
+        process_name: MPT_CAPTURE_BINARY.to_string(),
+        capture_arguments: vec!["--mode".to_string(), "region".to_string()],
+        install_hint: fallback_note.unwrap_or(NATIVE_READY_HINT).to_string(),
+        hotkey_note: NATIVE_HOTKEY_NOTE.to_string(),
+    })
 }
 
 pub fn is_accepted_executable(platform: ScreenshotPlatform, path: &str) -> bool {
@@ -538,7 +622,7 @@ fn missing(platform: ScreenshotPlatform, hint: &str) -> ScreenshotBackend {
 fn install_hint_for(platform: ScreenshotPlatform) -> &'static str {
     match platform {
         ScreenshotPlatform::Windows => {
-            "未找到 Snow Shot。可以用 winget install --id mg-chao.snow-shot -e 安装，或在设置里填写 snow_shot.exe 的绝对路径。4K 或多屏如果界面发虚，改用 Snow Shot 的 fixedRuntime 构建。"
+            "未找到外部截图程序，也没有检测到内置截图组件。你可以直接点击「全屏截图」，或在设置中指定已有程序路径并刷新。"
         }
         ScreenshotPlatform::MacOs => {
             "未找到 Snow Shot。请从 https://snowshot.top/ 安装，或在设置里填写 Snow Shot.app 内 snow_shot 的绝对路径。"

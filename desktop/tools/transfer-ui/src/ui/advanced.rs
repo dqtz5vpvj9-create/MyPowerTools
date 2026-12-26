@@ -8,8 +8,8 @@ use crate::model::format_size;
 use crate::preview;
 
 use super::{
-    FILE_DIALOG_ADVANCED_FILES, FILE_DIALOG_RECEIVE_DIR, LegacyRoute, Page, copy_code_button,
-    draw_attachment_summary, draw_notice_bar, spacer_line_label,
+    FILE_DIALOG_ADVANCED_FILES, LegacyRoute, Page, copy_code_button,
+    draw_attachment_summary, draw_notice_bar, draw_receive_settings_fields, spacer_line_label,
 };
 
 pub(super) fn show(page: &mut Page, ui: &mut Ui<'_>) {
@@ -180,7 +180,7 @@ fn draw_batch_send(page: &mut Page, ui: &mut Ui<'_>, busy: bool) {
 }
 
 fn draw_receive_and_settings(page: &mut Page, ui: &mut Ui<'_>) {
-    let receiving = page.state.legacy.receiving;
+    let receiving = page.is_receiving();
     ui.collapsible("接收与基础设置").default_open(false).children(|ui| {
         ui.card().gap(8).children(|ui| {
             ui.row().gap(8).items_center().children(|ui| {
@@ -189,6 +189,7 @@ fn draw_receive_and_settings(page: &mut Page, ui: &mut Ui<'_>) {
                     .icon(if receiving { IconName::Pause } else { IconName::Play })
                     .outline()
                     .small()
+                    .disabled(page.state.meta.busy)
                     .clicked()
                 {
                     page.emit(
@@ -208,49 +209,7 @@ fn draw_receive_and_settings(page: &mut Page, ui: &mut Ui<'_>) {
                 .text_sm()
                 .muted();
             });
-            ui.row().w_fill().gap(6).children(|ui| {
-                ui.field("收件 / 下载保存路径").children(|ui| {
-                    ui.text_input(&mut page.forms.adv_receive_dir).w_fill();
-                });
-                if ui.button("选目录").outline().small().clicked() {
-                    ui.show_file_dialog(
-                        FILE_DIALOG_RECEIVE_DIR,
-                        FileDialog::open_folder().title("选择接收文件夹"),
-                    );
-                }
-            });
-            ui.row().w_fill().gap(8).children(|ui| {
-                ui.field("本机收件箱名称").children(|ui| {
-                    ui.text_input(&mut page.forms.adv_device_id).w(180);
-                });
-                ui.field("本机 Tailscale IP").children(|ui| {
-                    ui.text_input(&mut page.forms.adv_listen_ip).w(180);
-                });
-                ui.field("接收上限 (GiB)").children(|ui| {
-                    ui.text_input(&mut page.forms.adv_max_gib_text).w(90);
-                });
-            });
-            if ui.button("保存设置").primary().small().clicked() {
-                let mut args = serde_json::Map::new();
-                let device_id = page.forms.adv_device_id.trim();
-                if !device_id.is_empty() {
-                    args.insert("deviceId".to_owned(), json!(device_id));
-                }
-                let receive_dir = page.forms.adv_receive_dir.trim();
-                if !receive_dir.is_empty() {
-                    args.insert("receiveDirectory".to_owned(), json!(receive_dir));
-                }
-                args.insert(
-                    "listenAddress".to_owned(),
-                    json!(page.forms.adv_listen_ip.trim()),
-                );
-                if let Ok(gib) = page.forms.adv_max_gib_text.trim().parse::<i64>()
-                    && (1..=1024).contains(&gib)
-                {
-                    args.insert("maxReceiveGiB".to_owned(), json!(gib));
-                }
-                page.emit(commands::CONFIGURE, serde_json::Value::Object(args));
-            }
+            draw_receive_settings_fields(page, ui, false);
         });
     });
 }

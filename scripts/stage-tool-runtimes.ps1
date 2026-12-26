@@ -5,7 +5,8 @@ param(
 
     [string]$PythonRuntimeSource = '',
     [string]$DoubaoVenvSource = '',
-    [string]$PlatformToolsSource = 'D:\AndroidSDK\platform-tools'
+    [string]$PlatformToolsSource = 'D:\AndroidSDK\platform-tools',
+    [switch]$Offline
 )
 
 $ErrorActionPreference = 'Stop'
@@ -53,7 +54,7 @@ function Assert-RequiredFile {
 function Test-PythonRuntimeStandardLibrary {
     param([Parameter(Mandatory = $true)][string]$PythonExecutable)
 
-    & $PythonExecutable -s -c 'import pyexpat, ssl, sqlite3' 2>$null
+    & $PythonExecutable -I -B -c 'import pyexpat, ssl, sqlite3' 2>$null
     return $LASTEXITCODE -eq 0
 }
 
@@ -157,9 +158,10 @@ $platformToolsRoot = Resolve-RequiredDirectory -Path $PlatformToolsSource -Label
 Assert-RequiredFile -Path (Join-Path $pythonSource 'python.exe') -Label 'Python 3.12 runtime entrypoint'
 Assert-RequiredFile -Path (Join-Path $platformToolsRoot 'adb.exe') -Label 'ADB entrypoint'
 
-$buildPython = Resolve-SystemPython312
+$buildPython = if (!$Offline) { Resolve-SystemPython312 }
 $pythonSourceExecutable = Join-Path $pythonSource 'python.exe'
 if (-not (Test-PythonRuntimeStandardLibrary -PythonExecutable $pythonSourceExecutable)) {
+    if ($Offline) { throw 'Invalid offline Python runtime' }
     Write-Warning "Cached Python runtime is incomplete; using the working system Python 3.12 runtime from $($buildPython.Root)."
     $pythonSource = Resolve-RequiredDirectory -Path $buildPython.Root -Label 'System Python 3.12 runtime'
 }
@@ -190,6 +192,9 @@ foreach ($relativePath in $smartBirdFiles) {
     Assert-RequiredFile -Path (Join-Path $smartBirdSource $relativePath) -Label 'SmartBird submodule runtime'
 }
 
+if ($Offline -and ((Test-Path -LiteralPath $runtimesRoot) -or (Test-Path -LiteralPath $toolsRoot))) {
+    throw 'Offline runtime staging requires a new empty output tree.'
+}
 if (Test-Path -LiteralPath $runtimesRoot) {
     Remove-Item -LiteralPath $runtimesRoot -Recurse -Force
 }
@@ -224,12 +229,17 @@ $pipArguments = @(
     '--target', $targetSitePackages,
     '--requirement', $energyRequirements
 )
-$buildPythonLauncher = $buildPython.Launcher
-& $buildPythonLauncher @pipArguments
-if ($LASTEXITCODE -ne 0) {
-    throw "Failed to install SmartBird Energy Server runtime dependencies with system Python 3.12."
+if ($Offline) {
+    $cache = Resolve-RequiredDirectory -Path (Join-Path $pythonSource 'Lib\site-packages') -Label 'Offline Python dependencies'
+    Copy-DirectoryFast -Source $cache -Destination $targetSitePackages -ExcludedDirectories @('__pycache__','.cache','.git') -ExcludedFiles @('*.pyc','*.pyo','*.log','.env','*.token')
+} else {
+    $buildPythonLauncher = $buildPython.Launcher
+    & $buildPythonLauncher @pipArguments
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to install SmartBird Energy Server runtime dependencies with system Python 3.12."
+    }
 }
-& $pythonExecutable -s -c 'import flask, psutil, win32gui, pywinauto'
+& $pythonExecutable -I -B -c 'import flask, psutil, win32gui, pywinauto'
 if ($LASTEXITCODE -ne 0) {
     throw "Published Python runtime cannot import SmartBird Energy Server dependencies."
 }
@@ -271,7 +281,7 @@ $doubaoExcludedDirectories = @(
     'log',
     'logs'
 )
-$doubaoExcludedFiles = @('*.log', '*.pyc', '*.pyo', '*.tmp')
+$doubaoExcludedFiles = @('*.log', '*.pyc', '*.pyo', '*.tmp', '.env', '*.token', '*.secret', 'credentials.json', '*.key')
 foreach ($service in $doubaoServices) {
     $sourceCopyParameters = @{
         Source = Join-Path $doubaoSource $service
@@ -306,6 +316,9 @@ $platformToolsFiles = @(
     'AdbWinUsbApi.dll',
     'libwinpthread-1.dll'
 )
+if (Test-Path -LiteralPath (Join-Path $platformToolsRoot 'NOTICE.txt')) {
+    $platformToolsFiles += 'NOTICE.txt'
+}
 New-Item -ItemType Directory -Path $platformToolsDestination -Force | Out-Null
 foreach ($platformToolFile in $platformToolsFiles) {
     $platformToolSource = Join-Path $platformToolsRoot $platformToolFile

@@ -44,6 +44,11 @@ pub trait ScreenshotEnvironment: Send + Sync {
     fn read_launch_help(&self, _exe_path: &Path) -> Option<String> {
         None
     }
+    /// Locates the shipped native `mpt-capture` helper binary relative to the running host.
+    /// Defaults to `None` so synthetic test environments never probe the host installation.
+    fn builtin_capture_binary(&self) -> Option<PathBuf> {
+        None
+    }
     fn read_configured_screenshot_hotkey(&self, exe_path: &Path) -> Option<String>;
     fn try_send_shortcut(&self, gesture: &str, cancel: &CancellationToken) -> Result<(), String>;
     fn wait_after_resident_start(&self);
@@ -104,6 +109,10 @@ impl ScreenshotEnvironment for SystemScreenshotEnvironment {
 
     fn windows_install_locations(&self) -> Vec<String> {
         read_windows_install_locations()
+    }
+
+    fn builtin_capture_binary(&self) -> Option<PathBuf> {
+        crate::capture::locate_capture_binary()
     }
 
     fn read_configured_screenshot_hotkey(&self, exe_path: &Path) -> Option<String> {

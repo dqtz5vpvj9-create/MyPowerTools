@@ -3,8 +3,9 @@ use cpui::{IconName, Style, Tone, Ui};
 use serde_json::json;
 
 use crate::snapshot::{
-    ActivityEntry, AlertEntry, SnapshotView, TaskEntry, ToolEntry, alert_level, resolve_tool_icon,
-    task_status, tool_status_for,
+    ActivityEntry, AlertEntry, SnapshotView, TaskEntry, ToolEntry, alert_level,
+    push_tool_read_state_counts, resolve_tool_icon, task_status, tool_is_enabled_effective,
+    tool_read_hint, tool_status_for,
 };
 use crate::theme::WorkspacePalette;
 use crate::widgets::{
@@ -148,7 +149,7 @@ fn build_home_subtitle(snapshot: &SnapshotView) -> String {
     let mut parts = Vec::new();
     if !snapshot.tools.is_empty() {
         parts.push(format!("{} 个工具", snapshot.tools.len()));
-        parts.push(format!("{} 个就绪", snapshot.ready_tool_count()));
+        push_tool_read_state_counts(snapshot, &mut parts);
     }
     let active_tasks = snapshot.active_task_count();
     if active_tasks > 0 {
@@ -523,7 +524,8 @@ fn render_quick_tool_tile(
 ) {
     let t = &palette.theme;
     let info = tool_status_for(tool);
-    let enabled = tool.is_enabled();
+    let enabled = tool_is_enabled_effective(tool);
+    let read_hint = tool_read_hint(tool);
     let (dot_color, _) = tone_colors(palette, info.tone);
     let icon = resolve_tool_icon(tool);
     let aria = if enabled {
@@ -532,9 +534,15 @@ fn render_quick_tool_tile(
         format!("{}（已禁用）", tool.title)
     };
     let description = if !enabled {
-        Some("该工具已禁用")
+        Some("该工具已禁用".to_string())
+    } else if let Some(hint) = read_hint.as_deref() {
+        if !tool.description.is_empty() {
+            Some(format!("{} · {}：{hint}", tool.description, info.label))
+        } else {
+            Some(format!("{}：{hint}", info.label))
+        }
     } else if !tool.description.is_empty() {
-        Some(tool.description.as_str())
+        Some(tool.description.clone())
     } else {
         None
     };
@@ -553,8 +561,8 @@ fn render_quick_tool_tile(
         ui,
         Role::Button,
         &aria,
-        description,
-        description,
+        description.as_deref(),
+        description.as_deref(),
         FocusSurface {
             outer,
             inner: Style::column().w_fill().p(12).gap(8),
@@ -599,6 +607,26 @@ fn render_quick_tool_tile(
                         .text_sm()
                         .text_color(t.muted_foreground)
                         .truncate();
+                } else if let Some(hint) = read_hint.as_deref() {
+                    if !tool.description.is_empty() {
+                        ui.text(&tool.description)
+                            .text_sm()
+                            .text_color(t.muted_foreground)
+                            .line_clamp(2);
+                    }
+                    ui.row().w_fill().gap(6).items_center().children(|ui| {
+                        status_pill(ui, palette, &info.label, info.tone);
+                        ui.text(hint)
+                            .text_size(11.5)
+                            .text_color(match info.tone {
+                                Tone::Warning | Tone::Danger => {
+                                    tone_text_color(palette, info.tone)
+                                }
+                                _ => t.muted_foreground,
+                            })
+                            .truncate()
+                            .w_fill();
+                    });
                 } else if !tool.description.is_empty() {
                     ui.text(&tool.description)
                         .text_sm()

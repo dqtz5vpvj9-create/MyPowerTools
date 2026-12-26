@@ -76,6 +76,7 @@ struct KeyHeatRowView {
 
 #[derive(Debug, Clone, Default)]
 struct CachedView {
+    has_live_snapshot: bool,
     has_stats: bool,
     today_day: Option<CivilDate>,
     selected_day: Option<CivilDate>,
@@ -127,6 +128,9 @@ pub struct Page {
     override_category: &'static str,
     show_clear_confirm: bool,
     rest_received_at: Option<Instant>,
+    pending_capture: Option<bool>,
+    capture_request_hash: Option<u64>,
+    capture_saw_busy: bool,
 }
 
 impl Default for Page {
@@ -147,6 +151,9 @@ impl Default for Page {
             override_category: "office",
             show_clear_confirm: false,
             rest_received_at: None,
+            pending_capture: None,
+            capture_request_hash: None,
+            capture_saw_busy: false,
         }
     }
 }
@@ -237,6 +244,7 @@ impl Page {
                 if let Some(running) = obj.get("running").and_then(Value::as_bool) {
                     self.cached.capture_running = running;
                 }
+                self.clear_capture_pending();
             }
             "dataCleared" => {
                 self.cached.key_count = 0;
@@ -288,6 +296,16 @@ impl Page {
         }
 
         let snap_hash = hash_value(snapshot);
+        if self.pending_capture.is_some() && busy {
+            self.capture_saw_busy = true;
+        }
+        let capture_settled = self.pending_capture.is_some()
+            && !busy
+            && command == "input-monitor.capture"
+            && (self.capture_saw_busy || self.capture_request_hash != Some(snap_hash));
+        if capture_settled {
+            self.clear_capture_pending();
+        }
         if snap_hash != self.last_snapshot_hash {
             self.last_snapshot_hash = snap_hash;
             if self.settings.pending_save && command == "input-monitor.settings.apply" {
@@ -298,7 +316,7 @@ impl Page {
                     self.settings.dirty = false;
                 }
             }
-            self.ingest_snapshot(snapshot, command);
+            self.ingest_snapshot(snapshot, command, error.is_some());
         }
 
         let mut emitted: Option<(String, Value)> = None;
@@ -352,15 +370,36 @@ impl Page {
 
         ui.scroll().fill().p(14).gap(10).children(|ui| {
             // Compact status & action toolbar (no global app title/navigation).
-            if let Some(cmd) = self.render_toolbar(ui, busy) {
+            if let Some(cmd) = self.render_toolbar(ui, busy, snap_hash) {
                 emitted = Some(cmd);
             }
 
             if let Some(err_msg) = error {
+                let is_capture_err = command == "input-monitor.capture";
+                let err_title = if is_capture_err {
+                    "采集操作失败"
+                } else {
+                    "读取失败"
+                };
+                let err_body = if is_capture_err {
+                    format!("{err_msg}（{}）", self.settled_capture_state_label())
+                } else {
+                    err_msg.to_string()
+                };
                 ui.row().w_fill().gap(8).items_center().children(|ui| {
-                    ui.alert(err_msg).danger().title("读取失败");
-                    if ui.button("重试").small().outline().disabled(busy).clicked() {
-                        emitted = Some(("input-monitor.stats".to_string(), self.stats_args()));
+                    ui.alert(err_body).danger().title(err_title);
+                    if ui
+                        .button(if is_capture_err { "刷新状态" } else { "重试" })
+                        .small()
+                        .outline()
+                        .disabled(busy)
+                        .clicked()
+                    {
+                        emitted = Some(if is_capture_err {
+                            ("input-monitor.snapshot".to_string(), json!({}))
+                        } else {
+                            ("input-monitor.stats".to_string(), self.stats_args())
+                        });
                     }
                 });
             }
@@ -372,30 +411,11 @@ impl Page {
             match self.tab {
                 PageTab::Overview => {
                     if !self.cached.has_stats {
-                        ui.card().children(|ui| {
-                            ui.empty(if busy { "正在加载统计数据…" } else { "尚无统计快照" })
-                                .icon(IconName::Clock)
-                                .description("点击刷新读取本机活动统计与疲劳状态，不会自动开启键鼠采集。")
-                                .children(|ui| {
-                                    if ui
-                                        .button("刷新")
-                                        .small()
-                                        .primary()
-                                        .icon(IconName::Refresh)
-                                        .disabled(busy)
-                                        .clicked()
-                                    {
-                                        emitted = Some((
-                                            "input-monitor.stats".to_string(),
-                                            self.stats_args(),
-                                        ));
-                                    }
-                                });
-                        });
-                    } else {
-                        if let Some(cmd) = self.render_overview(ui, busy) {
+                        if let Some(cmd) = self.render_initial_overview(ui, busy, snap_hash) {
                             emitted = Some(cmd);
                         }
+                    } else if let Some(cmd) = self.render_overview(ui, busy, snap_hash) {
+                        emitted = Some(cmd);
                     }
                 }
                 PageTab::Settings => {
@@ -476,7 +496,7 @@ impl Page {
         Value::Object(obj)
     }
 
-    fn ingest_snapshot(&mut self, value: &Value, command: &str) {
+    fn ingest_snapshot(&mut self, value: &Value, command: &str, has_error: bool) {
         let Some(obj) = value.as_object() else {
             return;
         };
@@ -494,6 +514,7 @@ impl Page {
             });
 
         if let Some(live) = live_opt {
+            self.cached.has_live_snapshot = true;
             self.cached.front_app = live
                 .get("frontAppName")
                 .and_then(Value::as_str)
@@ -536,14 +557,31 @@ impl Page {
                         self.selected_date = Some(parsed);
                     }
                 }
+                if !self.cached.has_stats {
+                    self.cached.key_count = read_i64(metrics, "keyCount");
+                    self.cached.key_duration_ms = read_i64(metrics, "keyDurationMs");
+                    self.cached.click_count = read_i64(metrics, "clickCount");
+                    self.cached.scroll_count = read_i64(metrics, "scrollCount");
+                    self.cached.move_distance = read_f64(metrics, "moveDistance");
+                    self.cached.window_seconds = read_f64(metrics, "activeAppSeconds");
+                    self.cached.interaction_seconds = read_f64(metrics, "interactionSeconds");
+                }
             }
         }
 
         if let Some(paused) = obj.get("paused").and_then(Value::as_bool) {
             self.cached.is_paused = paused;
         }
-        if let Some(enabled) = obj.get("enabled").and_then(Value::as_bool) {
-            self.settings.capture_enabled = enabled;
+        if !(command == "input-monitor.capture" && has_error) {
+            if let Some(enabled) = obj.get("enabled").and_then(Value::as_bool) {
+                self.settings.capture_enabled = enabled;
+            }
+            if live_opt.is_none()
+                && command == "input-monitor.capture"
+                && let Some(running) = obj.get("running").and_then(Value::as_bool)
+            {
+                self.cached.capture_running = running;
+            }
         }
 
         // Settings payloads (`settings.get`, `settings.apply`, or embedded in `stats`).
@@ -788,24 +826,253 @@ impl Page {
         }
     }
 
-    fn render_toolbar(&mut self, ui: &mut Ui<'_>, busy: bool) -> Option<(String, Value)> {
+    fn request_capture(
+        &mut self,
+        running: bool,
+        busy: bool,
+        snap_hash: u64,
+    ) -> Option<(String, Value)> {
+        if busy || self.pending_capture.is_some() {
+            return None;
+        }
+        self.pending_capture = Some(running);
+        self.capture_request_hash = Some(snap_hash);
+        self.capture_saw_busy = false;
+        Some((
+            "input-monitor.capture".to_string(),
+            json!({ "running": running }),
+        ))
+    }
+
+    fn clear_capture_pending(&mut self) {
+        self.pending_capture = None;
+        self.capture_request_hash = None;
+        self.capture_saw_busy = false;
+    }
+
+    fn capture_status_label(&self) -> (&'static str, Tone) {
+        if self.cached.is_resting {
+            ("休息中", Tone::Warning)
+        } else if self.pending_capture == Some(true) {
+            ("正在开启采集…", Tone::Accent)
+        } else if self.pending_capture == Some(false) {
+            ("正在暂停采集…", Tone::Accent)
+        } else if self.cached.capture_running && self.cached.is_paused {
+            ("正在采集 · 提醒已暂停", Tone::Warning)
+        } else if self.cached.capture_running {
+            ("正在采集", Tone::Success)
+        } else if self.settings.capture_enabled && self.cached.is_paused {
+            ("已开启，暂未运行 · 提醒已暂停", Tone::Warning)
+        } else if self.settings.capture_enabled {
+            ("已开启，暂未运行", Tone::Warning)
+        } else if self.cached.is_paused {
+            ("采集已关闭（默认）· 提醒已暂停", Tone::Neutral)
+        } else {
+            ("采集已关闭（默认）", Tone::Neutral)
+        }
+    }
+
+    fn settled_capture_state_label(&self) -> &'static str {
+        if self.cached.capture_running {
+            "当前仍在采集"
+        } else if self.settings.capture_enabled {
+            "当前已开启开关，但暂未开始统计"
+        } else {
+            "当前采集已关闭"
+        }
+    }
+
+    fn render_capture_notice(
+        &mut self,
+        ui: &mut Ui<'_>,
+        busy: bool,
+        snap_hash: u64,
+    ) -> Option<(String, Value)> {
+        if self.cached.capture_running && self.pending_capture.is_none() {
+            return None;
+        }
+        let mut emitted = None;
+        let (tone, title, body, target_running, btn_label, btn_icon, primary) =
+            match self.pending_capture {
+                Some(true) => (
+                    Tone::Accent,
+                    "正在开启本机采集…",
+                    "正在请求开启统计，完成前不会重复发送请求。仅统计按键次数、鼠标点击与滚轮次数、移动距离、活动时长和前台软件分类；不记录输入文字、密码或窗口标题。",
+                    true,
+                    "正在开启…",
+                    IconName::Play,
+                    true,
+                ),
+                Some(false) => (
+                    Tone::Accent,
+                    "正在暂停本机采集…",
+                    "正在请求暂停统计，完成前不会重复发送请求。已保存的历史数据仍保留，需要时可随时重新开启。",
+                    false,
+                    "正在暂停…",
+                    IconName::Pause,
+                    false,
+                ),
+                None if self.settings.capture_enabled => (
+                    Tone::Warning,
+                    "已开启采集开关，暂未开始统计",
+                    "当前还没有收到采集活动，暂未记录新的按键次数、鼠标点击与滚轮、移动距离或软件分类时长。你可以点击“刷新”确认状态，或随时点击“暂停采集”关闭。不会记录输入文字或窗口标题。",
+                    false,
+                    "暂停采集",
+                    IconName::Pause,
+                    false,
+                ),
+                None => (
+                    Tone::Neutral,
+                    "本机采集默认关闭",
+                    "点击“开始采集”后，仅统计按键次数、鼠标点击与滚轮次数、移动距离、活动时长和前台软件分类；不记录输入文字、密码或窗口标题，也不设置开机自启。",
+                    true,
+                    "开始采集",
+                    IconName::Play,
+                    true,
+                ),
+            };
+        let disabled = busy || self.pending_capture.is_some();
+        ui.row().w_fill().gap(8).items_center().children(|ui| {
+            ui.alert(body).tone(tone).title(title);
+            if ui
+                .button(btn_label)
+                .small()
+                .when(primary, |b| b.primary())
+                .when(!primary, |b| b.outline())
+                .icon(btn_icon)
+                .disabled(disabled)
+                .clicked()
+            {
+                emitted = self.request_capture(target_running, busy, snap_hash);
+            }
+        });
+        emitted
+    }
+
+    fn render_fatigue_card(&self, ui: &mut Ui<'_>) {
+        // Fatigue & break reminder status card.
+        ui.card().children(|ui| {
+            ui.row().w_fill().gap(12).items_center().children(|ui| {
+                ui.text(format!("疲劳进度 {}%", self.cached.fatigue_pct))
+                    .text_sm()
+                    .font_semibold()
+                    .tabular_nums(true);
+                ui.progress(self.cached.fatigue_pct.clamp(0, 100) as f64 / 100.0)
+                    .w_fill();
+                let interval_note = if self.cached.is_paused {
+                    "提醒已暂停".to_string()
+                } else {
+                    format!(
+                        "间隔 {:.0} 分钟 · 休息 {}",
+                        self.settings.remind_interval_minutes,
+                        format_duration(self.settings.rest_duration_seconds as f64)
+                    )
+                };
+                ui.text(interval_note).text_sm().muted();
+            });
+        });
+    }
+
+    fn render_kpi_grid(&self, ui: &mut Ui<'_>) {
+        // KPI row.
+        let mouse_ops = self.cached.click_count + self.cached.scroll_count;
+        ui.grid(165).gap(10).children(|ui| {
+            metric_card(
+                ui,
+                "键",
+                "键盘",
+                &format_count(self.cached.key_count),
+                &format!("次按键 · 按住 {}", format_hold(self.cached.key_duration_ms)),
+            );
+            metric_card(
+                ui,
+                "鼠",
+                "鼠标",
+                &format_count(mouse_ops),
+                &format!(
+                    "次操作 · 移动 {}",
+                    format_distance(self.cached.move_distance)
+                ),
+            );
+            metric_card(
+                ui,
+                "窗",
+                "窗口活动",
+                &format_compact_duration(self.cached.window_seconds),
+                "按前台会话统计",
+            );
+            metric_card(
+                ui,
+                "时",
+                "互动时长",
+                &format_compact_duration(self.cached.interaction_seconds),
+                "键鼠与窗口活动去重",
+            );
+        });
+    }
+
+    fn render_initial_overview(
+        &mut self,
+        ui: &mut Ui<'_>,
+        busy: bool,
+        snap_hash: u64,
+    ) -> Option<(String, Value)> {
+        let mut emitted = None;
+        if let Some(cmd) = self.render_capture_notice(ui, busy, snap_hash) {
+            emitted = Some(cmd);
+        }
+        if self.cached.has_live_snapshot {
+            self.render_fatigue_card(ui);
+            self.render_kpi_grid(ui);
+        }
+        let (title, description) = if self.cached.has_live_snapshot {
+            (
+                if busy {
+                    "正在加载详细图表…"
+                } else {
+                    "历史图表尚未加载"
+                },
+                "当前已显示本机实时汇总；点击刷新加载时段图表与软件分类，不会自动开启采集。",
+            )
+        } else {
+            (
+                if busy {
+                    "正在加载统计数据…"
+                } else {
+                    "尚无统计快照"
+                },
+                "点击刷新读取本机活动汇总与疲劳状态，不会自动开启采集。",
+            )
+        };
+        ui.card().children(|ui| {
+            ui.empty(title)
+                .icon(IconName::Clock)
+                .description(description)
+                .children(|ui| {
+                    if ui
+                        .button("刷新")
+                        .small()
+                        .primary()
+                        .icon(IconName::Refresh)
+                        .disabled(busy)
+                        .clicked()
+                    {
+                        emitted = Some(("input-monitor.stats".to_string(), self.stats_args()));
+                    }
+                });
+        });
+        emitted
+    }
+
+    fn render_toolbar(
+        &mut self,
+        ui: &mut Ui<'_>,
+        busy: bool,
+        snap_hash: u64,
+    ) -> Option<(String, Value)> {
         let mut emitted = None;
         ui.flow().w_fill().gap(8).items_center().children(|ui| {
-            let (status_label, tone) = if self.cached.is_resting {
-                ("休息中", Tone::Warning)
-            } else if self.cached.capture_running && self.cached.is_paused {
-                ("采集中 · 提醒已暂停", Tone::Warning)
-            } else if self.cached.capture_running {
-                ("正在采集", Tone::Success)
-            } else if self.settings.capture_enabled && self.cached.is_paused {
-                ("已启用采集（未运行）· 提醒已暂停", Tone::Warning)
-            } else if self.settings.capture_enabled {
-                ("已启用采集（当前平台未运行）", Tone::Accent)
-            } else if self.cached.is_paused {
-                ("采集已关闭（默认）· 提醒已暂停", Tone::Neutral)
-            } else {
-                ("采集已关闭（默认）", Tone::Neutral)
-            };
+            let (status_label, tone) = self.capture_status_label();
             ui.badge(status_label).tone(tone);
             ui.badge(format!("疲劳 {}%", self.cached.fatigue_pct))
                 .tone(if self.cached.fatigue_pct >= 80 {
@@ -858,18 +1125,22 @@ impl Page {
             }
 
             let cap_enabled = self.settings.capture_enabled || self.cached.capture_running;
-            let cap_label = if cap_enabled { "停止采集" } else { "开始采集" };
+            let cap_pending = self.pending_capture.is_some();
+            let (cap_label, cap_icon, cap_target) = match self.pending_capture {
+                Some(true) => ("正在开启…", IconName::Play, true),
+                Some(false) => ("正在暂停…", IconName::Pause, false),
+                None if cap_enabled => ("暂停采集", IconName::Pause, false),
+                None => ("开始采集", IconName::Play, true),
+            };
             if ui
                 .button(cap_label)
                 .small()
                 .outline()
-                .disabled(busy)
+                .icon(cap_icon)
+                .disabled(busy || cap_pending)
                 .clicked()
             {
-                emitted = Some((
-                    "input-monitor.capture".to_string(),
-                    json!({ "running": !cap_enabled }),
-                ));
+                emitted = self.request_capture(cap_target, busy, snap_hash);
             }
 
             if ui
@@ -897,83 +1168,21 @@ impl Page {
         emitted
     }
 
-    fn render_overview(&mut self, ui: &mut Ui<'_>, busy: bool) -> Option<(String, Value)> {
+    fn render_overview(
+        &mut self,
+        ui: &mut Ui<'_>,
+        busy: bool,
+        snap_hash: u64,
+    ) -> Option<(String, Value)> {
         let mut emitted = None;
 
-        // Opt-in privacy notice strip when background capture is disabled (the default).
-        if !self.cached.capture_running && !self.settings.capture_enabled {
-            ui.row().w_fill().gap(8).items_center().children(|ui| {
-                ui.alert("仅统计按键/鼠标聚合计数、空闲时长与前台应用类别，不采集输入内容或窗口标题，不安装开机自启。")
-                    .title("后台采集默认关闭（需手动开启）");
-                if ui
-                    .button("开启采集")
-                    .small()
-                    .primary()
-                    .disabled(busy)
-                    .clicked()
-                {
-                    emitted = Some((
-                        "input-monitor.capture".to_string(),
-                        json!({ "running": true }),
-                    ));
-                }
-            });
+        // Opt-in privacy notice strip and honest collection control whenever capture is not active.
+        if let Some(cmd) = self.render_capture_notice(ui, busy, snap_hash) {
+            emitted = Some(cmd);
         }
 
-        // Fatigue & break reminder status card.
-        ui.card().children(|ui| {
-            ui.row().w_fill().gap(12).items_center().children(|ui| {
-                ui.text(format!("疲劳进度 {}%", self.cached.fatigue_pct))
-                    .text_sm()
-                    .font_semibold()
-                    .tabular_nums(true);
-                ui.progress(self.cached.fatigue_pct.clamp(0, 100) as f64 / 100.0)
-                    .w_fill();
-                let interval_note = if self.cached.is_paused {
-                    "提醒已暂停".to_string()
-                } else {
-                    format!(
-                        "间隔 {:.0} 分钟 · 休息 {}",
-                        self.settings.remind_interval_minutes,
-                        format_duration(self.settings.rest_duration_seconds as f64)
-                    )
-                };
-                ui.text(interval_note).text_sm().muted();
-            });
-        });
-
-        // KPI row.
-        let mouse_ops = self.cached.click_count + self.cached.scroll_count;
-        ui.grid(165).gap(10).children(|ui| {
-            metric_card(
-                ui,
-                "键",
-                "键盘",
-                &format_count(self.cached.key_count),
-                &format!("次按键 · 按住 {}", format_hold(self.cached.key_duration_ms)),
-            );
-            metric_card(
-                ui,
-                "鼠",
-                "鼠标",
-                &format_count(mouse_ops),
-                &format!("次操作 · 移动 {}", format_distance(self.cached.move_distance)),
-            );
-            metric_card(
-                ui,
-                "窗",
-                "窗口活动",
-                &format_compact_duration(self.cached.window_seconds),
-                "按前台会话统计",
-            );
-            metric_card(
-                ui,
-                "时",
-                "互动时长",
-                &format_compact_duration(self.cached.interaction_seconds),
-                "键鼠与窗口活动去重",
-            );
-        });
+        self.render_fatigue_card(ui);
+        self.render_kpi_grid(ui);
 
         // Filter & date navigation toolbar.
         ui.card().children(|ui| {
@@ -1478,4 +1687,256 @@ fn hash_value(value: &Value) -> u64 {
     let mut hasher = DefaultHasher::new();
     value.to_string().hash(&mut hasher);
     hasher.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cpui::accesskit::{Action, ActionRequest, NodeId, Role, TreeId};
+    use cpui::{App, Context, Offscreen, Theme};
+
+    struct Harness {
+        page: Page,
+        snapshot: Value,
+        commands: Vec<(String, Value)>,
+    }
+
+    impl Harness {
+        fn new(snapshot: Value) -> Self {
+            Self {
+                page: Page::default(),
+                snapshot,
+                commands: Vec::new(),
+            }
+        }
+    }
+
+    impl App for Harness {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            if let Some(cmd) = self.page.show(ui, &self.snapshot) {
+                self.commands.push(cmd);
+            }
+        }
+    }
+
+    fn live_snapshot() -> Value {
+        json!({
+            "metrics": {
+                "day": "2026-08-18",
+                "keyCount": 12,
+                "clickCount": 5,
+                "scrollCount": 3,
+                "moveDistance": 420.0,
+                "keyDurationMs": 1500,
+                "activeInputSeconds": 30.0,
+                "activeAppSeconds": 120.0,
+                "interactionSeconds": 45.0
+            },
+            "fatigue": {
+                "value": 15.0,
+                "threshold": 100.0,
+                "isResting": false,
+                "isPaused": false,
+                "percentage": 15
+            },
+            "frontAppName": "记事本",
+            "captureRunning": false,
+            "screenLocked": false,
+            "storageNotice": null,
+            "restRemainingSeconds": 0,
+            "restTotalSeconds": 300
+        })
+    }
+
+    fn first_snapshot_payload() -> Value {
+        let mut snap = live_snapshot();
+        snap["_command"] = json!("input-monitor.snapshot");
+        snap["_busy"] = json!(false);
+        snap
+    }
+
+    fn buttons_by_label(ctx: &Context, label: &str) -> Vec<NodeId> {
+        ctx.accessibility()
+            .nodes
+            .into_iter()
+            .filter(|(_, node)| node.role() == Role::Button && node.label() == Some(label))
+            .map(|(id, _)| id)
+            .collect()
+    }
+
+    fn click_request(node: NodeId) -> ActionRequest {
+        ActionRequest {
+            action: Action::Click,
+            target_tree: TreeId::ROOT,
+            target_node: node,
+            data: None,
+        }
+    }
+
+    #[test]
+    fn capture_action_from_first_snapshot() {
+        let mut target = Offscreen::new(1024.0, 768.0, 1.0).expect("create offscreen target");
+        let mut ctx = Context::new(Theme::light());
+        let mut app = Harness::new(first_snapshot_payload());
+
+        // First read is input-monitor.snapshot (no stats payload yet, captureRunning=false).
+        // Must never auto-enable capture and must expose live counters and Start controls.
+        ctx.frame(&mut target, &mut app);
+        assert!(!app.page.has_stats());
+        assert!(app.page.cached.has_live_snapshot);
+        assert!(!app.page.capture_enabled());
+        assert!(!app.page.capture_running());
+        assert_eq!(app.page.cached.key_count, 12);
+        assert_eq!(app.page.cached.click_count, 5);
+        assert_eq!(app.page.cached.scroll_count, 3);
+        assert_eq!(app.page.capture_status_label().0, "采集已关闭（默认）");
+        assert_eq!(
+            app.commands,
+            vec![(
+                "input-monitor.stats".to_string(),
+                json!({ "day": "2026-08-18", "grain": "day", "dimension": "mouse" })
+            )]
+        );
+        app.commands.clear();
+
+        // Trigger the one-click Start collection button inside the initial overview.
+        let start_buttons = buttons_by_label(&ctx, "开始采集");
+        assert!(
+            start_buttons.len() >= 2,
+            "expected Start control in both toolbar and initial overview"
+        );
+        assert!(ctx.accessibility_action(click_request(start_buttons[1])));
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(
+            app.commands,
+            vec![(
+                "input-monitor.capture".to_string(),
+                json!({ "running": true })
+            )]
+        );
+        // Never optimistically claim capture is enabled or running before host confirmation.
+        assert!(!app.page.capture_enabled());
+        assert!(!app.page.capture_running());
+        assert_eq!(app.page.pending_capture, Some(true));
+        assert_eq!(app.page.capture_status_label().0, "正在开启采集…");
+        app.commands.clear();
+
+        // While pending (even before host flips _busy=true), controls stay disabled and ignore clicks.
+        let pending_buttons = buttons_by_label(&ctx, "正在开启…");
+        assert!(pending_buttons.len() >= 2);
+        for btn in pending_buttons {
+            assert!(!ctx.accessibility_action(click_request(btn)));
+        }
+        ctx.frame(&mut target, &mut app);
+        assert!(app.commands.is_empty());
+
+        // Host marks _busy=true; controls remain disabled with no repeated capture request.
+        app.snapshot = json!({
+            "_command": "input-monitor.capture",
+            "_busy": true,
+            "snapshot": live_snapshot()
+        });
+        ctx.frame(&mut target, &mut app);
+        let busy_buttons = buttons_by_label(&ctx, "正在开启…");
+        assert!(busy_buttons.len() >= 2);
+        assert!(!ctx.accessibility_action(click_request(busy_buttons[0])));
+        ctx.frame(&mut target, &mut app);
+        assert!(app.commands.is_empty());
+
+        // Capture error clears pending, ignores stale echoed enabled=true, and shows honest failure.
+        let same_err = json!({
+            "_command": "input-monitor.capture",
+            "_busy": false,
+            "_error": "后台未响应",
+            "enabled": true,
+            "snapshot": live_snapshot()
+        });
+        app.snapshot = same_err.clone();
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.page.pending_capture, None);
+        assert!(!app.page.capture_enabled());
+        assert!(!app.page.capture_running());
+        assert!(ctx.accessibility().nodes.iter().any(|(_, node)| {
+            node.role() == Role::Alert && node.label() == Some("采集操作失败")
+        }));
+
+        // Retrying with the exact same error payload after a _busy=true cycle still clears pending.
+        let retry_buttons = buttons_by_label(&ctx, "开始采集");
+        assert!(!retry_buttons.is_empty());
+        assert!(ctx.accessibility_action(click_request(retry_buttons[0])));
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(
+            app.commands,
+            vec![(
+                "input-monitor.capture".to_string(),
+                json!({ "running": true })
+            )]
+        );
+        app.commands.clear();
+        // Unchanged error snapshot before _busy=true must keep pending locked.
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.page.pending_capture, Some(true));
+        let retry_pending = buttons_by_label(&ctx, "正在开启…");
+        assert!(!retry_pending.is_empty());
+        assert!(!ctx.accessibility_action(click_request(retry_pending[0])));
+        assert!(app.commands.is_empty());
+        app.snapshot = json!({
+            "_command": "input-monitor.capture",
+            "_busy": true,
+            "snapshot": live_snapshot()
+        });
+        ctx.frame(&mut target, &mut app);
+        app.snapshot = same_err;
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.page.pending_capture, None);
+
+        // Retry succeeds with host.rs's honest enabled=true, running=false response.
+        let start_again = buttons_by_label(&ctx, "开始采集");
+        assert!(start_again.len() >= 2);
+        assert!(ctx.accessibility_action(click_request(start_again[1])));
+        ctx.frame(&mut target, &mut app);
+        app.commands.clear();
+        app.snapshot = json!({
+            "_command": "input-monitor.capture",
+            "_busy": false,
+            "enabled": true,
+            "running": false,
+            "snapshot": live_snapshot()
+        });
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.page.pending_capture, None);
+        assert!(app.page.capture_enabled());
+        assert!(!app.page.capture_running());
+        assert_eq!(app.page.capture_status_label().0, "已开启，暂未运行");
+
+        // One-click Pause sends exact { "running": false } request and waits honestly.
+        let pause_buttons = buttons_by_label(&ctx, "暂停采集");
+        assert!(pause_buttons.len() >= 2);
+        assert!(ctx.accessibility_action(click_request(pause_buttons[1])));
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(
+            app.commands,
+            vec![(
+                "input-monitor.capture".to_string(),
+                json!({ "running": false })
+            )]
+        );
+        assert_eq!(app.page.pending_capture, Some(false));
+        assert!(app.page.capture_enabled());
+        app.commands.clear();
+
+        // Confirm stopped response updates status honestly back to default-off.
+        app.snapshot = json!({
+            "_command": "input-monitor.capture",
+            "_busy": false,
+            "enabled": false,
+            "running": false,
+            "snapshot": live_snapshot()
+        });
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.page.pending_capture, None);
+        assert!(!app.page.capture_enabled());
+        assert!(!app.page.capture_running());
+        assert_eq!(app.page.capture_status_label().0, "采集已关闭（默认）");
+    }
 }

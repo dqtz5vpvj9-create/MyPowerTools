@@ -1,6 +1,7 @@
 //! Narrowly scoped non-privileged host client library for launching the protected sibling
-//! `mpt-broker.exe` binary per request with Windows UAC approval (`ShellExecuteExW` `runas`,
-//! GUI subsystem only, `SW_HIDE`).
+//! `mpt-broker.exe` binary per request with the current process token
+//! (`std::process::Command`, verb-free, GUI subsystem only, `CREATE_NO_WINDOW`,
+//! verified parent `current_dir`).
 //!
 //! Security properties:
 //! - NO arbitrary command execution: only strongly typed request enums are accepted.
@@ -137,7 +138,7 @@ impl From<BrokerLaunchError> for BrokerClientError {
     }
 }
 
-/// Injectable UAC launch backend (always uses `ShellExecuteExW` `runas` in production).
+/// Injectable broker launch backend (uses same-token `std::process::Command` in production).
 pub trait BrokerLauncher: Send + Sync {
     fn launch_elevated_gui(
         &self,
@@ -146,8 +147,10 @@ pub trait BrokerLauncher: Send + Sync {
     ) -> Result<i32, BrokerLaunchError>;
 }
 
-/// Production Windows launcher: strictly `ShellExecuteExW` with `Verb = "runas"`, `SW_HIDE`,
-/// GUI PE verification, and no fallback to non-elevated execution.
+/// Production Windows launcher: spawns only the prevalidated fixed Rust `mpt-broker.exe`
+/// GUI PE binary with the current process token via verb-free `std::process::Command`,
+/// `CREATE_NO_WINDOW`, and `current_dir` verified to equal its exact parent directory.
+/// Never invokes elevated shell verbs or requests Windows elevation.
 #[derive(Debug, Default)]
 pub struct WindowsShellExecuteLauncher;
 
@@ -181,7 +184,7 @@ impl BrokerLauncher for WindowsShellExecuteLauncher {
         {
             let _ = (spec, cancel);
             Err(BrokerLaunchError::Failed(
-                "ShellExecuteExW elevation requires Windows.".to_owned(),
+                "Windows broker launch requires Windows.".to_owned(),
             ))
         }
     }
@@ -1201,7 +1204,7 @@ struct VerifiedBroker {
 }
 
 /// Non-privileged host client helper for launching the protected sibling `mpt-broker.exe`
-/// per request with UAC approval and redacted auditing.
+/// per request with the current process token and redacted auditing.
 pub struct BrokerClient<'a> {
     broker_executable: PathBuf,
     request_base_dir: PathBuf,
@@ -1519,7 +1522,7 @@ impl<'a> BrokerClient<'a> {
         result
     }
 
-    /// Convenience one-shot stage + UAC execute for a strongly typed [`AdbPortProxyRequest`].
+    /// Convenience one-shot stage + execute for a strongly typed [`AdbPortProxyRequest`].
     pub fn execute_portproxy(
         &self,
         request: &AdbPortProxyRequest,
@@ -1531,7 +1534,7 @@ impl<'a> BrokerClient<'a> {
 
     /// Consumes a pending approval file written by `desktop/tools/adb-forwarder`, validates it
     /// against `live_current_rules`, translates it into a fresh broker-bound request, and
-    /// launches `mpt-broker.exe` with UAC approval.
+    /// launches `mpt-broker.exe` with the current process token.
     pub fn execute_adb_forwarder_pending(
         &self,
         pending_request_file: &Path,
@@ -1841,7 +1844,7 @@ impl<'a> BrokerClient<'a> {
         outcome
     }
 
-    /// Launches a strongly typed `input-remap install|uninstall` request via UAC.
+    /// Launches a strongly typed `input-remap install|uninstall` request with the current process token.
     pub fn execute_remap_registration(
         &self,
         request: &RemapRegistrationRequest,
@@ -1935,7 +1938,7 @@ impl<'a> BrokerClient<'a> {
         outcome
     }
 
-    /// Launches a bounded read-only PID 4 `File` handle sampling diagnostic via UAC.
+    /// Launches a bounded read-only PID 4 `File` handle sampling diagnostic with the current process token.
     pub fn execute_file_handle_diagnostic(
         &self,
         request: &FileHandleDiagnosticRequest,
@@ -2126,4 +2129,318 @@ fn read_bounded_regular_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, Bro
         ));
     }
     Ok(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn new(label: &str) -> Self {
+            let ts = Timestamp::now_utc();
+            let dir = std::env::temp_dir().join(format!(
+                "mpt-broker-client-{label}-{}-{}-{}",
+                std::process::id(),
+                ts.unix_secs(),
+                ts.nanos()
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn make_pe_bytes(subsystem: u16) -> Vec<u8> {
+        let mut buf = vec![0u8; 256];
+        buf[0..2].copy_from_slice(b"MZ");
+        buf[0x3C..0x40].copy_from_slice(&(0x80u32).to_le_bytes());
+        buf[0x80..0x84].copy_from_slice(b"PE\0\0");
+        // PE32+ optional header magic (0x020B) at offset 0x98; Subsystem at +68 (0xDC).
+        buf[0x98..0x9A].copy_from_slice(&(0x020Bu16).to_le_bytes());
+        buf[0xDC..0xDE].copy_from_slice(&subsystem.to_le_bytes());
+        buf
+    }
+
+    struct FixedClock(Timestamp);
+
+    impl BrokerClock for FixedClock {
+        fn now_utc(&self) -> Timestamp {
+            self.0
+        }
+    }
+
+    struct NoopIdentity;
+
+    impl BrokerIdentityProvider for NoopIdentity {
+        fn current_user_sid(&self) -> Result<String, String> {
+            Err("unused in test".to_owned())
+        }
+
+        fn protect_request_dir(&self, _dir: &Path, _caller_sid: &str) -> Result<(), String> {
+            Err("unused in test".to_owned())
+        }
+
+        fn set_file_owner_sid(&self, _path: &Path, _caller_sid: &str) -> Result<(), String> {
+            Err("unused in test".to_owned())
+        }
+
+        fn verify_file_owner(&self, _path: &Path, _expected_sid: &str) -> Result<(), String> {
+            Err("unused in test".to_owned())
+        }
+    }
+
+    struct InaccessibleDiagMockLauncher {
+        captured: Mutex<Option<BrokerLaunchSpec>>,
+        captured_at: String,
+    }
+
+    impl BrokerLauncher for InaccessibleDiagMockLauncher {
+        fn launch_elevated_gui(
+            &self,
+            spec: &BrokerLaunchSpec,
+            _cancel: Option<&AtomicBool>,
+        ) -> Result<i32, BrokerLaunchError> {
+            *self.captured.lock().unwrap() = Some(spec.clone());
+            let arg_value = |flag: &str| -> String {
+                let idx = spec
+                    .args
+                    .iter()
+                    .position(|a| a == flag)
+                    .expect("missing flag");
+                spec.args[idx + 1].clone()
+            };
+            let req_path = PathBuf::from(arg_value("--request-file"));
+            let token = arg_value("--token");
+            let digest = arg_value("--digest");
+            let res_path = req_path.with_file_name(format!("{token}.result.json"));
+            let payload = json!({
+                "schemaVersion": 1,
+                "token": token,
+                "requestDigest": digest,
+                "capturedAtUtc": self.captured_at,
+                "totalFileHandles": 0,
+                "requestedSamples": 0,
+                "attemptedSamples": 0,
+                "duplicatedSamples": 0,
+                "resolvedPathSamples": 0,
+                "debugPrivilegeEnabled": false,
+                "requiresKernelDriver": false,
+                "nativeErrorCode": 5,
+                "summary": "Protected diagnostic is inaccessible under the current token.",
+                "pathGroups": [],
+                "filterInstances": []
+            });
+            fs::write(&res_path, serde_json::to_vec(&payload).unwrap()).unwrap();
+            Ok(0)
+        }
+    }
+
+    #[test]
+    fn broker_daily_launch_uses_current_token() {
+        let win_src = include_str!("win_native.rs");
+        assert!(!win_src.contains("ShellExecuteExW"));
+        assert!(!win_src.contains("SHELLEXECUTEINFOW"));
+        assert!(!win_src.contains("to_wide(\"runas\")"));
+        assert!(!win_src.contains("SW_HIDE"));
+        assert!(win_src.contains("std::process::Command::new"));
+        assert!(win_src.contains("0x0800_0000"));
+        assert!(win_src.contains("current_dir(verified_parent)"));
+
+        let client_prod = include_str!("client.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("client production source");
+        assert!(!client_prod.contains("ShellExecuteExW"));
+        assert!(!client_prod.contains("\"runas\""));
+        assert!(!client_prod.contains("SW_HIDE"));
+        assert!(!client_prod.contains("with UAC approval"));
+        assert!(!client_prod.contains("via UAC"));
+
+        let fh_src = include_str!("file_handles.rs");
+        assert!(!fh_src.contains("ShellExecuteExW"));
+        assert!(!fh_src.contains("(`runas`)"));
+
+        let temp = TempDirGuard::new("current-token");
+        let broker_dir = temp.0.join("Broker");
+        fs::create_dir_all(&broker_dir).unwrap();
+
+        let broker_exe = broker_dir.join(crate::protected::RUST_BROKER_FILE_NAME);
+        fs::write(&broker_exe, make_pe_bytes(2)).unwrap();
+
+        #[cfg(windows)]
+        {
+            use std::ffi::OsStr;
+
+            let other_dir = temp.0.join("Other");
+            fs::create_dir_all(&other_dir).unwrap();
+
+            let args = vec!["diagnostics".to_owned(), "file-handles".to_owned()];
+            let (norm_exe, verified_parent) =
+                crate::win_native::validate_same_token_broker_launch(&broker_exe, &args, None)
+                    .expect("valid GUI mpt-broker.exe must be accepted");
+            assert!(paths_equal(&norm_exe, &broker_exe));
+            assert!(paths_equal(&verified_parent, &broker_dir));
+
+            let (norm_exe2, verified_parent2) =
+                crate::win_native::validate_same_token_broker_launch(
+                    &broker_exe,
+                    &args,
+                    Some(&broker_dir),
+                )
+                .expect("exact verified parent working_dir must be accepted");
+            assert!(paths_equal(&norm_exe2, &broker_exe));
+            assert!(paths_equal(&verified_parent2, &broker_dir));
+
+            assert!(
+                crate::win_native::validate_same_token_broker_launch(
+                    &broker_exe,
+                    &args,
+                    Some(&other_dir),
+                )
+                .is_err(),
+                "mismatched working_dir must be rejected"
+            );
+
+            let legacy_exe = broker_dir.join(crate::protected::LEGACY_BROKER_FILE_NAME);
+            fs::write(&legacy_exe, make_pe_bytes(2)).unwrap();
+            assert!(
+                crate::win_native::validate_same_token_broker_launch(&legacy_exe, &args, None)
+                    .is_err(),
+                "non-fixed executable name must be rejected"
+            );
+
+            let console_dir = temp.0.join("Console");
+            fs::create_dir_all(&console_dir).unwrap();
+            let console_exe = console_dir.join(crate::protected::RUST_BROKER_FILE_NAME);
+            fs::write(&console_exe, make_pe_bytes(3)).unwrap();
+            assert!(
+                crate::win_native::validate_same_token_broker_launch(&console_exe, &args, None)
+                    .is_err(),
+                "console subsystem PE must be rejected"
+            );
+
+            let cmd = crate::win_native::build_same_token_broker_command(
+                &norm_exe,
+                &args,
+                &verified_parent,
+            );
+            assert_eq!(cmd.get_program(), norm_exe.as_os_str());
+            assert_eq!(cmd.get_current_dir(), Some(verified_parent.as_path()));
+            assert_eq!(
+                cmd.get_args().collect::<Vec<_>>(),
+                vec![OsStr::new("diagnostics"), OsStr::new("file-handles")]
+            );
+
+            let launcher = WindowsShellExecuteLauncher;
+            let cancel_now = AtomicBool::new(true);
+            let spec = BrokerLaunchSpec {
+                executable: broker_exe.clone(),
+                args,
+                working_dir: broker_dir.clone(),
+                timeout: Duration::from_secs(5),
+            };
+            assert_eq!(
+                launcher.launch_elevated_gui(&spec, Some(&cancel_now)),
+                Err(BrokerLaunchError::Cancelled)
+            );
+            let zero_spec = BrokerLaunchSpec {
+                timeout: Duration::ZERO,
+                ..spec
+            };
+            assert_eq!(
+                launcher.launch_elevated_gui(&zero_spec, None),
+                Err(BrokerLaunchError::TimedOut)
+            );
+        }
+
+        // Preserve mock semantics and verify inaccessible protected diagnostic result contract.
+        let fixed_now = Timestamp::parse_rfc3339("2026-12-26T12:00:00Z").unwrap();
+        let audit_path = temp.0.join("audit").join("broker-audit.jsonl");
+        let audit = AuditLog::new(&audit_path, None).unwrap();
+        let launcher = Arc::new(InaccessibleDiagMockLauncher {
+            captured: Mutex::new(None),
+            captured_at: fixed_now.to_rfc3339(),
+        });
+        let policy = BrokerPolicy {
+            require_windows: false,
+            require_gui_pe: true,
+            require_trusted_location: false,
+            require_user_identity: false,
+            reparse_stop_root: Some(temp.0.clone()),
+            ..BrokerPolicy::default()
+        };
+        let client = BrokerClient::new(
+            broker_exe.clone(),
+            temp.0.join("requests"),
+            &audit,
+            policy,
+            launcher.clone(),
+            Arc::new(NoopIdentity),
+            Arc::new(FixedClock(fixed_now)),
+        );
+        let result = client
+            .execute_file_handle_diagnostic(
+                &FileHandleDiagnosticRequest {
+                    file_type_index: 37,
+                    expected_file_handles: 1000,
+                    maximum_samples: 16,
+                    reason: "same-token diagnostic test".to_owned(),
+                },
+                None,
+            )
+            .expect("inaccessible protected diagnostic should return operational result");
+        assert!(result.attribution.requires_administrator);
+        assert!(!result.attribution.requires_kernel_driver);
+        assert_eq!(result.attribution.native_error_code, 5);
+        assert_eq!(result.attribution.attempted_samples, 0);
+
+        let captured = launcher
+            .captured
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("mock launcher must have been invoked");
+        assert!(paths_equal(&captured.executable, &broker_exe));
+        assert!(paths_equal(&captured.working_dir, &broker_dir));
+        assert_eq!(captured.args[0], "diagnostics");
+        assert_eq!(captured.args[1], "file-handles");
+
+        // Ensure inconsistent non-access-denied zero counts stay rejected.
+        let token = "0123456789abcdef0123456789abcdef";
+        let digest = "a".repeat(64);
+        let bad_result = temp.0.join("bad.result.json");
+        let bad_payload = json!({
+            "schemaVersion": 1,
+            "token": token,
+            "requestDigest": digest,
+            "capturedAtUtc": fixed_now.to_rfc3339(),
+            "totalFileHandles": 0,
+            "requestedSamples": 0,
+            "attemptedSamples": 0,
+            "duplicatedSamples": 0,
+            "resolvedPathSamples": 0,
+            "debugPrivilegeEnabled": false,
+            "requiresKernelDriver": false,
+            "nativeErrorCode": 0,
+            "summary": "inconsistent zero counts",
+            "pathGroups": [],
+            "filterInstances": []
+        });
+        fs::write(&bad_result, serde_json::to_vec(&bad_payload).unwrap()).unwrap();
+        let err = ElevatedFileHandleDiagnosticClient::validate_and_read_result(
+            &bad_result,
+            token,
+            &digest,
+        )
+        .expect_err("zero total handles without access-denied code must remain rejected");
+        assert!(err.contains("inconsistent"), "unexpected error: {err}");
+    }
 }

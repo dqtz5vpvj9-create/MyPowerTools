@@ -3,6 +3,17 @@ use std::collections::HashSet;
 use cpui::{IconName, Tone};
 use serde_json::Value;
 
+const READ_STATE_PREFIX: &str = "\u{1f}mpt-read:";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ToolReadState {
+    Unchecked,
+    Loading,
+    Ready,
+    Action,
+    Retry,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ToolEntry {
     pub(crate) id: String,
@@ -117,14 +128,35 @@ impl SnapshotView {
                         };
                         let icon_raw = read_str(m.get("icon")).trim();
                         let icon = (!icon_raw.is_empty()).then(|| icon_raw.to_string());
+                        let raw_state = read_str(m.get("state")).trim();
+                        let enabled = m.get("enabled").and_then(Value::as_bool);
+                        let read_state = m
+                            .get("readState")
+                            .and_then(Value::as_str)
+                            .and_then(parse_read_state_token);
+                        let read_hint = read_str(m.get("readHint"));
+                        let allow_read_state = match enabled {
+                            Some(true) => true,
+                            Some(false) => false,
+                            None => !is_disabled_state(raw_state),
+                        };
+                        let state = if let Some(rs) = read_state
+                            && allow_read_state
+                        {
+                            encode_read_state(rs, read_hint)
+                        } else if raw_state.starts_with(READ_STATE_PREFIX) {
+                            String::new()
+                        } else {
+                            raw_state.to_string()
+                        };
                         Some(ToolEntry {
                             id,
                             title,
                             description: read_str(m.get("description")).trim().to_string(),
                             category: read_str(m.get("category")).trim().to_string(),
-                            state: read_str(m.get("state")).trim().to_string(),
+                            state,
                             favorite: m.get("favorite").and_then(Value::as_bool).unwrap_or(false),
-                            enabled: m.get("enabled").and_then(Value::as_bool),
+                            enabled,
                             icon,
                         })
                     })
@@ -366,6 +398,24 @@ impl SnapshotView {
         out
     }
 
+    pub(crate) fn has_tool_read_states(&self) -> bool {
+        self.tools.iter().any(|t| tool_read_state(t).is_some())
+    }
+
+    pub(crate) fn read_state_count(&self, state: ToolReadState) -> usize {
+        self.tools
+            .iter()
+            .filter(|t| tool_read_state(t).is_some_and(|(actual, _)| actual == state))
+            .count()
+    }
+
+    pub(crate) fn enabled_tool_count(&self) -> usize {
+        self.tools
+            .iter()
+            .filter(|t| tool_is_enabled_effective(t))
+            .count()
+    }
+
     pub(crate) fn ready_tool_count(&self) -> usize {
         self.tools
             .iter()
@@ -418,8 +468,143 @@ fn read_str(value: Option<&Value>) -> &str {
     value.and_then(Value::as_str).unwrap_or("")
 }
 
+fn parse_read_state_token(raw: &str) -> Option<ToolReadState> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "unchecked" => Some(ToolReadState::Unchecked),
+        "loading" => Some(ToolReadState::Loading),
+        "ready" => Some(ToolReadState::Ready),
+        "action" => Some(ToolReadState::Action),
+        "retry" => Some(ToolReadState::Retry),
+        _ => None,
+    }
+}
+
+fn read_state_token(state: ToolReadState) -> &'static str {
+    match state {
+        ToolReadState::Unchecked => "unchecked",
+        ToolReadState::Loading => "loading",
+        ToolReadState::Ready => "ready",
+        ToolReadState::Action => "action",
+        ToolReadState::Retry => "retry",
+    }
+}
+
+fn is_disabled_state(raw: &str) -> bool {
+    matches!(raw.trim().to_ascii_lowercase().as_str(), "disabled" | "已禁用")
+}
+
+pub(crate) fn tool_is_enabled_effective(tool: &ToolEntry) -> bool {
+    match tool.enabled {
+        Some(flag) => flag,
+        None => !is_disabled_state(&tool.state),
+    }
+}
+
+fn encode_read_state(read_state: ToolReadState, read_hint: &str) -> String {
+    let hint = read_hint.trim().replace('\u{1f}', " ");
+    let token = read_state_token(read_state);
+    if hint.is_empty() {
+        format!("{READ_STATE_PREFIX}{token}")
+    } else {
+        format!("{READ_STATE_PREFIX}{token}\u{1f}{hint}")
+    }
+}
+
+fn parse_encoded_read_state(raw: &str) -> Option<(ToolReadState, Option<&str>)> {
+    let rest = raw.strip_prefix(READ_STATE_PREFIX)?;
+    let (token, hint) = match rest.split_once('\u{1f}') {
+        Some((token, hint)) => {
+            let trimmed = hint.trim();
+            (token, (!trimmed.is_empty()).then_some(trimmed))
+        }
+        None => (rest, None),
+    };
+    Some((parse_read_state_token(token)?, hint))
+}
+
+pub(crate) fn tool_read_state(tool: &ToolEntry) -> Option<(ToolReadState, Option<&str>)> {
+    if !tool_is_enabled_effective(tool) {
+        return None;
+    }
+    parse_encoded_read_state(&tool.state)
+}
+
+pub(crate) fn tool_read_hint(tool: &ToolEntry) -> Option<String> {
+    let (read_state, hint) = tool_read_state(tool)?;
+    if let Some(text) = hint {
+        return Some(text.to_string());
+    }
+    Some(
+        match read_state {
+            ToolReadState::Unchecked => "已启用，打开后读取实时状态",
+            ToolReadState::Loading => "正在读取实时状态",
+            ToolReadState::Ready => "上次读取已成功",
+            ToolReadState::Action => "需要完成下一步操作",
+            ToolReadState::Retry => "上次读取失败，打开后重试",
+        }
+        .to_string(),
+    )
+}
+
+pub(crate) fn push_tool_read_state_counts(snapshot: &SnapshotView, parts: &mut Vec<String>) {
+    if snapshot.has_tool_read_states() {
+        let ready = snapshot.ready_tool_count();
+        let loading = snapshot.read_state_count(ToolReadState::Loading);
+        let unchecked = snapshot.read_state_count(ToolReadState::Unchecked);
+        if ready > 0 {
+            parts.push(format!("{ready} 个就绪"));
+        }
+        if loading > 0 {
+            parts.push(format!("{loading} 个读取中"));
+        }
+        if unchecked > 0 {
+            parts.push(format!("{unchecked} 个可打开"));
+        }
+        if ready == 0 && loading == 0 && unchecked == 0 {
+            parts.push(format!("{} 个已启用", snapshot.enabled_tool_count()));
+        }
+    } else {
+        parts.push(format!("{} 个就绪", snapshot.ready_tool_count()));
+    }
+}
+
+fn read_state_status(read_state: ToolReadState) -> ToolStatusInfo {
+    match read_state {
+        ToolReadState::Unchecked => ToolStatusInfo {
+            label: "可打开".to_string(),
+            tone: Tone::Neutral,
+            is_ready: false,
+            needs_attention: false,
+        },
+        ToolReadState::Loading => ToolStatusInfo {
+            label: "读取中".to_string(),
+            tone: Tone::Accent,
+            is_ready: false,
+            needs_attention: false,
+        },
+        ToolReadState::Ready => ToolStatusInfo {
+            label: "就绪".to_string(),
+            tone: Tone::Success,
+            is_ready: true,
+            needs_attention: false,
+        },
+        ToolReadState::Action => ToolStatusInfo {
+            label: "待操作".to_string(),
+            tone: Tone::Warning,
+            is_ready: false,
+            needs_attention: true,
+        },
+        ToolReadState::Retry => ToolStatusInfo {
+            label: "需重试".to_string(),
+            tone: Tone::Danger,
+            is_ready: false,
+            needs_attention: true,
+        },
+    }
+}
+
 pub(crate) fn tool_status_for(tool: &ToolEntry) -> ToolStatusInfo {
-    if tool.enabled == Some(false) {
+    if !tool_is_enabled_effective(tool) {
         return ToolStatusInfo {
             label: "已禁用".to_string(),
             tone: Tone::Neutral,
@@ -427,10 +612,16 @@ pub(crate) fn tool_status_for(tool: &ToolEntry) -> ToolStatusInfo {
             needs_attention: false,
         };
     }
+    if let Some((read_state, _)) = parse_encoded_read_state(&tool.state) {
+        return read_state_status(read_state);
+    }
     tool_status(&tool.state)
 }
 
 pub(crate) fn tool_status(raw: &str) -> ToolStatusInfo {
+    if let Some((read_state, _)) = parse_encoded_read_state(raw) {
+        return read_state_status(read_state);
+    }
     let trimmed = raw.trim();
     let key = trimmed.to_ascii_lowercase();
     match key.as_str() {
@@ -665,7 +856,14 @@ pub(crate) fn search_score(query: &str, tool: &ToolEntry) -> Option<i32> {
     let description = normalize_search(&tool.description);
     let category = normalize_search(&tool.category);
     let status = normalize_search(&tool_status_for(tool).label);
-    let raw_state = normalize_search(&tool.state);
+    let (raw_state, read_hint) = match parse_encoded_read_state(&tool.state) {
+        Some((read_state, _)) if tool_is_enabled_effective(tool) => (
+            normalize_search(read_state_token(read_state)),
+            normalize_search(tool_read_hint(tool).as_deref().unwrap_or("")),
+        ),
+        Some(_) => (String::new(), String::new()),
+        None => (normalize_search(&tool.state), String::new()),
+    };
 
     let words: Vec<&str> = phrase.split(' ').filter(|w| !w.is_empty()).collect();
     let haystack = [
@@ -675,6 +873,7 @@ pub(crate) fn search_score(query: &str, tool: &ToolEntry) -> Option<i32> {
         category.as_str(),
         status.as_str(),
         raw_state.as_str(),
+        read_hint.as_str(),
     ]
     .join(" ");
 
@@ -935,4 +1134,372 @@ pub(crate) fn route_display_title<'a>(route: &str, snapshot: &'a SnapshotView) -
 
 pub(crate) fn is_tool_route(route: &str) -> bool {
     system_title(route).is_none()
+}
+
+#[cfg(test)]
+mod tests {
+    use cpui::accesskit::{Action, ActionRequest, Node, NodeId, Role, TreeId};
+    use cpui::{App, Context, Offscreen, Tone, Ui};
+    use serde_json::{Value, json};
+
+    use super::{
+        SnapshotView, ToolReadState, search_score, tool_is_enabled_effective, tool_read_hint,
+        tool_read_state, tool_status_for,
+    };
+    use crate::{Workspace, light_theme};
+
+    struct TestApp {
+        workspace: Workspace,
+        route: String,
+        snapshot: Value,
+        events: Vec<(String, Value)>,
+    }
+
+    impl App for TestApp {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            let event = self.workspace.show(ui, &self.route, &self.snapshot, |_| {});
+            if let Some(ev) = event {
+                self.events.push(ev);
+            }
+        }
+    }
+
+    fn node_of(ctx: &Context, id: NodeId) -> Option<Node> {
+        ctx.accessibility()
+            .nodes
+            .into_iter()
+            .find(|(nid, _)| *nid == id)
+            .map(|(_, node)| node)
+    }
+
+    fn find_node(ctx: &Context, role: Role, label_contains: &str) -> NodeId {
+        let tree = ctx.accessibility();
+        tree.nodes
+            .iter()
+            .find_map(|(id, node)| {
+                let matches = node.label().is_some_and(|s| s.contains(label_contains))
+                    || node.value().is_some_and(|s| s.contains(label_contains));
+                (node.role() == role && matches).then_some(*id)
+            })
+            .unwrap_or_else(|| {
+                panic!("missing node role={role:?} matching {label_contains:?}");
+            })
+    }
+
+    fn has_text(ctx: &Context, needle: &str) -> bool {
+        ctx.accessibility().nodes.iter().any(|(_, node)| {
+            node.label().is_some_and(|s| s.contains(needle))
+                || node.value().is_some_and(|s| s.contains(needle))
+        })
+    }
+
+    fn has_role_label(ctx: &Context, role: Role, needle: &str) -> bool {
+        ctx.accessibility().nodes.iter().any(|(_, node)| {
+            node.role() == role
+                && (node.label().is_some_and(|s| s.contains(needle))
+                    || node.value().is_some_and(|s| s.contains(needle)))
+        })
+    }
+
+    fn click_node(ctx: &mut Context, target: &mut Offscreen, app: &mut TestApp, node: NodeId) {
+        let req = ActionRequest {
+            action: Action::Click,
+            target_tree: TreeId::ROOT,
+            target_node: node,
+            data: None,
+        };
+        assert!(ctx.accessibility_action(req));
+        ctx.frame(target, app);
+    }
+
+    fn settled_ctx() -> Context {
+        let mut theme = light_theme();
+        theme.motion = 0.0;
+        Context::new(theme)
+    }
+
+    #[test]
+    fn tool_read_state_separates_enabled_from_verified() {
+        let unchecked_tools: Vec<Value> = (1..=19)
+            .map(|idx| {
+                json!({
+                    "id": format!("tool-{idx}"),
+                    "title": format!("工具 {idx}"),
+                    "description": "启用但尚未读取实时状态",
+                    "category": "效率",
+                    "state": "ready",
+                    "enabled": true,
+                    "readState": "unchecked",
+                    "readHint": "打开后检查实时状态"
+                })
+            })
+            .collect();
+        let unchecked_snapshot = json!({ "tools": unchecked_tools });
+        let view = SnapshotView::parse(&unchecked_snapshot);
+        assert_eq!(view.tools.len(), 19);
+        assert_eq!(view.enabled_tool_count(), 19);
+        assert!(view.has_tool_read_states());
+        assert_eq!(view.ready_tool_count(), 0);
+        assert_eq!(view.attention_tool_count(), 0);
+        assert_eq!(view.read_state_count(ToolReadState::Unchecked), 19);
+        let first_status = tool_status_for(&view.tools[0]);
+        assert_eq!(first_status.label, "可打开");
+        assert_eq!(first_status.tone, Tone::Neutral);
+        assert!(!first_status.is_ready);
+        assert!(!first_status.needs_attention);
+        assert_eq!(
+            tool_read_hint(&view.tools[0]).as_deref(),
+            Some("打开后检查实时状态")
+        );
+        assert_eq!(search_score("mpt", &view.tools[0]), None);
+        assert!(search_score("可打开", &view.tools[0]).is_some());
+        assert!(search_score("实时状态", &view.tools[0]).is_some());
+
+        let mut ctx = settled_ctx();
+        let mut target = Offscreen::new(1180.0, 760.0, 1.0).unwrap();
+        let mut app = TestApp {
+            workspace: Workspace::default(),
+            route: "home".to_string(),
+            snapshot: unchecked_snapshot,
+            events: Vec::new(),
+        };
+        ctx.frame(&mut target, &mut app);
+        assert!(!has_text(&ctx, "19 个就绪"));
+        assert!(has_text(&ctx, "19 个工具"));
+        assert!(has_text(&ctx, "19 个可打开"));
+        assert!(has_text(&ctx, "打开后检查实时状态"));
+        let home_tile = find_node(&ctx, Role::Button, "打开 工具 1");
+        assert!(!node_of(&ctx, home_tile).unwrap().is_disabled());
+        click_node(&mut ctx, &mut target, &mut app, home_tile);
+        assert_eq!(
+            app.events.pop(),
+            Some(("navigate".to_string(), json!({ "id": "tool-1" })))
+        );
+
+        app.route = "tools".to_string();
+        ctx.frame(&mut target, &mut app);
+        assert!(!has_text(&ctx, "19 个就绪"));
+        assert!(has_text(&ctx, "19 个可打开"));
+        let open_first = find_node(&ctx, Role::Button, "打开 工具 1");
+        assert!(!node_of(&ctx, open_first).unwrap().is_disabled());
+        click_node(&mut ctx, &mut target, &mut app, open_first);
+        assert_eq!(
+            app.events.pop(),
+            Some(("navigate".to_string(), json!({ "id": "tool-1" })))
+        );
+        let ready_filter = find_node(&ctx, Role::RadioButton, "就绪");
+        click_node(&mut ctx, &mut target, &mut app, ready_filter);
+        assert!(has_text(&ctx, "未找到匹配的工具"));
+
+        let mixed_snapshot = json!({
+            "tools": [
+                {
+                    "id": "unchecked",
+                    "title": "待检工具",
+                    "description": "尚未读取",
+                    "category": "效率",
+                    "state": "ready",
+                    "enabled": true,
+                    "readState": "unchecked",
+                    "readHint": "可打开检查"
+                },
+                {
+                    "id": "loading",
+                    "title": "读取工具",
+                    "description": "正在检查",
+                    "category": "效率",
+                    "state": "ready",
+                    "enabled": true,
+                    "readState": "loading"
+                },
+                {
+                    "id": "ready",
+                    "title": "就绪工具",
+                    "description": "上次成功",
+                    "category": "效率",
+                    "state": "ready",
+                    "enabled": true,
+                    "readState": "ready",
+                    "readHint": "上次读取成功"
+                },
+                {
+                    "id": "action",
+                    "title": "操作工具",
+                    "description": "需要授权",
+                    "category": "系统",
+                    "state": "ready",
+                    "enabled": true,
+                    "readState": "action",
+                    "readHint": "请先完成授权步骤"
+                },
+                {
+                    "id": "retry",
+                    "title": "重试工具",
+                    "description": "上次超时",
+                    "category": "系统",
+                    "state": "ready",
+                    "enabled": true,
+                    "readState": "retry",
+                    "readHint": "上次打开失败，点击重试"
+                },
+                {
+                    "id": "disabled-explicit",
+                    "title": "禁用覆盖工具",
+                    "description": "已停用",
+                    "category": "系统",
+                    "state": "ready",
+                    "enabled": false,
+                    "readState": "ready",
+                    "readHint": "不应显示"
+                },
+                {
+                    "id": "disabled-state",
+                    "title": "状态禁用工具",
+                    "description": "状态为禁用",
+                    "category": "系统",
+                    "state": "disabled",
+                    "readState": "ready",
+                    "readHint": "不应显示"
+                },
+                {
+                    "id": "spoofed",
+                    "title": "伪造前缀工具",
+                    "state": "\u{1f}mpt-read:ready"
+                }
+            ]
+        });
+        let mixed = SnapshotView::parse(&mixed_snapshot);
+        assert_eq!(mixed.tools.len(), 8);
+        assert_eq!(mixed.enabled_tool_count(), 6);
+        assert_eq!(mixed.ready_tool_count(), 1);
+        assert_eq!(mixed.attention_tool_count(), 2);
+        assert_eq!(mixed.read_state_count(ToolReadState::Unchecked), 1);
+        assert_eq!(mixed.read_state_count(ToolReadState::Loading), 1);
+        assert_eq!(mixed.read_state_count(ToolReadState::Ready), 1);
+        assert_eq!(mixed.read_state_count(ToolReadState::Action), 1);
+        assert_eq!(mixed.read_state_count(ToolReadState::Retry), 1);
+        assert_eq!(
+            tool_status_for(mixed.find_tool("loading").unwrap()).label,
+            "读取中"
+        );
+        assert!(!tool_status_for(mixed.find_tool("loading").unwrap()).is_ready);
+        assert_eq!(
+            tool_read_hint(mixed.find_tool("loading").unwrap()).as_deref(),
+            Some("正在读取实时状态")
+        );
+        assert!(tool_status_for(mixed.find_tool("ready").unwrap()).is_ready);
+        assert_eq!(
+            tool_status_for(mixed.find_tool("action").unwrap()).label,
+            "待操作"
+        );
+        assert!(tool_status_for(mixed.find_tool("action").unwrap()).needs_attention);
+        assert_eq!(
+            tool_status_for(mixed.find_tool("retry").unwrap()).label,
+            "需重试"
+        );
+        assert!(tool_status_for(mixed.find_tool("retry").unwrap()).needs_attention);
+        for disabled_id in ["disabled-explicit", "disabled-state"] {
+            let tool = mixed.find_tool(disabled_id).unwrap();
+            assert!(!tool_is_enabled_effective(tool));
+            assert_eq!(tool_read_state(tool), None);
+            assert_eq!(tool_read_hint(tool), None);
+            let status = tool_status_for(tool);
+            assert_eq!(status.label, "已禁用");
+            assert!(!status.is_ready);
+            assert!(!status.needs_attention);
+        }
+        let spoofed = mixed.find_tool("spoofed").unwrap();
+        assert_eq!(spoofed.state, "");
+        assert!(!tool_status_for(spoofed).is_ready);
+
+        let mut mixed_app = TestApp {
+            workspace: Workspace::default(),
+            route: "home".to_string(),
+            snapshot: mixed_snapshot,
+            events: Vec::new(),
+        };
+        mixed_app.workspace.set_pinned_quick_tools([
+            "disabled-explicit".to_string(),
+            "disabled-state".to_string(),
+        ]);
+        ctx.frame(&mut target, &mut mixed_app);
+        assert!(has_text(&ctx, "8 个工具"));
+        assert!(has_text(&ctx, "1 个就绪"));
+        assert!(has_text(&ctx, "1 个读取中"));
+        assert!(has_text(&ctx, "1 个可打开"));
+        assert!(has_text(&ctx, "2 个工具需关注"));
+        assert!(!has_text(&ctx, "不应显示"));
+        assert!(
+            node_of(&ctx, find_node(&ctx, Role::Button, "禁用覆盖工具（已禁用）"))
+                .unwrap()
+                .is_disabled()
+        );
+        assert!(
+            node_of(&ctx, find_node(&ctx, Role::Button, "状态禁用工具（已禁用）"))
+                .unwrap()
+                .is_disabled()
+        );
+
+        mixed_app.route = "tools".to_string();
+        ctx.frame(&mut target, &mut mixed_app);
+        assert!(has_text(&ctx, "共 8 个工具"));
+        assert!(has_role_label(&ctx, Role::RadioButton, "就绪 1"));
+        assert!(has_role_label(&ctx, Role::RadioButton, "需关注 2"));
+        assert!(has_text(&ctx, "请先完成授权步骤"));
+        assert!(has_text(&ctx, "上次打开失败，点击重试"));
+        assert!(!has_text(&ctx, "不应显示"));
+
+        let action_btn = find_node(&ctx, Role::Button, "打开 操作工具");
+        assert!(!node_of(&ctx, action_btn).unwrap().is_disabled());
+        click_node(&mut ctx, &mut target, &mut mixed_app, action_btn);
+        assert_eq!(
+            mixed_app.events.pop(),
+            Some(("navigate".to_string(), json!({ "id": "action" })))
+        );
+
+        let retry_btn = find_node(&ctx, Role::Button, "打开 重试工具（重试）");
+        assert!(!node_of(&ctx, retry_btn).unwrap().is_disabled());
+        click_node(&mut ctx, &mut target, &mut mixed_app, retry_btn);
+        assert_eq!(
+            mixed_app.events.pop(),
+            Some(("navigate".to_string(), json!({ "id": "retry" })))
+        );
+
+        let ready_seg = find_node(&ctx, Role::RadioButton, "就绪 1");
+        click_node(&mut ctx, &mut target, &mut mixed_app, ready_seg);
+        assert!(has_role_label(&ctx, Role::Button, "打开 就绪工具"));
+        assert!(!has_role_label(&ctx, Role::Button, "打开 待检工具"));
+        assert!(!has_role_label(&ctx, Role::Button, "打开 读取工具"));
+        assert!(!has_role_label(&ctx, Role::Button, "打开 操作工具"));
+        assert!(!has_role_label(&ctx, Role::Button, "打开 重试工具（重试）"));
+        assert!(!has_role_label(&ctx, Role::Button, "禁用覆盖工具（已禁用）"));
+
+        let attention_seg = find_node(&ctx, Role::RadioButton, "需关注 2");
+        click_node(&mut ctx, &mut target, &mut mixed_app, attention_seg);
+        assert!(has_role_label(&ctx, Role::Button, "打开 操作工具"));
+        assert!(has_role_label(&ctx, Role::Button, "打开 重试工具（重试）"));
+        assert!(!has_role_label(&ctx, Role::Button, "打开 就绪工具"));
+        assert!(!has_role_label(&ctx, Role::Button, "打开 待检工具"));
+        assert!(!has_role_label(&ctx, Role::Button, "打开 读取工具"));
+        assert!(!has_role_label(&ctx, Role::Button, "禁用覆盖工具（已禁用）"));
+
+        // Fixtures without readState preserve all existing behavior.
+        let legacy_snapshot = json!({
+            "tools": [
+                { "id": "legacy-ready", "title": "旧版就绪", "state": "ready" },
+                { "id": "legacy-loading", "title": "旧版加载", "state": "loading" }
+            ]
+        });
+        let legacy = SnapshotView::parse(&legacy_snapshot);
+        assert!(!legacy.has_tool_read_states());
+        assert_eq!(legacy.ready_tool_count(), 2);
+        assert_eq!(tool_status_for(&legacy.tools[1]).label, "加载中");
+        mixed_app.workspace = Workspace::default();
+        mixed_app.snapshot = legacy_snapshot;
+        mixed_app.route = "tools".to_string();
+        ctx.frame(&mut target, &mut mixed_app);
+        assert!(has_text(&ctx, "共 2 个工具 · 2 个就绪 · 0 个已收藏"));
+        assert!(has_role_label(&ctx, Role::RadioButton, "就绪"));
+        assert!(!has_role_label(&ctx, Role::RadioButton, "就绪 "));
+    }
 }

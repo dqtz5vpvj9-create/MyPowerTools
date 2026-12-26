@@ -139,6 +139,98 @@ pub(super) fn show(page: &mut Page, ui: &mut Ui<'_>, show_back: bool) {
 
     ui.separator();
 
+    // Local receive controls remain directly accessible on the initial page
+    // without requiring a server setup or paired peer, and never auto-start.
+    if !is_archive {
+        let receiving = page.is_receiving();
+        let tailnet_listener = page.is_tailnet_listener_running();
+        let receive_dir_summary = {
+            let dir = page.receive_directory_text();
+            if dir.is_empty() {
+                "默认收件目录".to_owned()
+            } else {
+                crate::model::file_name_of(dir).to_owned()
+            }
+        };
+        let mut receive_bar_action: Option<ReceiveBarAction> = None;
+        ui.row()
+            .w_fill()
+            .px(12)
+            .py(6)
+            .gap(8)
+            .justify_between()
+            .flex_wrap()
+            .bg_muted()
+            .items_center()
+            .children(|ui| {
+                ui.row().gap(6).items_center().children(|ui| {
+                    draw_status_dot(ui, receiving);
+                    let recv_label = if receiving {
+                        if tailnet_listener {
+                            format!("本机接收：已开启 · 保存到 {receive_dir_summary}")
+                        } else {
+                            format!("本机接收：已开启（等待直连） · 保存到 {receive_dir_summary}")
+                        }
+                    } else {
+                        format!("本机接收：已暂停 · 保存到 {receive_dir_summary}")
+                    };
+                    ui.text(recv_label).text_size(12).muted().truncate();
+                });
+                ui.row().gap(6).items_center().children(|ui| {
+                    if ui
+                        .button(if receiving { "停止接收" } else { "允许接收" })
+                        .icon(if receiving {
+                            IconName::Pause
+                        } else {
+                            IconName::Play
+                        })
+                        .outline()
+                        .small()
+                        .disabled(busy)
+                        .tooltip(if receiving {
+                            "暂停本机接收"
+                        } else {
+                            "开启本机接收，无需先配置服务器"
+                        })
+                        .clicked()
+                    {
+                        receive_bar_action = Some(ReceiveBarAction::Toggle);
+                    }
+                    if ui
+                        .button("接收设置")
+                        .icon(IconName::Settings)
+                        .ghost()
+                        .small()
+                        .tooltip("修改收件目录、本机名称和接收上限")
+                        .clicked()
+                    {
+                        receive_bar_action = Some(ReceiveBarAction::OpenSettings);
+                    }
+                });
+            });
+        if let Some(action) = receive_bar_action {
+            match action {
+                ReceiveBarAction::Toggle => {
+                    page.emit(
+                        if receiving {
+                            commands::RECEIVE_STOP
+                        } else {
+                            commands::RECEIVE_START
+                        },
+                        json!({}),
+                    );
+                }
+                ReceiveBarAction::OpenSettings => {
+                    page.open_sheet(ui, SheetKind::Receive);
+                    if !page.state.legacy.loaded {
+                        page.emit(commands::INSPECT, json!({}));
+                    }
+                }
+            }
+        }
+        ui.separator();
+    }
+
     // Drag-and-drop visual cue when files hover over the window.
     if ui.files_hovering() {
         ui.row()
@@ -232,9 +324,24 @@ pub(super) fn show(page: &mut Page, ui: &mut Ui<'_>, show_back: bool) {
             // Empty-state prompt matching `AssistantView.SyncEmptyState`.
             if items.is_empty() && pending_requests.is_empty() {
                 if !page.state.assistant.loaded {
-                    ui.empty("尚未加载会话")
+                    let (title, desc) = if page.state.legacy.loaded {
+                        if page.state.remembered_devices().is_empty() {
+                            (
+                                "可先在本机收发准备",
+                                "无需先配置服务器即可开启接收或选择要发送的文件。送达其他设备前，需先添加对方设备。",
+                            )
+                        } else {
+                            (
+                                "可先在本机收发准备",
+                                "无需先配置服务器即可开启接收或选择要发送的文件。刷新会话可读取历史消息与同步状态。",
+                            )
+                        }
+                    } else {
+                        ("尚未加载会话", "点击刷新读取本机文件助手状态。")
+                    };
+                    ui.empty(title)
                         .icon(IconName::Cloud)
-                        .description("点击刷新读取本机文件助手状态。")
+                        .description(desc)
                         .children(|ui| {
                             if ui.button("刷新会话").primary().small().clicked() {
                                 deferred_cmd = Some(commands::cmd(commands::ASSISTANT_INSPECT, json!({})));
@@ -268,7 +375,7 @@ pub(super) fn show(page: &mut Page, ui: &mut Ui<'_>, show_back: bool) {
                 } else if is_shared && !linked {
                     ui.empty("内容保存在这台设备")
                         .icon(IconName::Link)
-                        .description("尚未关联其他设备，内容暂时只在本机可见。")
+                        .description("无需先配置服务器，可直接开启本机接收或先选择文件。尚未关联其他设备，内容暂存于本机，送达其他设备需先添加或连接设备。")
                         .children(|ui| {
                             if ui.button("连接我的设备").primary().small().clicked() {
                                 deferred_sheet = Some(SheetKind::Link);
@@ -341,15 +448,44 @@ pub(super) fn show(page: &mut Page, ui: &mut Ui<'_>, show_back: bool) {
 
     ui.separator();
 
-    let can_send_scope = page.active_target_device_id.is_some()
+    let target_needs_pairing = page.target_requires_pairing();
+    let can_send_scope = (page.active_target_device_id.is_some() && !target_needs_pairing)
         || pub_state == "public"
         || pub_state == "private";
     let has_content =
         !page.forms.composer_text.trim().is_empty() || !page.forms.attachments.is_empty();
     let send_enabled = can_send_scope && has_content && !busy;
+    let delivery_hint: Option<(&str, SheetKind, &str)> = if target_needs_pairing {
+        Some((
+            "发送给这台设备前，需先完成配对。",
+            SheetKind::Pair,
+            "去添加设备",
+        ))
+    } else if is_shared
+        && matches!(
+            pub_state.as_str(),
+            "public-pending" | "public-left" | "public-denied"
+        )
+    {
+        Some((
+            "需先加入或重新授权公屏，或先添加目标设备，再发送。",
+            SheetKind::PublicRoom,
+            "公屏授权",
+        ))
+    } else if is_shared && !linked {
+        let msg = if page.forms.attachments.is_empty() {
+            "未连接其他设备：可先选择文件暂存本机，送达对方需先添加设备。"
+        } else {
+            "已选好文件；未连接其他设备，点“发送”仅暂存本机，送达对方需先添加设备。"
+        };
+        Some((msg, SheetKind::Pair, "去添加设备"))
+    } else {
+        None
+    };
 
     let mut trigger_send = ui.shortcut_pressed(Shortcut::command(Key::Enter)) && send_enabled;
     let mut trigger_save_draft = false;
+    let mut composer_sheet: Option<SheetKind> = None;
 
     ui.column()
         .w_fill()
@@ -368,6 +504,16 @@ pub(super) fn show(page: &mut Page, ui: &mut Ui<'_>, show_back: bool) {
                 ))
                 .text_size(11)
                 .text_color(t.warning);
+            }
+
+            if let Some((hint, sheet, btn_label)) = delivery_hint {
+                ui.row().w_fill().gap(6).flex_wrap().items_center().children(|ui| {
+                    ui.icon(IconName::Info).size(13).text_color(t.warning);
+                    ui.text(hint).text_size(11).text_color(t.warning);
+                    if ui.button(btn_label).link().small().clicked() {
+                        composer_sheet = Some(sheet);
+                    }
+                });
             }
 
             if !page.forms.attachments.is_empty()
@@ -460,7 +606,9 @@ pub(super) fn show(page: &mut Page, ui: &mut Ui<'_>, show_back: bool) {
             });
         });
 
-    if trigger_save_draft {
+    if let Some(sheet) = composer_sheet {
+        page.open_sheet(ui, sheet);
+    } else if trigger_save_draft {
         let args = commands::preferences_update_args(
             &active_key,
             &page.forms.composer_text,
@@ -477,6 +625,11 @@ pub(super) fn show(page: &mut Page, ui: &mut Ui<'_>, show_back: bool) {
         );
         page.emit(commands::ASSISTANT_SEND, args);
     }
+}
+
+enum ReceiveBarAction {
+    Toggle,
+    OpenSettings,
 }
 
 enum HeaderAction {

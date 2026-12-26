@@ -257,6 +257,15 @@ fn spawn_core(root:&Path)->Result<()>{
 async fn stream(client:Client,requests:&mut mpsc::Receiver<Action>,bus:&Bus)->Result<()> {
     let mut host=client.host.clone();
     let (seq,snapshot)=client.snapshot(true).await?;
+    #[cfg(windows)]
+    let snapshot={
+        let mut state=snapshot;
+        // Off of the CPUI render thread, once per connection. A missing or
+        // inconsistent receipt never turns on unattended updates.
+        let enrolled=tokio::task::spawn_blocking(mpt_maintenance::is_enrolled).await.unwrap_or(false);
+        state["maintenanceEnrolled"]=json!(enrolled);
+        state
+    };
     bus.send(Message::Snapshot(snapshot));
     let mut events=host.subscribe_host_events(h::HostEventsRequest{last_event_seq:seq}).await?.into_inner();
     let mut logs=host.tail_logs(h::TailLogsRequest::default()).await?.into_inner();

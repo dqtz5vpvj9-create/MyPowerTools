@@ -18,10 +18,10 @@ use crate::display::{
     create_platform_overlay_service, display_list_json,
 };
 use crate::integration::{
-    HotkeyDiagnostic, HotkeyService, LogicalHotkeyService, LogicalTrayService, TrayService,
-    TraySnapshot, build_hotkey_diagnostics, build_hotkey_sync_items, build_tray_snapshot,
-    create_platform_hotkey_service, is_reminder_phase_running, resolve_hotkey_command,
-    resolve_tray_action,
+    HotkeyDiagnostic, HotkeyService, HotkeySyncItem, LogicalHotkeyService, LogicalTrayService,
+    TrayService, TraySnapshot, build_hotkey_diagnostics, build_hotkey_sync_items,
+    build_tray_snapshot, create_platform_hotkey_service, is_reminder_phase_running,
+    parse_hotkey_gesture, resolve_hotkey_command, resolve_tray_action,
 };
 use crate::legacy::import_ini_file;
 use crate::shared::{
@@ -96,9 +96,7 @@ pub struct ScreenEaseRuntime {
 
 impl ScreenEaseRuntime {
     pub fn new(root: PathBuf) -> Result<Arc<Self>> {
-        let display = create_platform_display_service();
-        let overlay = create_platform_overlay_service();
-        Self::with_adapters(root, display, overlay)
+        Self::new_with_native_hotkeys(root)
     }
 
     /// Creates a runtime wired to the platform's lazy native global hotkey registrar in
@@ -968,11 +966,14 @@ impl ScreenEaseRuntime {
 
     fn sync_hotkeys_command_locked(&self) -> Result<Value> {
         let mut state = self.store.load();
-        let diagnostics = self.sync_hotkeys_locked(&state);
-        if self.hotkeys.is_host_backed() && state.hotkeys_need_sync {
-            state.hotkeys_need_sync = false;
-            state.updated_at = now_fixed();
-            self.store.save(&state)?;
+        let (synced, diagnostics) = self.sync_hotkeys_locked(&state);
+        if self.hotkeys.is_host_backed() {
+            let next_needs_sync = !synced;
+            if next_needs_sync != state.hotkeys_need_sync {
+                state.hotkeys_need_sync = next_needs_sync;
+                state.updated_at = now_fixed();
+                self.store.save(&state)?;
+            }
         }
         Ok(json!({
             "hotkeys": diagnostics.iter().map(HotkeyDiagnostic::to_json).collect::<Vec<_>>(),
@@ -1022,8 +1023,8 @@ impl ScreenEaseRuntime {
         state.updated_at = now_fixed();
         self.store.save(&state)?;
         let diagnostics = if state.hotkeys_need_sync {
-            let diags = self.sync_hotkeys_locked(&state);
-            if self.hotkeys.is_host_backed() {
+            let (synced, diags) = self.sync_hotkeys_locked(&state);
+            if self.hotkeys.is_host_backed() && synced {
                 state.hotkeys_need_sync = false;
                 state.updated_at = now_fixed();
                 self.store.save(&state)?;
@@ -1092,8 +1093,8 @@ impl ScreenEaseRuntime {
         self.reapply_persisted_effect_locked()?;
         let mut latest = self.store.load();
         let overlay_runtime = self.refresh_overlay_locked(&latest, true);
-        let _ = self.sync_hotkeys_locked(&latest);
-        if self.hotkeys.is_host_backed() {
+        let (synced, _) = self.sync_hotkeys_locked(&latest);
+        if self.hotkeys.is_host_backed() && synced {
             latest.hotkeys_need_sync = false;
             latest.updated_at = now_fixed();
             self.store.save(&latest)?;
@@ -1179,8 +1180,8 @@ impl ScreenEaseRuntime {
         let mut after = self.store.load();
         let overlay_runtime = self.refresh_overlay_locked(&after, true);
         if hotkeys_changed {
-            let _ = self.sync_hotkeys_locked(&after);
-            if self.hotkeys.is_host_backed() {
+            let (synced, _) = self.sync_hotkeys_locked(&after);
+            if self.hotkeys.is_host_backed() && synced {
                 after.hotkeys_need_sync = false;
                 after.updated_at = now_fixed();
                 self.store.save(&after)?;
@@ -1240,9 +1241,11 @@ impl ScreenEaseRuntime {
         Ok(state)
     }
 
-    fn sync_hotkeys_locked(&self, state: &ScreenEaseState) -> Vec<HotkeyDiagnostic> {
+    fn sync_hotkeys_locked(&self, state: &ScreenEaseState) -> (bool, Vec<HotkeyDiagnostic>) {
         let items = build_hotkey_sync_items(state);
-        self.hotkeys.apply(&items)
+        let diagnostics = self.hotkeys.apply(&items);
+        let synced = hotkeys_synced_cleanly(&items, &diagnostics);
+        (synced, diagnostics)
     }
 
     fn sync_pending_hotkeys_locked(&self) -> Result<()> {
@@ -1250,11 +1253,14 @@ impl ScreenEaseRuntime {
         if !state.hotkeys_need_sync && !self.hotkeys.is_host_backed() {
             return Ok(());
         }
-        let _ = self.sync_hotkeys_locked(&state);
-        if state.hotkeys_need_sync && self.hotkeys.is_host_backed() {
-            state.hotkeys_need_sync = false;
-            state.updated_at = now_fixed();
-            self.store.save(&state)?;
+        let (synced, _) = self.sync_hotkeys_locked(&state);
+        if self.hotkeys.is_host_backed() {
+            let next_needs_sync = !synced;
+            if next_needs_sync != state.hotkeys_need_sync {
+                state.hotkeys_need_sync = next_needs_sync;
+                state.updated_at = now_fixed();
+                self.store.save(&state)?;
+            }
         }
         Ok(())
     }
@@ -1392,6 +1398,31 @@ impl Drop for ServiceActiveGuard<'_> {
     fn drop(&mut self) {
         self.0.store(false, Ordering::SeqCst);
     }
+}
+
+fn hotkeys_synced_cleanly(items: &[HotkeySyncItem], diagnostics: &[HotkeyDiagnostic]) -> bool {
+    items.iter().all(|item| {
+        if !item.enabled {
+            return true;
+        }
+        let Ok(expected) = parse_hotkey_gesture(&item.gesture, true) else {
+            return false;
+        };
+        let mut matched = false;
+        for diag in diagnostics {
+            if diag.id.eq_ignore_ascii_case(&item.id) {
+                if !diag.enabled
+                    || diag.state != "registered"
+                    || (!diag.gesture.eq_ignore_ascii_case(&expected.normalized)
+                        && !diag.gesture.eq_ignore_ascii_case(&item.gesture))
+                {
+                    return false;
+                }
+                matched = true;
+            }
+        }
+        matched
+    })
 }
 
 fn compute_next_wake_deadline(
@@ -1912,5 +1943,490 @@ mod reminder_regression_tests {
         assert_eq!(after["values"]["advanced"]["smoothTransitions"], false);
 
         rt.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn startup_restores_configured_hotkeys() {
+        use std::sync::Mutex;
+        use std::time::Duration;
+
+        use serde_json::Value;
+        use tokio_util::sync::CancellationToken;
+
+        use crate::display::{
+            BrokerOperationResult, DisplayProfileIntent, DisplayService, DisplaySnapshot,
+            DisplayWriterStatus,
+        };
+        use crate::integration::{
+            HotkeyDiagnostic, HotkeyService, HotkeySyncItem, LogicalTrayService,
+            create_platform_hotkey_service, validate_and_plan_hotkeys,
+        };
+        use crate::state::{ScreenEaseHotkeyBinding, ScreenEaseState, ScreenEaseStore};
+
+        struct MockDisplay {
+            writes: AtomicUsize,
+            resets: AtomicUsize,
+        }
+
+        impl MockDisplay {
+            fn new() -> Arc<Self> {
+                Arc::new(Self {
+                    writes: AtomicUsize::new(0),
+                    resets: AtomicUsize::new(0),
+                })
+            }
+        }
+
+        impl DisplayService for MockDisplay {
+            fn list_displays(&self) -> Vec<DisplaySnapshot> {
+                vec![DisplaySnapshot {
+                    id: "primary".to_owned(),
+                    name: "Primary".to_owned(),
+                    state: "connected".to_owned(),
+                    width: 1920,
+                    height: 1080,
+                    refresh_rate_hz: 60,
+                    orientation: "landscape".to_owned(),
+                    primary: true,
+                    detail: "Mock display for hotkey startup regression test.".to_owned(),
+                }]
+            }
+
+            fn writer_status(&self) -> DisplayWriterStatus {
+                DisplayWriterStatus {
+                    available: true,
+                    state: "ready".to_owned(),
+                    message: "Mock writer ready.".to_owned(),
+                }
+            }
+
+            fn apply_profile(&self, _intent: &DisplayProfileIntent) -> BrokerOperationResult {
+                self.writes.fetch_add(1, Ordering::SeqCst);
+                BrokerOperationResult {
+                    success: true,
+                    state: "applied".to_owned(),
+                    message: "Mock apply.".to_owned(),
+                }
+            }
+
+            fn reset(&self) -> Option<BrokerOperationResult> {
+                self.resets.fetch_add(1, Ordering::SeqCst);
+                Some(BrokerOperationResult {
+                    success: true,
+                    state: "reset".to_owned(),
+                    message: "Mock reset.".to_owned(),
+                })
+            }
+        }
+
+        struct MockHotkeyService {
+            host_backed: bool,
+            conflicted_gesture: Mutex<Option<String>>,
+            apply_calls: AtomicUsize,
+            unregister_calls: AtomicUsize,
+            applied_snapshots: Mutex<Vec<Vec<HotkeySyncItem>>>,
+            diagnostics: Mutex<Vec<HotkeyDiagnostic>>,
+        }
+
+        impl MockHotkeyService {
+            fn new(host_backed: bool, conflicted_gesture: Option<&str>) -> Arc<Self> {
+                Arc::new(Self {
+                    host_backed,
+                    conflicted_gesture: Mutex::new(conflicted_gesture.map(str::to_owned)),
+                    apply_calls: AtomicUsize::new(0),
+                    unregister_calls: AtomicUsize::new(0),
+                    applied_snapshots: Mutex::new(Vec::new()),
+                    diagnostics: Mutex::new(Vec::new()),
+                })
+            }
+
+            fn set_conflict(&self, gesture: Option<&str>) {
+                *self
+                    .conflicted_gesture
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner()) = gesture.map(str::to_owned);
+            }
+        }
+
+        impl HotkeyService for MockHotkeyService {
+            fn is_host_backed(&self) -> bool {
+                self.host_backed
+            }
+
+            fn apply(&self, bindings: &[HotkeySyncItem]) -> Vec<HotkeyDiagnostic> {
+                self.applied_snapshots
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push(bindings.to_vec());
+                let mut diags = validate_and_plan_hotkeys(
+                    bindings,
+                    if self.host_backed {
+                        "registered"
+                    } else {
+                        "pending"
+                    },
+                    if self.host_backed {
+                        "Registered in mock service."
+                    } else {
+                        "Awaiting host hotkey registration."
+                    },
+                );
+                if self.host_backed
+                    && let Some(conflict) = self
+                        .conflicted_gesture
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .clone()
+                {
+                    for diag in &mut diags {
+                        if diag.enabled
+                            && diag.state == "registered"
+                            && diag.gesture.eq_ignore_ascii_case(&conflict)
+                        {
+                            diag.state = "conflict".to_owned();
+                            diag.message = format!(
+                                "Simulated conflict: '{}' is already registered.",
+                                diag.gesture
+                            );
+                        }
+                    }
+                }
+                *self.diagnostics.lock().unwrap_or_else(|p| p.into_inner()) = diags.clone();
+                self.apply_calls.fetch_add(1, Ordering::SeqCst);
+                diags
+            }
+
+            fn diagnostics(&self) -> Vec<HotkeyDiagnostic> {
+                self.diagnostics
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone()
+            }
+
+            fn unregister_all(&self) {
+                self.unregister_calls.fetch_add(1, Ordering::SeqCst);
+                let mut guard = self.diagnostics.lock().unwrap_or_else(|p| p.into_inner());
+                for item in guard.iter_mut() {
+                    if item.enabled {
+                        item.state = "disabled".to_owned();
+                        item.message = "Unregistered.".to_owned();
+                    }
+                }
+            }
+        }
+
+        fn migrated_state(enabled_bindings: &[(&str, &str)]) -> ScreenEaseState {
+            let mut state = ScreenEaseState::default();
+            let mut bindings = ScreenEaseHotkeyBinding::defaults();
+            for binding in &mut bindings {
+                if let Some((_, gesture)) = enabled_bindings
+                    .iter()
+                    .find(|(id, _)| id.eq_ignore_ascii_case(&binding.id))
+                {
+                    binding.gesture = (*gesture).to_owned();
+                    binding.enabled = true;
+                }
+            }
+            state.hotkeys = Some(bindings);
+            state.hotkeys_need_sync = true;
+            state
+        }
+
+        fn find_hotkey<'a>(payload: &'a Value, id: &str) -> &'a Value {
+            payload["hotkeys"]
+                .as_array()
+                .expect("hotkeys array")
+                .iter()
+                .find(|item| item["id"].as_str() == Some(id))
+                .unwrap_or_else(|| panic!("missing hotkey diagnostic for '{id}'"))
+        }
+
+        async fn wait_for_apply(hotkeys: &MockHotkeyService, expected: usize) {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while hotkeys.apply_calls.load(Ordering::SeqCst) < expected {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("timed out waiting for hotkey sync");
+        }
+
+        // Platform factory must be host-backed on Windows and macOS only.
+        assert_eq!(
+            create_platform_hotkey_service().is_host_backed(),
+            cfg!(any(windows, target_os = "macos"))
+        );
+
+        let enabled = [
+            ("toggle-enabled", "Ctrl+Alt+F9"),
+            ("toggle-overlay", "Ctrl+Alt+D"),
+        ];
+
+        // 1. Logical-only fallback never silently clears hotkeysNeedSync on startup.
+        let logical_dir = TempDir::new("startup-hotkeys-logical");
+        let logical_store = ScreenEaseStore::new(logical_dir.path());
+        logical_store.save(&migrated_state(&enabled)).unwrap();
+        let logical_hk = MockHotkeyService::new(false, None);
+        let logical_rt = ScreenEaseRuntime::with_full_adapters(
+            logical_dir.path().to_path_buf(),
+            Arc::new(UnsupportedDisplayService::new(
+                "test-readonly",
+                "No physical display in regression test.",
+            )),
+            Arc::new(LogicalOverlayService::default()),
+            logical_hk.clone(),
+            Arc::new(LogicalTrayService::new()),
+        )
+        .unwrap();
+        let logical_cancel = CancellationToken::new();
+        let logical_runner = Arc::clone(&logical_rt);
+        let logical_token = logical_cancel.clone();
+        let logical_task =
+            tokio::spawn(async move { logical_runner.run_service(logical_token).await });
+        wait_for_apply(&logical_hk, 1).await;
+        let logical_status = logical_rt
+            .execute("screenease.status.summary", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(logical_status["serviceActive"], true);
+        assert_eq!(logical_status["hotkeysNeedSync"], true);
+        assert!(logical_store.load().hotkeys_need_sync);
+        logical_cancel.cancel();
+        logical_task.await.unwrap().unwrap();
+
+        // 2. Seed migrated state with two enabled bindings and hotkeysNeedSync=true.
+        let dir = TempDir::new("startup-hotkeys-restore");
+        let store = ScreenEaseStore::new(dir.path());
+        store.save(&migrated_state(&enabled)).unwrap();
+
+        // Status reads before service start must not register hotkeys, clear the flag,
+        // or write display settings.
+        let display1 = MockDisplay::new();
+        let hotkeys1 = MockHotkeyService::new(true, Some("Ctrl+Alt+D"));
+        let rt1 = ScreenEaseRuntime::with_full_adapters(
+            dir.path().to_path_buf(),
+            display1.clone(),
+            Arc::new(LogicalOverlayService::default()),
+            hotkeys1.clone(),
+            Arc::new(LogicalTrayService::new()),
+        )
+        .unwrap();
+        let pre_status = rt1
+            .execute("screenease.status.summary", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(pre_status["serviceActive"], false);
+        assert_eq!(pre_status["hotkeysNeedSync"], true);
+        assert_eq!(hotkeys1.apply_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(display1.writes.load(Ordering::SeqCst), 0);
+        assert_eq!(display1.resets.load(Ordering::SeqCst), 0);
+        assert!(store.load().hotkeys_need_sync);
+
+        // 3. Startup with a conflict registers the non-conflicting binding once, reports
+        // the conflict honestly, and never silently clears hotkeysNeedSync.
+        let cancel1 = CancellationToken::new();
+        let runner1 = Arc::clone(&rt1);
+        let token1 = cancel1.clone();
+        let task1 = tokio::spawn(async move { runner1.run_service(token1).await });
+        wait_for_apply(&hotkeys1, 1).await;
+        let resets_after_start1 = display1.resets.load(Ordering::SeqCst);
+        let conflict_status = rt1
+            .execute("screenease.status.summary", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(conflict_status["serviceActive"], true);
+        assert_eq!(conflict_status["hotkeysNeedSync"], true);
+        assert_eq!(
+            find_hotkey(&conflict_status, "toggle-enabled")["state"],
+            "registered"
+        );
+        assert_eq!(
+            find_hotkey(&conflict_status, "toggle-overlay")["state"],
+            "conflict"
+        );
+        assert!(store.load().hotkeys_need_sync);
+
+        // Repeated status reads must not re-register hotkeys or write display settings.
+        let _ = rt1
+            .execute("screenease.hotkeys.status", json!({}))
+            .await
+            .unwrap();
+        let _ = rt1
+            .execute("screenease.status.summary", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(hotkeys1.apply_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(display1.writes.load(Ordering::SeqCst), 0);
+        assert_eq!(display1.resets.load(Ordering::SeqCst), resets_after_start1);
+        cancel1.cancel();
+        task1.await.unwrap().unwrap();
+        assert!(hotkeys1.unregister_calls.load(Ordering::SeqCst) >= 1);
+
+        // 4. Restart after conflict clears restores both enabled bindings once and sets
+        // hotkeysNeedSync=false.
+        let display2 = MockDisplay::new();
+        let hotkeys2 = MockHotkeyService::new(true, None);
+        let rt2 = ScreenEaseRuntime::with_full_adapters(
+            dir.path().to_path_buf(),
+            display2.clone(),
+            Arc::new(LogicalOverlayService::default()),
+            hotkeys2.clone(),
+            Arc::new(LogicalTrayService::new()),
+        )
+        .unwrap();
+        let cancel2 = CancellationToken::new();
+        let runner2 = Arc::clone(&rt2);
+        let token2 = cancel2.clone();
+        let task2 = tokio::spawn(async move { runner2.run_service(token2).await });
+        wait_for_apply(&hotkeys2, 1).await;
+        let resets_after_start2 = display2.resets.load(Ordering::SeqCst);
+        let ok_status = rt2
+            .execute("screenease.status.summary", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(ok_status["serviceActive"], true);
+        assert_eq!(ok_status["hotkeysNeedSync"], false);
+        assert_eq!(hotkeys2.apply_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            find_hotkey(&ok_status, "toggle-enabled")["state"],
+            "registered"
+        );
+        assert_eq!(
+            find_hotkey(&ok_status, "toggle-overlay")["state"],
+            "registered"
+        );
+        assert!(!store.load().hotkeys_need_sync);
+        {
+            let snapshots = hotkeys2.applied_snapshots.lock().unwrap();
+            assert_eq!(snapshots.len(), 1);
+            assert_eq!(snapshots[0].len(), 8);
+            assert_eq!(snapshots[0].iter().filter(|i| i.enabled).count(), 2);
+        }
+        assert_eq!(display2.writes.load(Ordering::SeqCst), 0);
+        assert_eq!(display2.resets.load(Ordering::SeqCst), resets_after_start2);
+        cancel2.cancel();
+        task2.await.unwrap().unwrap();
+        assert!(hotkeys2.unregister_calls.load(Ordering::SeqCst) >= 1);
+
+        // 5. Restart when hotkeysNeedSync is already false still restores enabled bindings once.
+        let display3 = MockDisplay::new();
+        let hotkeys3 = MockHotkeyService::new(true, None);
+        let rt3 = ScreenEaseRuntime::with_full_adapters(
+            dir.path().to_path_buf(),
+            display3.clone(),
+            Arc::new(LogicalOverlayService::default()),
+            hotkeys3.clone(),
+            Arc::new(LogicalTrayService::new()),
+        )
+        .unwrap();
+        let cancel3 = CancellationToken::new();
+        let runner3 = Arc::clone(&rt3);
+        let token3 = cancel3.clone();
+        let task3 = tokio::spawn(async move { runner3.run_service(token3).await });
+        wait_for_apply(&hotkeys3, 1).await;
+        let restart_status = rt3
+            .execute("screenease.status.summary", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(restart_status["serviceActive"], true);
+        assert_eq!(restart_status["hotkeysNeedSync"], false);
+        assert_eq!(hotkeys3.apply_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            find_hotkey(&restart_status, "toggle-enabled")["state"],
+            "registered"
+        );
+        assert_eq!(
+            find_hotkey(&restart_status, "toggle-overlay")["state"],
+            "registered"
+        );
+        assert_eq!(display3.writes.load(Ordering::SeqCst), 0);
+        cancel3.cancel();
+        task3.await.unwrap().unwrap();
+        assert!(hotkeys3.unregister_calls.load(Ordering::SeqCst) >= 1);
+
+        // 6. Restart encountering a new conflict sets hotkeysNeedSync=true honestly and recovers
+        // cleanly via screenease.hotkeys.sync once the conflict is gone.
+        let display4 = MockDisplay::new();
+        let hotkeys4 = MockHotkeyService::new(true, Some("Ctrl+Alt+F9"));
+        let rt4 = ScreenEaseRuntime::with_full_adapters(
+            dir.path().to_path_buf(),
+            display4.clone(),
+            Arc::new(LogicalOverlayService::default()),
+            hotkeys4.clone(),
+            Arc::new(LogicalTrayService::new()),
+        )
+        .unwrap();
+        let cancel4 = CancellationToken::new();
+        let runner4 = Arc::clone(&rt4);
+        let token4 = cancel4.clone();
+        let task4 = tokio::spawn(async move { runner4.run_service(token4).await });
+        wait_for_apply(&hotkeys4, 1).await;
+        let relapsed = rt4
+            .execute("screenease.status.summary", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(relapsed["serviceActive"], true);
+        assert_eq!(relapsed["hotkeysNeedSync"], true);
+        assert_eq!(find_hotkey(&relapsed, "toggle-enabled")["state"], "conflict");
+        assert_eq!(
+            find_hotkey(&relapsed, "toggle-overlay")["state"],
+            "registered"
+        );
+        assert!(store.load().hotkeys_need_sync);
+
+        hotkeys4.set_conflict(None);
+        let recovered = rt4
+            .execute("screenease.hotkeys.sync", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(recovered["needsSync"], false);
+        assert_eq!(hotkeys4.apply_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            find_hotkey(&recovered, "toggle-enabled")["state"],
+            "registered"
+        );
+        assert_eq!(
+            find_hotkey(&recovered, "toggle-overlay")["state"],
+            "registered"
+        );
+        assert!(!store.load().hotkeys_need_sync);
+        assert_eq!(display4.writes.load(Ordering::SeqCst), 0);
+        cancel4.cancel();
+        task4.await.unwrap().unwrap();
+
+        // 7. Migrated state with no enabled bindings clears hotkeysNeedSync cleanly on a
+        // host-backed runtime without registering any enabled hotkey.
+        let disabled_dir = TempDir::new("startup-hotkeys-disabled");
+        let disabled_store = ScreenEaseStore::new(disabled_dir.path());
+        disabled_store.save(&migrated_state(&[])).unwrap();
+        let disabled_hk = MockHotkeyService::new(true, None);
+        let disabled_rt = ScreenEaseRuntime::with_full_adapters(
+            disabled_dir.path().to_path_buf(),
+            MockDisplay::new(),
+            Arc::new(LogicalOverlayService::default()),
+            disabled_hk.clone(),
+            Arc::new(LogicalTrayService::new()),
+        )
+        .unwrap();
+        let disabled_cancel = CancellationToken::new();
+        let disabled_runner = Arc::clone(&disabled_rt);
+        let disabled_token = disabled_cancel.clone();
+        let disabled_task =
+            tokio::spawn(async move { disabled_runner.run_service(disabled_token).await });
+        wait_for_apply(&disabled_hk, 1).await;
+        let disabled_status = disabled_rt
+            .execute("screenease.status.summary", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(disabled_status["serviceActive"], true);
+        assert_eq!(disabled_status["hotkeysNeedSync"], false);
+        assert!(!disabled_store.load().hotkeys_need_sync);
+        {
+            let snapshots = disabled_hk.applied_snapshots.lock().unwrap();
+            assert_eq!(snapshots.len(), 1);
+            assert_eq!(snapshots[0].iter().filter(|i| i.enabled).count(), 0);
+        }
+        disabled_cancel.cancel();
+        disabled_task.await.unwrap().unwrap();
     }
 }

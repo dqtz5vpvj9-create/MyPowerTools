@@ -273,7 +273,7 @@ pub async fn check_adb(options: &FacadeSettings) -> CheckResult {
             id: "adb.devices".to_string(),
             label: "ADB devices".to_string(),
             ok: false,
-            message: "ADB path is not configured.".to_string(),
+            message: "尚未配置 ADB 工具路径，可在“环境与配置”中填写后重试。".to_string(),
             uri: None,
             required: true,
         };
@@ -308,7 +308,8 @@ pub async fn check_adb(options: &FacadeSettings) -> CheckResult {
             id: "adb.devices".to_string(),
             label: "ADB devices".to_string(),
             ok: false,
-            message: format!("{} executable was not found on PATH.", options.adb_path),
+            message: "当前尚未检测到可用的 ADB 工具，可在“环境与配置”中指定本机 adb 路径后重试。"
+                .to_string(),
             uri: Some(options.adb_path.clone()),
             required: true,
         },

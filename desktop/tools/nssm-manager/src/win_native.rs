@@ -14,8 +14,10 @@ use anyhow::{Result, bail};
 use tokio_util::sync::CancellationToken;
 
 use crate::broker::{
-    BrokerLaunchRequest, LEGACY_BROKER_FILE_NAME, RUST_BROKER_FILE_NAME, ensure_no_reparse_point,
-    ensure_no_reparse_point_on_existing_ancestor,
+    BrokerLaunchRequest, RUST_BROKER_FILE_NAME, ensure_no_reparse_point,
+    ensure_no_reparse_point_on_existing_ancestor, is_matching_pipe_client_pid,
+    launch_mode_for_operation, validate_broker_command_line, validate_native_broker_image,
+    validate_native_broker_path,
 };
 use crate::crypto::{SecretBytes, zeroize_bytes};
 use crate::models::{
@@ -52,11 +54,12 @@ const REG_MULTI_SZ: u32 = 7;
 // Error codes
 const ERROR_SUCCESS: u32 = 0;
 const ERROR_SUCCESS_STATUS: i32 = 0;
+const ERROR_ACCESS_DENIED: i32 = 5;
 const ERROR_INSUFFICIENT_BUFFER: i32 = 122;
 const ERROR_MORE_DATA: i32 = 234;
 const ERROR_NO_MORE_ITEMS: i32 = 259;
+const ERROR_ELEVATION_REQUIRED: i32 = 740;
 const ERROR_SERVICE_DOES_NOT_EXIST: i32 = 1060;
-const ERROR_CANCELLED: i32 = 1223;
 const ERROR_IO_PENDING: i32 = 997;
 const ERROR_PIPE_CONNECTED: i32 = 535;
 
@@ -72,8 +75,6 @@ const SDDL_REVISION_1: u32 = 1;
 
 // Process / Pipe constants
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-const SEE_MASK_NOCLOSEPROCESS: u32 = 0x0000_0040;
-const SW_HIDE: i32 = 0;
 const WAIT_OBJECT_0: u32 = 0;
 const WAIT_TIMEOUT: u32 = 0x0000_0102;
 const PIPE_ACCESS_OUTBOUND: u32 = 0x0000_0002;
@@ -182,25 +183,6 @@ struct ProcessInformation {
     thread: *mut c_void,
     process_id: u32,
     thread_id: u32,
-}
-
-#[repr(C)]
-struct ShellExecuteInfoW {
-    cb_size: u32,
-    mask: u32,
-    hwnd: *mut c_void,
-    verb: *const u16,
-    file: *const u16,
-    parameters: *const u16,
-    directory: *const u16,
-    show: i32,
-    inst_app: *mut c_void,
-    id_list: *mut c_void,
-    class: *const u16,
-    hkey_class: *mut c_void,
-    hot_key: u32,
-    icon_or_monitor: *mut c_void,
-    process: *mut c_void,
 }
 
 #[repr(C)]
@@ -400,11 +382,7 @@ unsafe extern "system" {
     ) -> i32;
     fn FlushFileBuffers(file: *mut c_void) -> i32;
     fn DisconnectNamedPipe(pipe: *mut c_void) -> i32;
-}
-
-#[link(name = "shell32")]
-unsafe extern "system" {
-    fn ShellExecuteExW(exec_info: *mut ShellExecuteInfoW) -> i32;
+    fn GetNamedPipeClientProcessId(pipe: *mut c_void, client_process_id: *mut u32) -> i32;
 }
 
 #[link(name = "crypt32")]
@@ -655,6 +633,9 @@ pub fn set_file_owner_sid(path: &Path, owner_sid: &str) -> Result<()> {
         )
     };
     if status != ERROR_SUCCESS {
+        if status == ERROR_ACCESS_DENIED as u32 {
+            bail!("当前账户无权设置请求文件所有者，操作未执行。");
+        }
         bail!(
             "SetNamedSecurityInfoW(owner) failed: {}",
             io::Error::from_raw_os_error(status as i32)
@@ -723,6 +704,9 @@ pub fn protect_request_directory(path: &Path, caller_sid: &str) -> Result<()> {
         )
     };
     if status != ERROR_SUCCESS {
+        if status == ERROR_ACCESS_DENIED as u32 {
+            bail!("当前账户无权保护请求目录，操作未执行。");
+        }
         bail!(
             "SetNamedSecurityInfoW failed: {}",
             io::Error::from_raw_os_error(status as i32)
@@ -735,53 +719,32 @@ pub fn resolve_broker_path() -> Result<PathBuf> {
     if let Ok(exe) = std::env::current_exe() {
         let mut dir = exe.parent();
         while let Some(current) = dir {
-            let candidates = [
-                current
-                    .join("artifacts")
-                    .join("build")
-                    .join("bin")
-                    .join("mpt-broker")
-                    .join("release")
-                    .join(RUST_BROKER_FILE_NAME),
-                current
-                    .join("artifacts")
-                    .join("build")
-                    .join("bin")
-                    .join("MyPowerTools.ElevatedBroker")
-                    .join("release")
-                    .join(LEGACY_BROKER_FILE_NAME),
-                current
-                    .join("src")
-                    .join("MyPowerTools.ElevatedBroker")
-                    .join("bin")
-                    .join("Release")
-                    .join("net8.0")
-                    .join("win-x64")
-                    .join(LEGACY_BROKER_FILE_NAME),
-            ];
-            for candidate in candidates {
-                if candidate.is_file() {
-                    ensure_no_reparse_point(&candidate)?;
-                    return Ok(candidate);
-                }
+            let candidate = current
+                .join("artifacts")
+                .join("build")
+                .join("bin")
+                .join("mpt-broker")
+                .join("release")
+                .join(RUST_BROKER_FILE_NAME);
+            if candidate.is_file() {
+                validate_native_broker_path(&candidate)?;
+                return Ok(candidate);
             }
             dir = current.parent();
         }
     }
     if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
-        let broker_dir = PathBuf::from(local_app_data)
+        let installed = PathBuf::from(local_app_data)
             .join("Programs")
             .join("MyPowerTools")
-            .join("Broker");
-        for name in [RUST_BROKER_FILE_NAME, LEGACY_BROKER_FILE_NAME] {
-            let installed = broker_dir.join(name);
-            if installed.is_file() {
-                ensure_no_reparse_point(&installed)?;
-                return Ok(installed);
-            }
+            .join("Broker")
+            .join(RUST_BROKER_FILE_NAME);
+        if installed.is_file() {
+            validate_native_broker_path(&installed)?;
+            return Ok(installed);
         }
     }
-    bail!("MyPowerTools Elevated Broker is not installed or built.");
+    bail!("未找到原生服务执行组件 mpt-broker.exe。");
 }
 
 pub fn resolve_managed_executable() -> Result<PathBuf> {
@@ -823,8 +786,12 @@ pub fn launch_elevated_broker_and_wait(
     cancel: CancellationToken,
 ) -> Result<i32> {
     if cancel.is_cancelled() {
-        bail!("permission.cancelled: Windows UAC confirmation was cancelled.");
+        bail!("permission.cancelled: 操作已取消。");
     }
+    let _ = launch_mode_for_operation(&request.operation, false)?;
+    validate_native_broker_image(&request.broker_path, &request.broker_sha256)?;
+    let cli_args = request.command_line_args();
+    validate_broker_command_line(cli_args.get(2..).unwrap_or(&[]))?;
     set_file_owner_sid(&request.request_path, caller_sid)?;
 
     let pipe_guard = match (request.password_pipe.as_deref(), password) {
@@ -834,7 +801,6 @@ pub fn launch_elevated_broker_and_wait(
         _ => None,
     };
 
-    let cli_args = request.command_line_args();
     let params_str = cli_args
         .iter()
         .map(|arg| quote_windows_argument(arg))
@@ -846,7 +812,7 @@ pub fn launch_elevated_broker_and_wait(
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
 
-    let process_handle = if is_current_process_elevated() {
+    let (process_handle, process_id) = {
         let broker_path_str = request.broker_path.to_string_lossy();
         let broker_path_w = to_wide_null(&broker_path_str);
         let full_cmd = format!("{} {params_str}", quote_windows_argument(&broker_path_str));
@@ -898,57 +864,30 @@ pub fn launch_elevated_broker_and_wait(
         };
         if ok == 0 {
             let err = io::Error::last_os_error();
-            bail!("Elevated Broker failed to start: {err}");
+            match err.raw_os_error() {
+                Some(ERROR_ACCESS_DENIED) => {
+                    bail!("当前账户权限不足，无法启动服务执行组件，操作未执行。");
+                }
+                Some(ERROR_ELEVATION_REQUIRED) => {
+                    bail!("服务执行组件要求提升权限，已按策略拒绝自动提权。");
+                }
+                _ => bail!("无法启动服务执行组件：{err}"),
+            }
         }
         let _thread = KernelHandle(info.thread);
-        KernelHandle(info.process)
-    } else {
-        let verb_w = to_wide_null("runas");
-        let file_w = to_wide_null(&request.broker_path.to_string_lossy());
-        let params_w = to_wide_null(&params_str);
-        let dir_w = to_wide_null(&broker_dir);
-        let mut exec_info = ShellExecuteInfoW {
-            cb_size: mem::size_of::<ShellExecuteInfoW>() as u32,
-            mask: SEE_MASK_NOCLOSEPROCESS,
-            hwnd: ptr::null_mut(),
-            verb: verb_w.as_ptr(),
-            file: file_w.as_ptr(),
-            parameters: params_w.as_ptr(),
-            directory: if broker_dir.is_empty() {
-                ptr::null()
-            } else {
-                dir_w.as_ptr()
-            },
-            show: SW_HIDE,
-            inst_app: ptr::null_mut(),
-            id_list: ptr::null_mut(),
-            class: ptr::null(),
-            hkey_class: ptr::null_mut(),
-            hot_key: 0,
-            icon_or_monitor: ptr::null_mut(),
-            process: ptr::null_mut(),
-        };
-        let ok = unsafe { ShellExecuteExW(&mut exec_info) };
-        if ok == 0 {
-            let err = io::Error::last_os_error();
-            if err.raw_os_error() == Some(ERROR_CANCELLED) {
-                bail!("permission.cancelled: Windows UAC confirmation was cancelled.");
-            }
-            bail!("Elevated Broker failed to start: {err}");
+        if info.process.is_null() {
+            bail!("服务执行组件未返回有效进程句柄。");
         }
-        if exec_info.process.is_null() {
-            bail!("Elevated Broker failed to return a process handle.");
-        }
-        KernelHandle(exec_info.process)
+        (KernelHandle(info.process), info.process_id)
     };
 
     if let (Some(pipe), Some(secret)) = (pipe_guard, password) {
-        send_protected_password(&pipe, process_handle.0, secret, &cancel)?;
+        send_protected_password(&pipe, process_handle.0, process_id, secret, &cancel)?;
     }
 
     loop {
         if cancel.is_cancelled() {
-            bail!("permission.cancelled: Windows UAC confirmation was cancelled.");
+            bail!("permission.cancelled: 操作已取消。");
         }
         let waited = unsafe { WaitForSingleObject(process_handle.0, 100) };
         if waited == WAIT_OBJECT_0 {
@@ -1043,7 +982,7 @@ fn wait_overlapped_or_cancel(
     loop {
         if cancel.is_cancelled() {
             cancel_overlapped_and_drain(handle, ov);
-            bail!("permission.cancelled: Windows UAC confirmation was cancelled.");
+            bail!("permission.cancelled: 操作已取消。");
         }
         let waited = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, 100) };
         if waited == WAIT_OBJECT_0 {
@@ -1072,6 +1011,7 @@ fn wait_overlapped_or_cancel(
 fn send_protected_password(
     pipe: &KernelHandle,
     process_handle: *mut c_void,
+    expected_process_id: u32,
     secret: &SecretBytes,
     cancel: &CancellationToken,
 ) -> Result<()> {
@@ -1109,6 +1049,21 @@ fn send_protected_password(
                 io::Error::from_raw_os_error(err)
             );
         }
+    }
+
+    let mut client_pid = 0u32;
+    if unsafe { GetNamedPipeClientProcessId(pipe.0, &mut client_pid) } == 0 {
+        let err = io::Error::last_os_error();
+        unsafe {
+            DisconnectNamedPipe(pipe.0);
+        }
+        bail!("无法校验受保护密码管道对端进程：{err}");
+    }
+    if !is_matching_pipe_client_pid(expected_process_id, client_pid) {
+        unsafe {
+            DisconnectNamedPipe(pipe.0);
+        }
+        bail!("受保护密码管道连接的进程与已启动的 mpt-broker.exe 不匹配。");
     }
 
     let raw = secret.as_bytes();
@@ -1199,7 +1154,11 @@ fn write_all_pipe_overlapped(
 fn open_scm(access: u32) -> Result<ScHandle> {
     let handle = unsafe { OpenSCManagerW(ptr::null(), ptr::null(), access) };
     if handle.is_null() {
-        bail!("OpenSCManager failed: {}", io::Error::last_os_error());
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(ERROR_ACCESS_DENIED) {
+            bail!("当前账户权限不足，无法访问系统服务管理器。");
+        }
+        bail!("OpenSCManager failed: {err}");
     }
     Ok(ScHandle(handle))
 }
@@ -1218,6 +1177,9 @@ fn open_service_canonical(
         return Ok((ScHandle(handle), canonical));
     }
     let last_err = io::Error::last_os_error();
+    if last_err.raw_os_error() == Some(ERROR_ACCESS_DENIED) {
+        bail!("当前账户无权访问服务「{name}」。");
+    }
     if last_err.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST) {
         if let Ok(entries) = enum_services_raw(scm) {
             for (svc_name, display_name, _) in entries {
@@ -1931,10 +1893,11 @@ pub fn query_service_status(service_name: &str) -> Result<NssmServiceState> {
         )
     } == 0
     {
-        bail!(
-            "QueryServiceStatusEx failed: {}",
-            io::Error::last_os_error()
-        );
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(ERROR_ACCESS_DENIED) {
+            bail!("当前账户无权查询服务「{service_name}」状态。");
+        }
+        bail!("QueryServiceStatusEx failed: {err}");
     }
     Ok(NssmServiceState::from_scm_state(status.current_state))
 }

@@ -43,6 +43,7 @@ mpt-screenshot = { path="../../tools/screenshot", default-features=false, featur
 mpt-smartbird-thermostat = { path="../../tools/smartbird-thermostat", default-features=false, features=["ui"] }
 
 [target.'cfg(windows)'.dependencies]
+mpt-maintenance = { path="../maintenance" }
 windows-sys = {version="0.61", features=["Win32_Foundation","Win32_UI_Shell","Win32_UI_WindowsAndMessaging"]}
 mpt-windows = { path="../../crates/windows" }
 mpt-input-monitor = { path="../../tools/input-monitor", default-features=false, features=["ui"] }

@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 use crate::model::{
     CommandSpec, ParamDrafts, ShortcutSpec, SnapshotData, ToolSpec, palette_search_shortcuts,
-    shortcut_hint_map,
+    plain_item_summary, plain_reason_text, shortcut_hint_map,
 };
 use crate::search;
 use crate::theme::{hover_row_bg, inset_bg, selected_row_bg, selected_row_border};
@@ -99,20 +99,6 @@ impl PaletteItem {
         }
     }
 
-    fn subtitle(&self) -> &str {
-        match self {
-            Self::Tool { tool, .. } => &tool.description,
-            Self::Command { command, .. } => &command.subtitle,
-            Self::Shortcut { shortcut, .. } => {
-                if !shortcut.description.is_empty() {
-                    &shortcut.description
-                } else {
-                    &shortcut.owner
-                }
-            }
-        }
-    }
-
     fn score(&self) -> i32 {
         match self {
             Self::Tool { score, .. }
@@ -129,14 +115,78 @@ impl PaletteItem {
         }
     }
 
+    fn display_subtitle(&self) -> String {
+        match self {
+            Self::Tool { tool, .. } => {
+                if tool.disabled {
+                    let reason = plain_reason_text(&tool.disabled_reason);
+                    if reason.is_empty() {
+                        plain_item_summary(&tool.description, false)
+                    } else {
+                        format!("暂不可用：{reason}")
+                    }
+                } else {
+                    plain_item_summary(&tool.description, false)
+                }
+            }
+            Self::Command { command, .. } => {
+                if command.is_disabled() {
+                    let reason = plain_reason_text(&command.disabled_reason);
+                    if reason.is_empty() {
+                        "暂不可用，点击查看下一步".to_owned()
+                    } else {
+                        format!("暂不可用：{reason}")
+                    }
+                } else {
+                    plain_item_summary(&command.subtitle, command.requires_confirmation())
+                }
+            }
+            Self::Shortcut { shortcut, .. } => {
+                if !shortcut.available {
+                    "暂不可用 · 打开快捷键设置可重绑或清理".to_owned()
+                } else if shortcut.effective_disabled() {
+                    "已禁用 · 打开快捷键设置可重新启用或调整".to_owned()
+                } else if !shortcut.description.is_empty() {
+                    plain_item_summary(&shortcut.description, false)
+                } else {
+                    shortcut.owner.clone()
+                }
+            }
+        }
+    }
+
+    fn availability_tier(&self) -> u8 {
+        match self {
+            Self::Tool { tool, .. } if !tool.disabled => 0,
+            Self::Command { command, .. } if !command.is_disabled() && !command.is_dynamic() => 0,
+            Self::Shortcut { shortcut, .. }
+                if shortcut.available && !shortcut.effective_disabled() =>
+            {
+                0
+            }
+            Self::Command { command, .. } if !command.is_disabled() => 1,
+            _ => 2,
+        }
+    }
+
     fn rank_group(&self) -> u8 {
         match self {
             Self::Tool { tool, .. } if !tool.disabled => 0,
-            Self::Command { command, .. } if !command.is_disabled() && command.is_navigation() => 1,
-            Self::Command { command, .. } if !command.is_disabled() => 2,
-            Self::Shortcut { .. } => 3,
-            Self::Tool { .. } => 4,
-            Self::Command { .. } => 5,
+            Self::Command { command, .. }
+                if !command.is_disabled() && !command.is_dynamic() && command.is_navigation() =>
+            {
+                1
+            }
+            Self::Command { command, .. } if !command.is_disabled() && !command.is_dynamic() => 2,
+            Self::Shortcut { shortcut, .. }
+                if shortcut.available && !shortcut.effective_disabled() =>
+            {
+                3
+            }
+            Self::Command { command, .. } if !command.is_disabled() => 4,
+            Self::Shortcut { .. } => 5,
+            Self::Tool { .. } => 6,
+            Self::Command { .. } => 7,
         }
     }
 }
@@ -313,8 +363,9 @@ impl PaletteState {
                             });
 
                         if !data.error.is_empty() {
+                            let err_text = plain_reason_text(&data.error);
                             ui.row().w_fill().px(12).pb(8).children(|ui| {
-                                ui.alert(&data.error).danger().title("操作失败");
+                                ui.alert(&err_text).danger().title("操作未完成");
                             });
                         }
                         if !self.list_status.is_empty() {
@@ -359,9 +410,15 @@ impl PaletteState {
                                 && data.commands.is_empty()
                                 && data.shortcuts.is_empty()
                             {
-                                ("暂无可用工具或命令", "当前快照尚未提供任何工具或命令项。")
+                                (
+                                    "暂无可打开的操作",
+                                    "请等待本机工具列表加载完成，或返回主页查看可用工具。",
+                                )
                             } else {
-                                ("未找到匹配项", "请尝试工具名称、命令 ID、模块或中文关键词。")
+                                (
+                                    "未找到匹配项",
+                                    "请尝试工具名称、功能关键词，或点击搜索框右侧清除。",
+                                )
                             };
                             ui.column().w_fill().h(180).children(|ui| {
                                 ui.empty(empty_title)
@@ -530,10 +587,17 @@ impl PaletteState {
         match item {
             PaletteItem::Tool { tool, .. } => {
                 if tool.disabled {
-                    self.list_status = if tool.disabled_reason.is_empty() {
-                        format!("工具“{}”当前已禁用，无法打开。", tool.title)
+                    let reason = plain_reason_text(&tool.disabled_reason);
+                    self.list_status = if reason.is_empty() {
+                        format!(
+                            "“{}”当前暂不可用。可先选择其他可用工具，或前往“工具”页查看状态。",
+                            tool.title
+                        )
                     } else {
-                        format!("工具“{}”当前已禁用：{}。", tool.title, tool.disabled_reason)
+                        format!(
+                            "“{}”当前暂不可用：{reason}。可先选择其他可用工具，或前往“工具”页查看状态。",
+                            tool.title
+                        )
                     };
                     return None;
                 }
@@ -644,7 +708,16 @@ impl PaletteState {
         let needs_confirm = cmd.requires_confirmation();
         let needs_dry_run = cmd.requires_dry_run();
         let disabled = cmd.is_disabled();
+        let owner_tool = if disabled {
+            data.tools
+                .iter()
+                .find(|tool| !tool.disabled && tool.id.eq_ignore_ascii_case(cmd.target_tool_id()))
+                .cloned()
+        } else {
+            None
+        };
         let mut back_requested = false;
+        let mut close_for_nav = false;
         let mut first_focus_resp: Option<Response> = None;
 
         ui.column()
@@ -683,16 +756,20 @@ impl PaletteState {
                                 }
                                 ui.column().fill().gap(2).children(|ui| {
                                     ui.text(&cmd.title).font_semibold().truncate();
-                                    if !cmd.subtitle.is_empty() {
-                                        ui.text(&cmd.subtitle).text_sm().muted().truncate();
+                                    let subtitle = plain_item_summary(&cmd.subtitle, needs_confirm);
+                                    if !subtitle.is_empty() {
+                                        ui.text(&subtitle).text_sm().muted().truncate();
                                     }
                                 });
                                 ui.row().gap(6).items_center().children(|ui| {
                                     if disabled {
                                         ui.badge("已禁用");
                                     }
+                                    if cmd.is_dynamic() {
+                                        ui.badge("动态操作");
+                                    }
                                     if cmd.requires_elevation {
-                                        ui.badge("需要提权").warning().icon(IconName::Lock);
+                                        ui.badge("需确认").warning().icon(IconName::Lock);
                                     }
                                     if cmd.danger {
                                         ui.badge("高危").danger().icon(IconName::Warning);
@@ -715,15 +792,30 @@ impl PaletteState {
                             .gap(10)
                             .children(|ui| {
                                 if !data.error.is_empty() {
-                                    ui.alert(&data.error).danger().title("执行失败");
+                                    let err_text = plain_reason_text(&data.error);
+                                    ui.alert(&err_text).danger().title("执行未完成");
                                 }
                                 if disabled {
-                                    let reason = if cmd.disabled_reason.is_empty() {
-                                        "此命令当前已禁用，无法执行。"
+                                    let reason = plain_reason_text(&cmd.disabled_reason);
+                                    let message = if reason.is_empty() {
+                                        "此操作当前暂不可执行。下一步：点击“返回”选择其他可用操作，或前往对应工具页面调整设置。".to_owned()
                                     } else {
-                                        &cmd.disabled_reason
+                                        format!("{reason}。下一步：点击“返回”选择其他可用操作，或前往对应工具页面调整设置。")
                                     };
-                                    ui.alert(reason).warning().title("命令已禁用");
+                                    ui.alert(&message).warning().title("当前暂不可执行");
+                                    if let Some(ref tool) = owner_tool {
+                                        let open_label = format!("打开“{}”", tool.title);
+                                        if ui.button(&open_label).outline().small().clicked() {
+                                            emitted = Some((
+                                                "navigate".to_owned(),
+                                                json!({
+                                                    "id": tool.id,
+                                                    "route": tool.route,
+                                                }),
+                                            ));
+                                            close_for_nav = true;
+                                        }
+                                    }
                                 }
 
                                 // Command metadata row.
@@ -737,11 +829,9 @@ impl PaletteState {
                                             .text_sm()
                                             .muted();
                                     }
-                                    if !cmd.execution.is_empty() {
-                                        ui.text(format_args!("模式：{}", cmd.execution))
-                                            .text_sm()
-                                            .muted();
-                                    }
+                                    ui.text(format_args!("方式：{}", cmd.plain_mode_label()))
+                                        .text_sm()
+                                        .muted();
                                 });
 
                                 // Parameter form.
@@ -869,6 +959,8 @@ impl PaletteState {
                                                     }
                                                 }
                                             });
+                                        let action_preview = cmd.plain_action_preview();
+                                        ui.text(&action_preview).text_sm();
                                         ui.text(format_args!("目标命令：{}", cmd.id))
                                             .text_sm()
                                             .mono()
@@ -890,22 +982,7 @@ impl PaletteState {
                                 }
 
                                 if needs_confirm {
-                                    let warning_text = if !cmd.danger_reason.is_empty() {
-                                        format!(
-                                            "命令 {} 需要确认（{}）。",
-                                            cmd.id, cmd.danger_reason
-                                        )
-                                    } else if cmd.requires_elevation {
-                                        format!(
-                                            "命令 {} 需要管理员提权并经过 Broker 确认，请仔细核对参数。",
-                                            cmd.id
-                                        )
-                                    } else {
-                                        format!(
-                                            "命令 {} 属于高危或受控操作，执行前需要显式确认。",
-                                            cmd.id
-                                        )
-                                    };
+                                    let warning_text = cmd.plain_confirmation_text();
                                     ui.alert(&warning_text)
                                         .warning()
                                         .title("需要显式确认");
@@ -1015,7 +1092,7 @@ impl PaletteState {
                     });
             });
 
-        if self.focus_first_detail_field {
+        if !close_for_nav && self.focus_first_detail_field {
             if !data.busy
                 && !disabled
                 && let Some(target) = first_focus_resp
@@ -1025,6 +1102,11 @@ impl PaletteState {
             self.focus_first_detail_field = false;
         }
 
+        if close_for_nav {
+            self.close_detail();
+            ui.request_repaint();
+            return emitted;
+        }
         if back_requested {
             self.close_detail();
             ui.request_repaint();
@@ -1059,7 +1141,9 @@ fn render_palette_row(ui: &mut Ui<'_>, item: &PaletteItem, is_selected: bool, sh
     let is_disabled = match item {
         PaletteItem::Tool { tool, .. } => tool.disabled,
         PaletteItem::Command { command, .. } => command.is_disabled(),
-        PaletteItem::Shortcut { .. } => false,
+        PaletteItem::Shortcut { shortcut, .. } => {
+            !shortcut.available || shortcut.effective_disabled()
+        }
     };
     let icon = match item {
         PaletteItem::Tool { .. } => IconName::File,
@@ -1097,8 +1181,9 @@ fn render_palette_row(ui: &mut Ui<'_>, item: &PaletteItem, is_selected: bool, sh
             title = title.muted();
         }
         drop(title);
-        if !item.subtitle().is_empty() {
-            ui.text(item.subtitle()).text_sm().muted().truncate();
+        let subtitle = item.display_subtitle();
+        if !subtitle.is_empty() {
+            ui.text(&subtitle).text_sm().muted().truncate();
         }
     });
 
@@ -1127,20 +1212,30 @@ fn render_palette_row(ui: &mut Ui<'_>, item: &PaletteItem, is_selected: bool, sh
                 } else if command.danger {
                     ui.badge("高危").danger();
                 } else if command.requires_elevation {
-                    ui.badge("提权").warning();
+                    ui.badge("需确认").warning();
                 } else if command.requires_dry_run() {
                     ui.badge("预演").primary();
+                } else if command.is_dynamic() {
+                    ui.badge("动态");
                 } else if !command.parameters.is_empty() {
                     ui.badge(format_args!("{} 参数", command.parameters.len()));
                 } else if command.is_navigation() {
                     ui.badge("打开").primary();
                 }
             }
-            PaletteItem::Shortcut { display, .. } => {
+            PaletteItem::Shortcut {
+                shortcut, display, ..
+            } => {
                 if display != "未绑定" {
                     ui.kbd(display);
                 }
-                ui.badge("快捷键");
+                if !shortcut.available {
+                    ui.badge("需修复").warning();
+                } else if shortcut.effective_disabled() {
+                    ui.badge("已禁用");
+                } else {
+                    ui.badge("快捷键");
+                }
             }
         }
     });
@@ -1265,6 +1360,7 @@ fn build_results(
     if empty_query {
         items.sort_by_key(|item| {
             (
+                item.availability_tier(),
                 item.recent_rank().is_none(),
                 item.recent_rank().unwrap_or(usize::MAX),
                 item.rank_group(),
@@ -1275,6 +1371,7 @@ fn build_results(
     } else {
         items.sort_by_key(|item| {
             (
+                item.availability_tier(),
                 Reverse(item.score()),
                 item.recent_rank().is_none(),
                 item.recent_rank().unwrap_or(usize::MAX),
@@ -1286,4 +1383,280 @@ fn build_results(
     }
 
     items
+}
+
+#[cfg(test)]
+mod tests {
+    use cpui::accesskit::Role;
+    use cpui::{App, Context, Offscreen, Theme, Ui};
+
+    use super::*;
+    use crate::model::{build_shortcut_rows, parse_snapshot};
+    use crate::shortcuts_view::ShortcutsState;
+
+    struct PaletteHarness {
+        state: PaletteState,
+        data: SnapshotData,
+    }
+
+    impl App for PaletteHarness {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            let _ = self.state.show(ui, &self.data);
+        }
+    }
+
+    struct ShortcutHarness {
+        state: ShortcutsState,
+        data: SnapshotData,
+    }
+
+    impl App for ShortcutHarness {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            let _ = self.state.show(ui, &self.data);
+        }
+    }
+
+    fn collect_texts(ctx: &Context) -> Vec<String> {
+        let mut out = Vec::new();
+        for (_, node) in ctx.accessibility().nodes {
+            if let Some(label) = node.label()
+                && !label.is_empty()
+            {
+                out.push(label.to_owned());
+            }
+            if let Some(value) = node.value()
+                && !value.is_empty()
+            {
+                out.push(value.to_owned());
+            }
+        }
+        out
+    }
+
+    fn assert_no_restricted_jargon(texts: &[String], context: &str) {
+        const FORBIDDEN: [&str; 9] = [
+            "管理员",
+            "提权",
+            "Broker",
+            "broker",
+            "未安装",
+            "UAC",
+            "not installed",
+            "administrator",
+            "elevation",
+        ];
+        for text in texts {
+            for term in FORBIDDEN {
+                assert!(
+                    !text.contains(term),
+                    "{context}: unexpected forbidden term {term:?} in {text:?}"
+                );
+            }
+        }
+    }
+
+    fn render_palette(
+        ctx: &mut Context,
+        target: &mut Offscreen,
+        state: &mut PaletteState,
+        data: &SnapshotData,
+    ) {
+        let mut app = PaletteHarness {
+            state: std::mem::take(state),
+            data: data.clone(),
+        };
+        ctx.frame(target, &mut app);
+        *state = app.state;
+    }
+
+    #[test]
+    fn palette_actions_have_plain_previews() {
+        let snap = json!({
+            "_route": "palette",
+            "platform": "windows",
+            "tools": [
+                {
+                    "id": "tool.paste",
+                    "title": "粘贴图片",
+                    "description": "将剪贴板图片保存为文件"
+                },
+                {
+                    "id": "tool.disabled",
+                    "title": "停用工具",
+                    "description": "请先安装 Broker 组件",
+                    "disabled": true,
+                    "disabledReason": "需要管理员权限"
+                }
+            ],
+            "commands": [
+                {
+                    "id": "cmd.disabled",
+                    "title": "清理",
+                    "subtitle": "需要管理员提权",
+                    "toolId": "tool.paste",
+                    "disabled": true,
+                    "disabledReason": "Broker unavailable"
+                },
+                {
+                    "id": "cmd.dynamic",
+                    "title": "清理动态",
+                    "subtitle": "当前工具实时提供",
+                    "kind": "dynamic",
+                    "execution": { "type": "dynamic" }
+                },
+                {
+                    "id": "cache.clean.controlled",
+                    "title": "清理受控缓存",
+                    "subtitle": "Requires Broker approval",
+                    "module": "local-lag-cleaner",
+                    "execution": { "type": "broker.request" },
+                    "requiresElevation": true,
+                    "riskLabel": "Broker approval",
+                    "parameters": [
+                        {
+                            "id": "path",
+                            "label": "目标目录",
+                            "type": "text",
+                            "required": true,
+                            "defaultValue": "C:\\Temp"
+                        }
+                    ]
+                }
+            ],
+            "shortcuts": [
+                {
+                    "id": "shortcut.stale",
+                    "title": "过期快捷键",
+                    "owner": "旧工具",
+                    "scope": "tool",
+                    "toolId": "old",
+                    "gesture": "Ctrl+Alt+9",
+                    "isUser": true,
+                    "available": false
+                },
+                {
+                    "id": "shortcut.live",
+                    "title": "可用快捷键",
+                    "owner": "MyPowerTools",
+                    "scope": "application",
+                    "gesture": "Ctrl+Alt+1",
+                    "available": true
+                }
+            ]
+        });
+        let data = parse_snapshot(&snap);
+
+        // Normal usable actions sort before dynamic and unavailable entries.
+        let all_ids: Vec<String> = build_results(&data, "", PaletteFilter::All, &[])
+            .into_iter()
+            .map(|item| item.id().to_owned())
+            .collect();
+        let pos = |id: &str| all_ids.iter().position(|item| item.as_str() == id).unwrap();
+        assert!(pos("tool.paste") < pos("cache.clean.controlled"));
+        assert!(pos("cache.clean.controlled") < pos("cmd.dynamic"));
+        assert!(pos("cmd.dynamic") < pos("tool.disabled"));
+        assert!(pos("tool.disabled") < pos("cmd.disabled"));
+
+        // Even when an unavailable command is an exact-match title, usable entries stay ahead.
+        let query_ids: Vec<String> = build_results(&data, "清理", PaletteFilter::All, &[])
+            .into_iter()
+            .map(|item| item.id().to_owned())
+            .collect();
+        let qpos = |id: &str| query_ids.iter().position(|item| item.as_str() == id).unwrap();
+        assert!(qpos("cache.clean.controlled") < qpos("cmd.dynamic"));
+        assert!(qpos("cmd.dynamic") < qpos("cmd.disabled"));
+
+        // Usable shortcuts sort before unavailable shortcuts, while stale entries stay visible for repair.
+        let sc_ids: Vec<String> = build_results(&data, "快捷键", PaletteFilter::Shortcuts, &[])
+            .into_iter()
+            .map(|item| item.id().to_owned())
+            .collect();
+        let scpos = |id: &str| sc_ids.iter().position(|item| item.as_str() == id).unwrap();
+        assert!(scpos("shortcut.live") < scpos("shortcut.stale"));
+
+        // Verify plain Chinese previews across command types.
+        let broker_cmd = data
+            .commands
+            .iter()
+            .find(|c| c.id == "cache.clean.controlled")
+            .unwrap();
+        assert!(broker_cmd.requires_confirmation());
+        let dynamic_cmd = data.commands.iter().find(|c| c.id == "cmd.dynamic").unwrap();
+        assert!(dynamic_cmd.is_dynamic());
+        let disabled_cmd = data
+            .commands
+            .iter()
+            .find(|c| c.id == "cmd.disabled")
+            .unwrap();
+        assert_no_restricted_jargon(
+            &[
+                broker_cmd.plain_action_preview(),
+                broker_cmd.plain_confirmation_text(),
+                broker_cmd.plain_mode_label().to_owned(),
+                dynamic_cmd.plain_action_preview(),
+                disabled_cmd.plain_action_preview(),
+            ],
+            "command preview helpers",
+        );
+
+        // Render palette list view and verify no restricted jargon appears.
+        let mut target = Offscreen::new(1120.0, 820.0, 1.0).unwrap();
+        let mut ctx = Context::new(Theme::light());
+        let mut state = PaletteState::default();
+        render_palette(&mut ctx, &mut target, &mut state, &data);
+        assert_no_restricted_jargon(&collect_texts(&ctx), "palette list");
+
+        // Render detail view for the controlled command: plain preview + real consent barrier kept.
+        state.open_detail(broker_cmd);
+        render_palette(&mut ctx, &mut target, &mut state, &data);
+        let broker_texts = collect_texts(&ctx);
+        assert_no_restricted_jargon(&broker_texts, "broker command detail");
+        assert!(broker_texts.iter().any(|t| t.contains("受控变更")));
+        assert!(broker_texts.iter().any(|t| t == "需确认"));
+        let exec_btn = ctx
+            .accessibility()
+            .nodes
+            .into_iter()
+            .find(|(_, node)| node.role() == Role::Button && node.label() == Some("确认执行"))
+            .map(|(_, node)| node)
+            .expect("confirm execute button");
+        assert!(exec_btn.is_disabled());
+
+        // Render disabled command detail: plain next step to open its enabled tool, button stays disabled.
+        state.open_detail(disabled_cmd);
+        render_palette(&mut ctx, &mut target, &mut state, &data);
+        let disabled_texts = collect_texts(&ctx);
+        assert_no_restricted_jargon(&disabled_texts, "disabled command detail");
+        assert!(disabled_texts.iter().any(|t| t.contains("下一步")));
+        assert!(disabled_texts.iter().any(|t| t == "打开“粘贴图片”"));
+        let disabled_btn = ctx
+            .accessibility()
+            .nodes
+            .into_iter()
+            .find(|(_, node)| node.role() == Role::Button && node.label() == Some("已禁用"))
+            .map(|(_, node)| node)
+            .expect("disabled button");
+        assert!(disabled_btn.is_disabled());
+
+        // Render shortcut editor for a stale/unavailable shortcut: state preserved + repair/rebind actions shown.
+        let rows = build_shortcut_rows(&data);
+        let stale_row = rows.iter().find(|r| r.spec.id == "shortcut.stale").unwrap();
+        assert!(!stale_row.spec.available);
+        assert_eq!(stale_row.state_label, "暂不可用 · 可重绑或清理");
+
+        let mut sc_state = ShortcutsState::default();
+        sc_state.selected_id = Some("shortcut.stale".to_owned());
+        sc_state.editor_platform = "windows".to_owned();
+        sc_state.platform_initialized = true;
+        let mut sc_app = ShortcutHarness {
+            state: sc_state,
+            data,
+        };
+        ctx.frame(&mut target, &mut sc_app);
+        let sc_texts = collect_texts(&ctx);
+        assert_no_restricted_jargon(&sc_texts, "stale shortcut editor");
+        assert!(sc_texts.iter().any(|t| t == "暂不可用 · 可修复"));
+        assert!(sc_texts.iter().any(|t| t == "录制按键"));
+        assert!(sc_texts.iter().any(|t| t == "恢复默认"));
+    }
 }

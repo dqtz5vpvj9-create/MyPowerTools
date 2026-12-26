@@ -4,15 +4,17 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use crate::consent::{
-    CloseTarget, NoopProcessController, ProcessController, SystemProcessController,
-    classify_close_target,
+    CloseTarget, NoopProcessController, ProcessController, classify_close_target,
 };
 use crate::engine::{
     EngineConfig, LocalInstallOptions, OtaEngine, ProgressEvent, UninstallOptions, UpdateOptions,
 };
 use crate::error::{Result, UpdaterError};
 use crate::layout::{DistributionMode, current_runtime_identifier};
-use crate::package_store::{PackageStore, PackageTrustPolicy, verify_package_trust, write_hash_manifest, write_local_signature_hook};
+use crate::package_store::{
+    PackageStore, PackageTrustPolicy, verify_package_trust, write_hash_manifest,
+    write_local_signature_hook,
+};
 use crate::windows_ui::{InstallerUiConfig, InstallerUiOptions, run_windows_ui_with_options};
 
 /// Parsed command-line request preserving legacy flags from
@@ -205,9 +207,7 @@ where
                 parsed.download_base_url = Some(next_val(&mut idx, arg)?)
             }
             "--app" | "--app-bundle" | "--install-dir" | "--install-root" | "-installdir"
-            | "-installroot" => {
-                parsed.install_root = Some(PathBuf::from(next_val(&mut idx, arg)?))
-            }
+            | "-installroot" => parsed.install_root = Some(PathBuf::from(next_val(&mut idx, arg)?)),
             "--data-root" | "-dataroot" => {
                 parsed.data_root = Some(PathBuf::from(next_val(&mut idx, arg)?))
             }
@@ -235,9 +235,9 @@ where
             "--rid" => parsed.runtime_identifier = Some(next_val(&mut idx, arg)?),
             "--exclude-pid" => {
                 let val = next_val(&mut idx, arg)?;
-                let pid = val.parse::<u32>().map_err(|_| {
-                    UpdaterError::InvalidArgument(format!("invalid pid '{val}'"))
-                })?;
+                let pid = val
+                    .parse::<u32>()
+                    .map_err(|_| UpdaterError::InvalidArgument(format!("invalid pid '{val}'")))?;
                 parsed.excluded_pids.push(pid);
             }
             "--force" | "-force" => parsed.force = true,
@@ -439,7 +439,25 @@ pub fn run_from_env() -> i32 {
         read_line: &mut reader,
     };
 
-    match run_cli_with_controller(args, &mut ctx, &SystemProcessController) {
+    let run = || -> Result<i32> {
+        let parsed = parse_args(args.iter().cloned())?;
+        if let Some(exit) = crate::handoff::handoff(&args, &parsed, &ctx.default_install_root)? {
+            return Ok(exit);
+        }
+        let controller = crate::reopen::ReopeningController::new();
+        let result = run_cli_with_controller(args, &mut ctx, &controller);
+        // A failed rollback may have left a partial install on disk.
+        // The transaction writes its marker inside its own subdirectory.
+        if !matches!(&result, Err(UpdaterError::RollbackFailed { .. })) {
+            let restore =
+                controller.restore(&parsed, &ctx.default_install_root, &ctx.default_data_root);
+            if result.is_ok() {
+                restore?;
+            }
+        }
+        result
+    };
+    match run() {
         Ok(code) => code,
         Err(err) => {
             let _ = writeln!(io::stderr(), "error: {err}");
@@ -648,7 +666,10 @@ where
             writeln!(ctx.stdout, "{}", path.display())?;
             Ok(0)
         }
-        CliCommand::PackageTrust { package_dir, strict } => {
+        CliCommand::PackageTrust {
+            package_dir,
+            strict,
+        } => {
             let policy = if strict {
                 PackageTrustPolicy::STRICT_SIGNED
             } else {

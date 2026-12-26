@@ -6,7 +6,8 @@ use serde_json::{Value, json};
 use crate::common::{CANONICAL_SCHEDULED_TASK_NAME, MODULE_ID, cooling_label, mode_label};
 use super::chart::draw_temperature_chart;
 use super::state::{
-    CheckItem, ConfigSection, LogViewMode, PageState, PendingConfirm, format_uptime,
+    CheckItem, ConfigSection, LogViewMode, PageState, PendingConfirm, Tab, format_uptime,
+    present_status_banner,
 };
 
 const CONFIG_SECTIONS: &[(ConfigSection, &str)] = &[
@@ -34,26 +35,91 @@ pub fn draw_overview(
 ) {
     ui.scroll().w_fill().h_fill().gap(10).children(|ui| {
         if !state.has_status {
-            ui.empty("尚未采集实时温控状态")
-                .icon(IconName::Info)
-                .description("为避免打开页面时产生网络开销，请点击“刷新实时状态”从本机 SmartBird 服务读取数据。")
-                .children(|ui| {
-                    if ui.button("刷新实时状态").primary().disabled(busy).clicked() {
+            let runtime_known = state.runtime.known;
+            let runtime_ready = state.runtime.ready;
+            let runtime_summary = state.runtime.summary.clone();
+            let offline_desc = if runtime_ready {
+                "打开页面不会主动联网或启动后台服务。您可先查看下方已保存的温控计划与设置，或点击“重试连接”检查实时状态。"
+                    .to_string()
+            } else if !runtime_summary.is_empty() {
+                runtime_summary
+            } else {
+                "打开页面不会主动联网或启动后台服务。您现在即可查看和调整温控计划与环境设置，准备就绪后点击“重试连接”。"
+                    .to_string()
+            };
+
+            ui.card().children(|ui| {
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    ui.text("本地离线概览").font_bold();
+                    if runtime_ready {
+                        ui.badge("运行组件已就绪").success().icon(IconName::Success);
+                    } else if runtime_known {
+                        ui.badge("运行组件待准备").warning().icon(IconName::Info);
+                    } else {
+                        ui.badge("正在读取本地信息").icon(IconName::Info);
+                    }
+                });
+                ui.text(&offline_desc).text_sm().muted();
+                ui.flow().w_fill().gap(8).items_center().children(|ui| {
+                    if ui
+                        .button("重试连接")
+                        .primary()
+                        .small()
+                        .disabled(busy)
+                        .clicked()
+                    {
+                        state.clear_notice();
                         *emitted = Some((format!("{MODULE_ID}.overview.refresh"), json!({})));
                     }
-                    if ui.button("读取本地快照").outline().disabled(busy).clicked() {
+                    if ui
+                        .button("前往环境设置")
+                        .outline()
+                        .small()
+                        .disabled(busy)
+                        .clicked()
+                    {
+                        state.clear_notice();
+                        state.tab = Tab::Config;
+                    }
+                    if ui
+                        .button("读取本地快照")
+                        .outline()
+                        .small()
+                        .disabled(busy)
+                        .clicked()
+                    {
+                        state.clear_notice();
                         *emitted = Some((format!("{MODULE_ID}.snapshot.get"), json!({})));
                     }
                 });
+            });
         } else {
             // Summary banner when degraded.
             if state.status_state != "running" {
-                let text = if !state.status_next_action.is_empty() {
-                    format!("{}\n{}", state.status_summary, state.status_next_action)
-                } else {
-                    state.status_summary.clone()
-                };
-                ui.alert(text).title("服务处于降级或离线状态").warning();
+                let text = present_status_banner(&state.status_summary, &state.status_next_action);
+                ui.alert(text).title("服务暂未连接").warning();
+                ui.flow().w_fill().gap(8).items_center().children(|ui| {
+                    if ui
+                        .button("重试连接")
+                        .primary()
+                        .small()
+                        .disabled(busy)
+                        .clicked()
+                    {
+                        state.clear_notice();
+                        *emitted = Some((format!("{MODULE_ID}.overview.refresh"), json!({})));
+                    }
+                    if ui
+                        .button("前往环境设置")
+                        .outline()
+                        .small()
+                        .disabled(busy)
+                        .clicked()
+                    {
+                        state.clear_notice();
+                        state.tab = Tab::Config;
+                    }
+                });
             }
 
             // KPI grid.
@@ -127,6 +193,11 @@ pub fn draw_overview(
                 .text_sm()
                 .muted()
                 .selectable();
+        }
+
+        if !state.telemetry.online {
+            draw_saved_schedules_card(ui, state, busy);
+            draw_runtime_readiness_card(ui, state);
         }
 
         // Native controls card.
@@ -1039,7 +1110,7 @@ pub fn draw_logs(
                 if state.logs.state == "ready" {
                     ui.badge("就绪").success();
                 } else if !state.logs.state.is_empty() {
-                    ui.badge("未发现日志").warning();
+                    ui.badge("暂无日志").warning();
                 }
                 ui.text(format!("{} 个模块日志", state.logs.file_count))
                     .text_sm()
@@ -1055,7 +1126,7 @@ pub fn draw_logs(
                     if state.logs.service_log_exists {
                         format!("{} B", state.logs.service_log_length)
                     } else {
-                        "不存在".to_string()
+                        "尚未生成".to_string()
                     },
                     if state.logs.service_log_updated_at.is_empty() {
                         String::new()
@@ -1144,6 +1215,151 @@ pub fn draw_logs(
                     .w_fill();
             });
         }
+    });
+}
+
+fn draw_saved_schedules_card(ui: &mut Ui<'_>, state: &mut PageState, busy: bool) {
+    let target_value = format!("{} °C", state.facade_draft.target_temperature_c);
+    let target_sub = format!(
+        "开启 {} °C · 最低 {} °C",
+        state.runtime_draft.on_surface_c, state.runtime_draft.min_surface_c
+    );
+    let loop_value = format!("{} 秒", state.runtime_draft.loop_sec);
+    let loop_sub = format!(
+        "界面轮询 {} 秒 · 最短开/关 {}/{} 秒",
+        state.facade_draft.poll_interval_seconds,
+        state.runtime_draft.min_on_sec,
+        state.runtime_draft.min_off_sec
+    );
+    let margin_value = format!("{} °C", state.runtime_draft.margin_c);
+    let margin_sub = format!(
+        "滞回 {} °C · 冷凝保护 {} °C",
+        state.runtime_draft.hysteresis_c, state.runtime_draft.condensation_guard_c
+    );
+    let weather_value = format!("天气 {} 秒", state.runtime_draft.weather_refresh_sec);
+    let weather_sub = format!(
+        "告警通知：{} · 检查 {} 秒",
+        if state.runtime_draft.notifications_enabled {
+            "开启"
+        } else {
+            "关闭"
+        },
+        state.runtime_draft.notification_monitor_sec
+    );
+    let summary_line = format!(
+        "备用环境 {} °C / {}% · Energy Server：{} · 高德密钥：{} · 邮件密码：{}",
+        state.runtime_draft.default_ambient_c,
+        state.runtime_draft.default_rh,
+        if state.runtime_draft.energy_server_enabled {
+            "随服务启用"
+        } else {
+            "未启用"
+        },
+        if state.has_amap_key {
+            "已配置"
+        } else {
+            "未填写"
+        },
+        if state.has_smtp_password {
+            "已配置"
+        } else {
+            "未填写"
+        }
+    );
+
+    ui.card().children(|ui| {
+        ui.flow().w_fill().gap(8).items_center().children(|ui| {
+            ui.text("已保存的温控计划与策略").font_bold();
+            ui.spacer();
+            if ui
+                .button("调整计划")
+                .outline()
+                .small()
+                .disabled(busy)
+                .clicked()
+            {
+                state.clear_notice();
+                state.tab = Tab::Config;
+            }
+        });
+        ui.grid(165).gap(8).children(|ui| {
+            metric_card(ui, "目标温度", target_value, target_sub);
+            metric_card(ui, "巡检与控制周期", loop_value, loop_sub);
+            metric_card(ui, "露点保护余量", margin_value, margin_sub);
+            metric_card(ui, "天气与通知计划", weather_value, weather_sub);
+        });
+        ui.text(summary_line).text_sm().muted();
+    });
+}
+
+fn draw_runtime_readiness_card(ui: &mut Ui<'_>, state: &PageState) {
+    let rt = &state.runtime;
+    let status_text = |ready: bool| -> &'static str {
+        if !rt.known {
+            "待读取"
+        } else if ready {
+            "已就绪"
+        } else {
+            "待准备"
+        }
+    };
+    let adb_label = if !rt.known {
+        "待读取"
+    } else if rt.adb_bundled {
+        "已内置"
+    } else {
+        "使用系统路径"
+    };
+
+    ui.card().children(|ui| {
+        ui.flow().w_fill().gap(8).items_center().children(|ui| {
+            ui.text("本机组件与连接准备").font_bold();
+            if rt.known && rt.ready {
+                ui.badge("已就绪").success();
+            } else if rt.known {
+                ui.badge("待准备").warning();
+            } else {
+                ui.badge("待读取");
+            }
+        });
+        ui.grid(165).gap(8).children(|ui| {
+            metric_card(
+                ui,
+                "SmartBird 目录",
+                status_text(rt.smart_bird_ready).to_string(),
+                "随发行目录自动识别".to_string(),
+            );
+            metric_card(
+                ui,
+                "Python 环境",
+                status_text(rt.python_ready).to_string(),
+                "随发行目录内置".to_string(),
+            );
+            metric_card(
+                ui,
+                "任务脚本",
+                status_text(rt.scripts_ready).to_string(),
+                "按需由用户确认后启动".to_string(),
+            );
+            metric_card(
+                ui,
+                "ADB 工具",
+                adb_label.to_string(),
+                "可在环境设置中调整".to_string(),
+            );
+        });
+        if !rt.smart_bird_path.is_empty() {
+            kv_row(ui, "SmartBird 路径", &rt.smart_bird_path);
+        }
+        if !rt.python_path.is_empty() {
+            kv_row(ui, "Python 路径", &rt.python_path);
+        }
+        if !rt.adb_path.is_empty() {
+            kv_row(ui, "ADB 路径", &rt.adb_path);
+        }
+        ui.text("所有配置均保存在当前用户目录，日常查看和保存无需管理员权限。")
+            .text_sm()
+            .muted();
     });
 }
 

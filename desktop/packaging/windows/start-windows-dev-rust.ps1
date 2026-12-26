@@ -9,6 +9,7 @@ param(
     [switch]$ReplaceCurrent,
     [switch]$RollbackRust,
     [switch]$RepairRustComponents,
+    [switch]$PrepareRustUpdate,
     [string]$RustTargetDir,
     [switch]$NoOpenShell
 )
@@ -29,7 +30,7 @@ if ($RepairRustComponents) {
     & $transaction -SyncedSource $SyncedSource -RepairComponents
     return
 }
-if ($ReplaceCurrent -or $RollbackRust) {
+if ($ReplaceCurrent -or $RollbackRust -or $PrepareRustUpdate) {
     if ($NoOpenShell) { throw 'The live switch requires a desktop readiness check.' }
     if ($RollbackRust) {
         & $transaction -SyncedSource $SyncedSource -Rollback
@@ -46,7 +47,7 @@ $env:CARGO_BUILD_JOBS = 7
 $env:CARGO_INCREMENTAL = 0
 $dev = Join-Path $env:LOCALAPPDATA 'Programs\MyPowerTools\rust-dev'
 $data = Join-Path $env:LOCALAPPDATA 'MyPowerToolsRustDev'
-if ($ReplaceCurrent) {
+if ($ReplaceCurrent -or $PrepareRustUpdate) {
     $dev = Join-Path $env:LOCALAPPDATA 'Programs\MyPowerTools.native-staging'
     $data = Join-Path $env:LOCALAPPDATA 'MyPowerTools'
 }
@@ -105,6 +106,25 @@ try {
         if ($binary.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Linked output $name" }
         $next.files[$name] = (Get-FileHash -Algorithm SHA256 -LiteralPath $binary.FullName).Hash
     }
+    # An earlier successful activation moves the verified binaries into the
+    # live root and leaves an empty staging directory. Allow reinstalling
+    # that same revision without reusing an old or partial receipt.
+    if ((Test-Path -LiteralPath $dest) -and !(Test-Path -LiteralPath $receipt)) {
+        $entry = Get-Item -LiteralPath $dest -Force
+        if ($entry.FullName -ne $dest -or $entry.Parent.FullName -ne $dev -or
+            $entry.Name -notmatch '^app-[0-9a-f]{12}-(release|debug)$' -or
+            ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Unsafe empty stage path' }
+        # TransferMcp/Server moves into the live installation. Its empty
+        # parent is the only valid remainder for the same-commit reinstall.
+        $leftover = Join-Path $dest 'TransferMcp'
+        if (Test-Path -LiteralPath $leftover) {
+            $item = Get-Item -LiteralPath $leftover -Force
+            if (!$item.PSIsContainer -or $item.FullName -ne $leftover -or
+                ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Unexpected install remainder' }
+            [IO.Directory]::Delete($leftover, $false)
+        }
+        [IO.Directory]::Delete($dest, $false)
+    }
     if (-not (Test-Path -LiteralPath $dest)) {
         # Only the release binaries are staged. The cargo cache stays outside
         # the install tree and contains private dependency build artifacts.
@@ -134,12 +154,32 @@ try {
     }
     foreach ($name in $names) {
         $file = Get-Item -LiteralPath (Join-Path $dest $name)
-        if (($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+        if (($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $next.files[$name] -ne $installed.files[$name] -or
             (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash -ne $installed.files[$name]) {
             throw "Damaged Rust Dev binary $name"
         }
     }
-    if ($ReplaceCurrent) {
+    if ($PrepareRustUpdate -or $ReplaceCurrent) {
+        $psi = [Diagnostics.ProcessStartInfo]::new()
+        $psi.FileName = Join-Path $dest 'mpt-maintenance.exe'
+        $psi.WorkingDirectory = $dest
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $psi.StandardOutputEncoding = $psi.StandardErrorEncoding = [Text.Encoding]::UTF8
+        $psi.ArgumentList.Add('--preflight')
+        $check = [Diagnostics.Process]::Start($psi)
+        try {
+            if (!$check.WaitForExit(15000)) { $check.Kill(); throw 'Installer preflight timeout' }
+            if ($check.ExitCode -ne 0) { throw "Installer preflight failed $($check.ExitCode) $($check.StandardError.ReadToEnd())" }
+            $mode = $check.StandardOutput.ReadToEnd().Trim()
+            if ($mode -notin 'first-install','reuse') { throw 'Invalid installer state' }
+            Write-Host "Verified $($names.Count) native programs, maintenance mode $mode."
+        } finally { $check.Dispose() }
+        & (Join-Path $PSScriptRoot 'prepare-native-tools.ps1') -AppRoot $live -RepoRoot $root -CheckOnly
+        & (Join-Path $PSScriptRoot 'prepare-personal-audio.ps1') -RepoRoot $root -CheckOnly
+        if ($PrepareRustUpdate) { return }
         & $transaction -SyncedSource $confirmed -Staged $dest
         return
     }

@@ -1,4 +1,4 @@
-//! Release artifact auditor verifying official Rust binaries (including `mpt-capture`),
+//! Release artifact auditor verifying official Rust binaries (including `mpt-capture` and `mpt-maintenance`),
 //! platform-specific Windows/macOS package layouts, allowlisted Rust sidecars,
 //! PE/Mach-O/ELF headers, forbidden .NET/legacy/debug artifacts, symlink confinement,
 //! XML `Info.plist` identities, and optional SHA-256 manifests.
@@ -399,7 +399,7 @@ const FORBIDDEN_DIR_SEGMENTS: &[&str] = &[
     "host/fxr",
 ];
 
-const WINDOWS_ONLY_BINARIES: &[&str] = &["mpt-broker", "mpt-remap"];
+const WINDOWS_ONLY_BINARIES: &[&str] = &["mpt-broker", "mpt-remap", "mpt-maintenance"];
 
 const FORBIDDEN_PREFIXES: &[(&str, &str)] = &[
     ("system.", "dotnet_assembly"),
@@ -926,10 +926,7 @@ fn build_allowlisted_sidecar_paths(
         out.insert(lookup, (key, display));
     };
 
-    if matches!(
-        layout,
-        ReleaseLayout::WindowsFlat | ReleaseLayout::MacOsApp | ReleaseLayout::Generic
-    ) {
+    if matches!(layout, ReleaseLayout::MacOsApp | ReleaseLayout::Generic) {
         for &sidecar in ALLOWLISTED_RUST_SIDECARS {
             let rel = expected_binary_rel_path(layout, sidecar);
             insert_sidecar(rel, sidecar.to_owned());
@@ -1029,7 +1026,7 @@ fn classify_file_role(
             expected_path: expected_path.clone(),
         };
     }
-    if matches!(layout, ReleaseLayout::WindowsFlat | ReleaseLayout::MacOsApp)
+    if layout == ReleaseLayout::MacOsApp
         && ALLOWLISTED_RUST_SIDECARS
             .iter()
             .any(|s| s.eq_ignore_ascii_case(&canonical_lower))

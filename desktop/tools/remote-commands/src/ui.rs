@@ -6,11 +6,12 @@ use crate::model::{
     CMD_HISTORY_CLEAR, CMD_HISTORY_OPEN, CMD_OUTPUT_POLL, CMD_RERUN, CMD_RUN, CMD_SETTINGS_SAVE,
     CMD_WORKSPACE_LOAD, MAX_HISTORY_RETENTION, MIN_HISTORY_RETENTION, RemoteCommandDefinition,
     RemoteCommandHistoryItem, RemoteCommandsSettings, is_valid_host, matches_history_command,
-    parse_known_hosts, read_bool_ci, read_str_ci,
+    parse_known_hosts, push_unique_host, read_bool_ci, read_str_ci,
 };
 
 const CONFIRM_RUN_DIALOG: &str = "rc_confirm_run";
 const CLEAR_HISTORY_DIALOG: &str = "rc_clear_history";
+const MISSING_HOST_NOTICE: &str = "请先添加并保存至少一个 SSH 主机。";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -344,21 +345,24 @@ impl Page {
                 }
 
                 ui.text("主机").text_sm().muted();
-                if uses_remote_host && fixed_host.is_none() && !host_options.is_empty() {
+                if !uses_remote_host {
+                    ui.badge("本地执行").tone(Tone::Neutral);
+                } else if let Some(ref fh) = fixed_host {
+                    ui.badge(format!("固定: {fh}")).tone(Tone::Neutral);
+                } else if !host_options.is_empty() {
                     ui.select(&mut self.host, &host_options)
                         .w(150)
                         .small()
                         .disabled(self.busy)
                         .tooltip(&host_hint);
-                } else {
-                    ui.badge(if !uses_remote_host {
-                        "本地执行".to_owned()
-                    } else if let Some(ref fh) = fixed_host {
-                        format!("固定: {fh}")
-                    } else {
-                        "未配置主机".to_owned()
-                    })
-                    .tone(Tone::Neutral);
+                } else if ui
+                    .button("配置主机")
+                    .outline()
+                    .small()
+                    .tooltip("前往「主机与设置」添加 SSH 主机")
+                    .clicked()
+                {
+                    actions.push(UiAction::OpenSettingsTab);
                 }
 
                 if ui
@@ -1208,15 +1212,20 @@ impl Page {
         let cmd = self.selected_command()?.clone();
         let resolved_host = if !cmd.host.trim().is_empty() {
             cmd.host.trim().to_owned()
-        } else if !self.host.trim().is_empty() {
+        } else if let Some(selected) = find_host_option(&self.host_options, &self.host) {
+            selected.to_owned()
+        } else if let Some(fallback) = self.preferred_configured_host() {
+            fallback.to_owned()
+        } else if !cmd.uses_remote_host() {
             self.host.trim().to_owned()
         } else {
-            self.settings_snapshot.default_host.clone()
+            String::new()
         };
 
         if cmd.uses_remote_host() {
             if !is_valid_host(&resolved_host) {
-                self.local_notice = Some("请先在「主机与设置」中配置合法的 SSH 主机。".to_owned());
+                self.active_tab = Tab::Settings;
+                self.local_notice = Some(MISSING_HOST_NOTICE.to_owned());
                 return None;
             }
             self.pending_confirm = Some(PendingRunConfirm {
@@ -1432,27 +1441,56 @@ impl Page {
             .or_else(|| self.commands.first())
     }
 
+    fn preferred_configured_host(&self) -> Option<&str> {
+        [
+            self.last_user_host.as_str(),
+            self.settings_snapshot.last_host.as_str(),
+            self.settings_snapshot.default_host.as_str(),
+        ]
+        .into_iter()
+        .find_map(|candidate| find_host_option(&self.host_options, candidate))
+        .or_else(|| self.host_options.first().map(String::as_str))
+    }
+
+    fn sync_selected_host(&mut self) {
+        if self.host_options.is_empty() {
+            self.host.clear();
+            self.last_user_host.clear();
+            return;
+        }
+        if let Some(matched) = find_host_option(&self.host_options, &self.host) {
+            let canonical = matched.to_owned();
+            if self.host != canonical {
+                self.host = canonical.clone();
+            }
+            if self.last_user_host.is_empty()
+                || find_host_option(&self.host_options, &self.last_user_host).is_none()
+            {
+                self.last_user_host = canonical;
+            }
+            return;
+        }
+        let chosen = self.preferred_configured_host().unwrap_or("").to_owned();
+        self.host = chosen.clone();
+        if self.last_user_host.is_empty()
+            || find_host_option(&self.host_options, &self.last_user_host).is_none()
+        {
+            self.last_user_host = chosen;
+        }
+    }
+
     fn on_selected_command_changed(&mut self, previous_host: &str) {
-        if is_valid_host(previous_host) && self.last_user_host.is_empty() {
-            self.last_user_host = previous_host.to_owned();
+        if self.last_user_host.is_empty() {
+            if let Some(canonical) = find_host_option(&self.host_options, previous_host) {
+                self.last_user_host = canonical.to_owned();
+            }
         }
         if let Some(cmd) = self.selected_command().cloned() {
             self.second_input_visible = cmd.show_second_input || self.settings_snapshot.two_pane;
             if !cmd.host.trim().is_empty() && is_valid_host(&cmd.host) {
                 self.host = cmd.host.trim().to_owned();
             } else if cmd.uses_remote_host() {
-                let preferred = [
-                    self.last_user_host.as_str(),
-                    self.settings_snapshot.last_host.as_str(),
-                    self.settings_snapshot.default_host.as_str(),
-                ]
-                .into_iter()
-                .find(|h| is_valid_host(h))
-                .or_else(|| self.host_options.first().map(String::as_str))
-                .unwrap_or("");
-                if !preferred.is_empty() {
-                    self.host = preferred.to_owned();
-                }
+                self.host = self.preferred_configured_host().unwrap_or("").to_owned();
             }
         }
     }
@@ -1565,6 +1603,45 @@ impl Page {
             }
         }
 
+        // Settings.
+        let mut settings_first_load = false;
+        let raw_settings = obj.get("settings");
+        let raw_settings_hosts = raw_settings.and_then(extract_raw_settings_hosts);
+        if let Some(parsed) = parsed_settings {
+            if settings_save_failed {
+                // Keep the dirty draft intact when saving settings fails.
+            } else if settings_save_cmd {
+                let submitted = self.pending_settings_save.take();
+                let draft_still_matches = match submitted {
+                    Some(ref expected) => {
+                        self.current_settings_save_draft().as_ref() == Some(expected)
+                    }
+                    None => !self.settings_dirty || self.settings_matches_current_draft(&parsed),
+                };
+                self.settings_snapshot = parsed;
+                self.settings_initialized = true;
+                if draft_still_matches {
+                    self.reset_settings_draft_from_snapshot();
+                }
+            } else {
+                let first_load = !self.settings_initialized;
+                self.settings_snapshot = parsed;
+                if !self.settings_dirty {
+                    self.reset_settings_draft_from_snapshot();
+                    settings_first_load = first_load;
+                    self.settings_initialized = true;
+                }
+            }
+        }
+        if let Some(failed) = read_bool_ci(obj, &["settingsLoadFailed"]) {
+            self.settings_load_failed = failed;
+        }
+        if let Some(err) = read_str_ci(obj, &["settingsError"]) {
+            self.settings_error = Some(err.to_owned());
+        } else if obj.contains_key("settingsError") {
+            self.settings_error = None;
+        }
+
         // Commands catalog.
         if let Some(arr) = obj.get("commands").and_then(Value::as_array) {
             let parsed: Vec<RemoteCommandDefinition> = arr
@@ -1580,11 +1657,7 @@ impl Page {
                 .iter()
                 .any(|c| c.id.eq_ignore_ascii_case(&self.selected_command_id))
             {
-                let fallback_idx = obj
-                    .get("settings")
-                    .and_then(|v| v.get("lastCommandIndex"))
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0) as usize;
+                let fallback_idx = self.settings_snapshot.last_command_index;
                 let picked = self
                     .commands
                     .get(fallback_idx)
@@ -1593,6 +1666,13 @@ impl Page {
                     self.selected_command_id = cmd.id.clone();
                 }
             }
+        }
+
+        if settings_first_load {
+            self.second_input_visible = self
+                .selected_command()
+                .is_some_and(|cmd| cmd.show_second_input)
+                || self.settings_snapshot.two_pane;
         }
 
         // YAML text.
@@ -1624,70 +1704,38 @@ impl Page {
             }
         }
 
-        // Settings.
-        if let Some(parsed) = parsed_settings {
-            if settings_save_failed {
-                // Keep the dirty draft intact when saving settings fails.
-            } else if settings_save_cmd {
-                let submitted = self.pending_settings_save.take();
-                let draft_still_matches = match submitted {
-                    Some(ref expected) => {
-                        self.current_settings_save_draft().as_ref() == Some(expected)
-                    }
-                    None => !self.settings_dirty || self.settings_matches_current_draft(&parsed),
-                };
-                self.settings_snapshot = parsed;
-                self.settings_initialized = true;
-                if draft_still_matches {
-                    self.reset_settings_draft_from_snapshot();
-                }
-            } else {
-                let first_load = !self.settings_initialized;
-                self.settings_snapshot = parsed;
-                if !self.settings_dirty {
-                    self.reset_settings_draft_from_snapshot();
-                    if first_load {
-                        self.second_input_visible = self.settings_snapshot.two_pane;
-                    }
-                    self.settings_initialized = true;
-                }
-            }
-        }
-        if let Some(failed) = read_bool_ci(obj, &["settingsLoadFailed"]) {
-            self.settings_load_failed = failed;
-        }
-        if let Some(err) = read_str_ci(obj, &["settingsError"]) {
-            self.settings_error = Some(err.to_owned());
-        } else if obj.contains_key("settingsError") {
-            self.settings_error = None;
-        }
-
         // Host options.
-        if let Some(arr) = obj.get("hostOptions").and_then(Value::as_array) {
-            self.host_options = arr
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect();
-            if self.host.is_empty()
-                || !self
-                    .host_options
-                    .iter()
-                    .any(|h| h.eq_ignore_ascii_case(&self.host))
+        let next_host_options = if let Some(arr) = obj.get("hostOptions").and_then(Value::as_array) {
+            let mut hosts = Vec::new();
+            for host in arr.iter().filter_map(Value::as_str) {
+                push_unique_host(&mut hosts, host);
+            }
+            Some(hosts)
+        } else if !settings_save_failed && !yaml_save_failed {
+            raw_settings.and_then(|rs| derive_host_options_from_snapshot(rs, &self.commands))
+        } else {
+            None
+        };
+        if let Some(hosts) = next_host_options {
+            self.host_options = hosts;
+            if self.host_options.is_empty()
+                && !settings_save_cmd
+                && !settings_save_failed
+                && !self.settings_dirty
+                && raw_settings_hosts.as_ref().is_some_and(Vec::is_empty)
             {
-                let chosen = [
-                    self.last_user_host.as_str(),
-                    self.settings_snapshot.last_host.as_str(),
-                    self.settings_snapshot.default_host.as_str(),
-                ]
-                .into_iter()
-                .find(|h| is_valid_host(h))
-                .or_else(|| self.host_options.first().map(String::as_str))
-                .unwrap_or("");
-                self.host = chosen.to_owned();
-                if self.last_user_host.is_empty() {
-                    self.last_user_host = chosen.to_owned();
-                }
+                self.settings_snapshot.default_host.clear();
+                self.settings_snapshot.known_hosts.clear();
+                self.settings_hosts.clear();
+                self.settings_default_host.clear();
+            }
+            self.sync_selected_host();
+            if settings_save_cmd
+                && !settings_save_failed
+                && !self.host_options.is_empty()
+                && self.local_notice.as_deref() == Some(MISSING_HOST_NOTICE)
+            {
+                self.local_notice = None;
             }
         }
 
@@ -1777,6 +1825,68 @@ impl Page {
             }
         }
     }
+}
+
+fn find_host_option<'a>(host_options: &'a [String], candidate: &str) -> Option<&'a str> {
+    let trimmed = candidate.trim();
+    if !is_valid_host(trimmed) {
+        return None;
+    }
+    host_options
+        .iter()
+        .find(|h| h.eq_ignore_ascii_case(trimmed))
+        .map(String::as_str)
+}
+
+fn find_field_ci<'a>(
+    obj: &'a serde_json::Map<String, Value>,
+    names: &[&str],
+) -> Option<&'a Value> {
+    for name in names {
+        if let Some(value) = obj.get(*name) {
+            return Some(value);
+        }
+    }
+    for (key, value) in obj {
+        if names.iter().any(|name| key.eq_ignore_ascii_case(name)) {
+            return Some(value);
+        }
+    }
+    None
+}
+
+fn extract_raw_settings_hosts(raw_settings: &Value) -> Option<Vec<String>> {
+    let obj = raw_settings.as_object()?;
+    let default_field = find_field_ci(obj, &["defaultHost", "DefaultHost"]);
+    let known_field = find_field_ci(obj, &["knownHosts", "KnownHosts"]);
+    let last_field = find_field_ci(obj, &["lastHost", "LastHost"]);
+    if default_field.is_none() && known_field.is_none() && last_field.is_none() {
+        return None;
+    }
+    let mut hosts = Vec::new();
+    if let Some(default_host) = default_field.and_then(Value::as_str) {
+        push_unique_host(&mut hosts, default_host);
+    }
+    if let Some(known_hosts) = known_field.and_then(Value::as_str) {
+        for host in parse_known_hosts(known_hosts) {
+            push_unique_host(&mut hosts, &host);
+        }
+    }
+    if let Some(last_host) = last_field.and_then(Value::as_str) {
+        push_unique_host(&mut hosts, last_host);
+    }
+    Some(hosts)
+}
+
+fn derive_host_options_from_snapshot(
+    raw_settings: &Value,
+    commands: &[RemoteCommandDefinition],
+) -> Option<Vec<String>> {
+    let mut hosts = extract_raw_settings_hosts(raw_settings)?;
+    for cmd in commands {
+        push_unique_host(&mut hosts, &cmd.host);
+    }
+    Some(hosts)
 }
 
 fn settings_matches_draft(parsed: &RemoteCommandsSettings, draft: &SettingsSaveDraft) -> bool {
@@ -2438,6 +2548,270 @@ mod tests {
                 .as_deref()
                 .unwrap()
                 .contains("/tmp/fake/commands.yaml")
+        );
+    }
+
+    #[test]
+    fn workspace_first_load_host_choices() {
+        let combobox_values = |tree: &cpui::accesskit::TreeUpdate| -> Vec<String> {
+            tree.nodes
+                .iter()
+                .filter(|(_, node)| node.role() == cpui::accesskit::Role::ComboBox)
+                .filter_map(|(_, node)| node.value().map(str::to_owned))
+                .collect()
+        };
+
+        let commands = json!([
+            {
+                "id": "cmd_a",
+                "label": "Alpha Check",
+                "command": "/bin/echo alpha",
+                "type": "shell",
+                "host": ""
+            },
+            {
+                "id": "cmd_b",
+                "label": "Beta Check",
+                "command": "/bin/echo beta",
+                "type": "shell",
+                "host": "",
+                "showSecondInput": true
+            },
+            {
+                "id": "cmd_fixed",
+                "label": "Fixed Check",
+                "command": "/bin/echo fixed",
+                "type": "shell",
+                "host": "gpu-fixed"
+            }
+        ]);
+
+        // 1. Configured first load preserves saved command/host selections, sanitizes options,
+        // canonicalizes host casing for the selector, honors showSecondInput, and requires
+        // explicit confirmation without automatic execution.
+        let mut target = cpui::Offscreen::new(1180.0, 760.0, 1.0).unwrap();
+        let mut ctx = cpui::Context::new(cpui::Theme::light());
+        let mut app = TestApp::new(json!({
+            "commands": commands.clone(),
+            "settings": {
+                "defaultHost": "prod-a",
+                "externalEditor": "code",
+                "twoPane": false,
+                "historyRetention": 200,
+                "lastHost": "PROD-B",
+                "LastCommandIndex": 1,
+                "knownHosts": "prod-a\nprod-b\ngpu-fixed"
+            },
+            "hostOptions": ["  prod-a  ", "-oBad=1", "", "PROD-A", "prod-b", "gpu-fixed"],
+            "history": []
+        }));
+        ctx.frame(&mut target, &mut app);
+        assert!(app.emitted.is_empty());
+        assert_eq!(app.page.selected_command_id, "cmd_b");
+        assert!(app.page.second_input_visible);
+        assert_eq!(app.page.host_options, vec!["prod-a", "prod-b", "gpu-fixed"]);
+        assert_eq!(app.page.host, "prod-b");
+        assert_eq!(app.page.last_user_host, "prod-b");
+        assert_eq!(
+            combobox_values(&ctx.accessibility()),
+            vec!["[SSH] Beta Check", "prod-b"]
+        );
+
+        click_button(&mut ctx, &mut target, &mut app, "运行");
+        assert!(app.emitted.is_empty());
+        let dialog_tree = ctx.accessibility();
+        assert!(tree_contains_text(&dialog_tree, "确认执行远程 SSH 命令"));
+        assert!(tree_contains_text(&dialog_tree, "prod-b"));
+        assert!(tree_contains_text(&dialog_tree, "Beta Check"));
+        click_button(&mut ctx, &mut target, &mut app, "取消");
+        assert!(app.emitted.is_empty());
+        assert!(app.page.pending_confirm.is_none());
+
+        // Switching to a fixed-host command and back keeps the user's saved host choice.
+        app.page.selected_command_id = "cmd_fixed".to_owned();
+        app.page.on_selected_command_changed("prod-b");
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.page.host, "gpu-fixed");
+        assert_eq!(app.page.last_user_host, "prod-b");
+        assert!(tree_contains_text(&ctx.accessibility(), "固定: gpu-fixed"));
+
+        app.page.selected_command_id = "cmd_a".to_owned();
+        app.page.on_selected_command_changed("gpu-fixed");
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.page.host, "prod-b");
+        assert_eq!(
+            combobox_values(&ctx.accessibility()),
+            vec!["[SSH] Alpha Check", "prod-b"]
+        );
+
+        // 2. A stale lastHost outside hostOptions falls back to configured defaultHost.
+        let mut stale_ctx = cpui::Context::new(cpui::Theme::light());
+        let mut stale_app = TestApp::new(json!({
+            "commands": [commands[0].clone()],
+            "settings": {
+                "defaultHost": "prod-a",
+                "externalEditor": "code",
+                "twoPane": false,
+                "historyRetention": 200,
+                "lastHost": "removed-host",
+                "lastCommandIndex": 0,
+                "knownHosts": "prod-a\nprod-b"
+            },
+            "hostOptions": ["prod-a", "prod-b"],
+            "history": []
+        }));
+        stale_ctx.frame(&mut target, &mut stale_app);
+        assert!(stale_app.emitted.is_empty());
+        assert_eq!(stale_app.page.host, "prod-a");
+        assert_eq!(stale_app.page.last_user_host, "prod-a");
+        assert_eq!(
+            combobox_values(&stale_ctx.accessibility()),
+            vec!["[SSH] Alpha Check", "prod-a"]
+        );
+
+        // 3. When hostOptions is omitted on first load, derive choices from settings and commands.
+        let mut derived_ctx = cpui::Context::new(cpui::Theme::light());
+        let mut derived_app = TestApp::new(json!({
+            "commands": [commands[0].clone(), commands[2].clone()],
+            "settings": {
+                "defaultHost": "lab-a",
+                "externalEditor": "code",
+                "twoPane": false,
+                "historyRetention": 200,
+                "lastHost": "lab-b",
+                "lastCommandIndex": 0,
+                "knownHosts": "lab-a\nlab-b"
+            },
+            "history": []
+        }));
+        derived_ctx.frame(&mut target, &mut derived_app);
+        assert!(derived_app.emitted.is_empty());
+        assert_eq!(
+            derived_app.page.host_options,
+            vec!["lab-a", "lab-b", "gpu-fixed"]
+        );
+        assert_eq!(derived_app.page.host, "lab-b");
+        assert_eq!(
+            combobox_values(&derived_ctx.accessibility()),
+            vec!["[SSH] Alpha Check", "lab-b"]
+        );
+
+        // 4. Missing hosts lead directly to existing host setup controls without dead ends,
+        // fabricated default hosts, or automatic execution.
+        let mut missing_ctx = cpui::Context::new(cpui::Theme::light());
+        let mut missing_app = TestApp::new(json!({
+            "commands": [commands[0].clone()],
+            "settings": {
+                "defaultHost": "",
+                "externalEditor": "code",
+                "twoPane": false,
+                "historyRetention": 500,
+                "lastHost": "",
+                "lastCommandIndex": 0,
+                "knownHosts": ""
+            },
+            "hostOptions": [],
+            "history": []
+        }));
+        missing_ctx.frame(&mut target, &mut missing_app);
+        assert!(missing_app.emitted.is_empty());
+        assert!(missing_app.page.host_options.is_empty());
+        assert!(missing_app.page.host.is_empty());
+        assert!(missing_app.page.last_user_host.is_empty());
+        assert!(missing_app.page.settings_hosts.is_empty());
+        assert!(missing_app.page.settings_default_host.is_empty());
+        let missing_tree = missing_ctx.accessibility();
+        assert!(!tree_contains_text(&missing_tree, "未配置主机"));
+        assert_eq!(find_button(&missing_tree, "配置主机").map(|(_, d)| d), Some(false));
+
+        click_button(&mut missing_ctx, &mut target, &mut missing_app, "配置主机");
+        missing_ctx.frame(&mut target, &mut missing_app);
+        assert_eq!(missing_app.page.active_tab, Tab::Settings);
+        let settings_tree = missing_ctx.accessibility();
+        assert!(tree_contains_text(&settings_tree, "已配置 SSH 主机"));
+        assert_eq!(find_button(&settings_tree, "添加主机").map(|(_, d)| d), Some(false));
+        assert_eq!(find_button(&settings_tree, "保存设置").map(|(_, d)| d), Some(false));
+
+        missing_app.page.active_tab = Tab::Workspace;
+        missing_ctx.frame(&mut target, &mut missing_app);
+        click_button(&mut missing_ctx, &mut target, &mut missing_app, "运行");
+        missing_ctx.frame(&mut target, &mut missing_app);
+        assert!(missing_app.emitted.is_empty());
+        assert!(missing_app.page.pending_confirm.is_none());
+        assert_eq!(missing_app.page.active_tab, Tab::Settings);
+        assert_eq!(
+            missing_app.page.local_notice.as_deref(),
+            Some(MISSING_HOST_NOTICE)
+        );
+        assert!(tree_contains_text(
+            &missing_ctx.accessibility(),
+            MISSING_HOST_NOTICE
+        ));
+
+        // Saving a host clears the missing-host prompt and restores confirmation-gated selection.
+        missing_app.page.settings_hosts = vec!["office-pc".to_owned()];
+        missing_app.page.settings_default_host = "office-pc".to_owned();
+        missing_app.page.settings_dirty = true;
+        let _ = missing_app.page.build_save_settings_command().unwrap();
+        missing_app.snapshot = json!({
+            "_command": CMD_SETTINGS_SAVE,
+            "commands": [commands[0].clone()],
+            "settings": {
+                "defaultHost": "office-pc",
+                "externalEditor": "code",
+                "twoPane": false,
+                "historyRetention": 500,
+                "lastHost": "",
+                "lastCommandIndex": 0,
+                "knownHosts": "office-pc"
+            },
+            "hostOptions": ["office-pc"],
+            "history": []
+        });
+        missing_app.page.active_tab = Tab::Workspace;
+        missing_ctx.frame(&mut target, &mut missing_app);
+        assert_eq!(missing_app.page.host_options, vec!["office-pc"]);
+        assert_eq!(missing_app.page.host, "office-pc");
+        assert!(missing_app.page.local_notice.is_none());
+        assert_eq!(
+            combobox_values(&missing_ctx.accessibility()),
+            vec!["[SSH] Alpha Check", "office-pc"]
+        );
+        click_button(&mut missing_ctx, &mut target, &mut missing_app, "运行");
+        assert!(missing_app.emitted.is_empty());
+        assert!(tree_contains_text(
+            &missing_ctx.accessibility(),
+            "确认执行远程 SSH 命令"
+        ));
+
+        // 5. Explicitly empty hostOptions must not leak a normalized default host ("r743").
+        let mut empty_list_ctx = cpui::Context::new(cpui::Theme::light());
+        let mut empty_list_app = TestApp::new(json!({
+            "commands": [commands[0].clone()],
+            "settings": {
+                "defaultHost": "r743",
+                "externalEditor": "code",
+                "twoPane": false,
+                "historyRetention": 200,
+                "lastHost": "",
+                "lastCommandIndex": 0,
+                "knownHosts": "r743"
+            },
+            "hostOptions": [],
+            "history": []
+        }));
+        empty_list_ctx.frame(&mut target, &mut empty_list_app);
+        assert!(empty_list_app.page.host_options.is_empty());
+        assert!(empty_list_app.page.host.is_empty());
+        assert!(empty_list_app.page.last_user_host.is_empty());
+        click_button(&mut empty_list_ctx, &mut target, &mut empty_list_app, "运行");
+        empty_list_ctx.frame(&mut target, &mut empty_list_app);
+        assert!(empty_list_app.emitted.is_empty());
+        assert!(empty_list_app.page.pending_confirm.is_none());
+        assert_eq!(empty_list_app.page.active_tab, Tab::Settings);
+        assert_eq!(
+            empty_list_app.page.local_notice.as_deref(),
+            Some(MISSING_HOST_NOTICE)
         );
     }
 

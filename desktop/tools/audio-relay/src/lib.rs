@@ -11,6 +11,12 @@ pub const SEND_AUDIO_GUIDE_URL: &str =
 pub const MICROPHONE_GUIDE_URL: &str =
     "https://audiorelay.net/docs/windows/use-your-phone-as-a-mic-for-windows";
 
+/// Trusted Windows Settings URI for built-in audio output and device selection.
+pub const WINDOWS_SOUND_SETTINGS_URI: &str = "ms-settings:sound";
+
+/// Trusted Windows Settings URI for built-in Bluetooth pairing and device settings.
+pub const WINDOWS_BLUETOOTH_SETTINGS_URI: &str = "ms-settings:bluetooth";
+
 /// Tool and module identifier preserved from the legacy manifest.
 pub const TOOL_ID: &str = "audio-relay";
 
@@ -28,10 +34,24 @@ const SUPPORTED_COMMANDS: &[&str] = &[
     "audio-relay.health",
     "audio-relay.snapshot",
     "audio-relay.launch",
+    "audio-relay.open-sound-settings",
+    "audio-relay.open-bluetooth-settings",
     "audio-relay.open-downloads",
     "audio-relay.open-send-audio-guide",
     "audio-relay.open-microphone-guide",
 ];
+
+#[cfg(all(feature = "backend", windows))]
+pub(crate) fn is_allowed_external_or_settings_uri(uri: &str) -> bool {
+    matches!(
+        uri,
+        DOWNLOADS_URL
+            | SEND_AUDIO_GUIDE_URL
+            | MICROPHONE_GUIDE_URL
+            | WINDOWS_SOUND_SETTINGS_URI
+            | WINDOWS_BLUETOOTH_SETTINGS_URI
+    )
+}
 
 /// Executes a legacy AudioRelay command against the supplied data root.
 ///
@@ -73,7 +93,7 @@ fn execute_with_ops(
             }
             let installation = ops
                 .find_installation()
-                .ok_or_else(|| anyhow::anyhow!("未找到 AudioRelay，请先从官网下载并安装桌面端。"))?;
+                .ok_or_else(|| anyhow::anyhow!(missing_launch_message(ops.local_settings_supported())))?;
             ops.launch_executable(&installation.executable_path)?;
             let mut snapshot = build_snapshot(ops);
             if let Some(map) = snapshot.as_object_mut() {
@@ -81,11 +101,47 @@ fn execute_with_ops(
             }
             Ok(snapshot)
         }
+        "audio-relay.open-sound-settings" => {
+            open_local_settings_uri(ops, WINDOWS_SOUND_SETTINGS_URI)
+        }
+        "audio-relay.open-bluetooth-settings" => {
+            open_local_settings_uri(ops, WINDOWS_BLUETOOTH_SETTINGS_URI)
+        }
         "audio-relay.open-downloads" => open_allowed_url(ops, DOWNLOADS_URL),
         "audio-relay.open-send-audio-guide" => open_allowed_url(ops, SEND_AUDIO_GUIDE_URL),
         "audio-relay.open-microphone-guide" => open_allowed_url(ops, MICROPHONE_GUIDE_URL),
         _ => anyhow::bail!("未知命令 '{command}'。"),
     }
+}
+
+#[cfg(feature = "backend")]
+fn missing_launch_message(local_settings_supported: bool) -> &'static str {
+    if local_settings_supported {
+        "未找到 AudioRelay。可先使用 Windows 声音输出或蓝牙配对设置；如需要通过可选第三方应用与手机互传音频，可在准备就绪后点击“刷新状态”再启动。"
+    } else {
+        "未找到 AudioRelay。该应用为可选第三方应用，可在准备就绪后点击“刷新状态”再启动。"
+    }
+}
+
+#[cfg(feature = "backend")]
+fn open_local_settings_uri(
+    ops: &dyn platform::SystemOps,
+    uri: &str,
+) -> anyhow::Result<serde_json::Value> {
+    if !ops.local_settings_supported() {
+        anyhow::bail!("Windows 系统声音与蓝牙设置仅在 Windows 上可用。");
+    }
+    if !matches!(
+        uri,
+        WINDOWS_SOUND_SETTINGS_URI | WINDOWS_BLUETOOTH_SETTINGS_URI
+    ) {
+        anyhow::bail!("不允许打开未登记的系统设置。");
+    }
+    ops.open_url(uri)?;
+    Ok(serde_json::json!({
+        "openedUrl": uri,
+        "openedLocalUtility": true,
+    }))
 }
 
 #[cfg(feature = "backend")]
@@ -110,6 +166,10 @@ fn build_snapshot(ops: &dyn platform::SystemOps) -> serde_json::Value {
     let platform_name = ops.platform_name();
     let installation = ops.find_installation();
     let process_ids = ops.running_process_ids();
+    let local_settings_supported = ops.local_settings_supported();
+    let install_source = installation
+        .as_ref()
+        .and_then(|item| ops.classify_install_source(&item.executable_path));
 
     serde_json::json!({
         "platform": platform_name,
@@ -118,6 +178,12 @@ fn build_snapshot(ops: &dyn platform::SystemOps) -> serde_json::Value {
         "processIds": process_ids,
         "version": installation.as_ref().map(|item| item.version.as_str()),
         "executablePath": installation.as_ref().map(|item| item.executable_path.as_str()),
+        "installSource": install_source,
+        "localAudioSettingsSupported": local_settings_supported,
+        "soundSettingsUri": local_settings_supported.then_some(WINDOWS_SOUND_SETTINGS_URI),
+        "bluetoothSettingsUri": local_settings_supported.then_some(WINDOWS_BLUETOOTH_SETTINGS_URI),
+        "optionalApp": true,
+        "removable": true,
         "downloadsUrl": DOWNLOADS_URL,
         "sendAudioGuideUrl": SEND_AUDIO_GUIDE_URL,
         "microphoneGuideUrl": MICROPHONE_GUIDE_URL,
@@ -272,5 +338,253 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("未知命令"));
+    }
+
+    #[test]
+    fn audio_relay_first_use_has_local_actions() {
+        use crate::locator::{
+            WindowsSearchRoots, classify_install_source, find_installation,
+            is_safe_windows_audiorelay_exe, trusted_sibling_paths, windows_known_paths,
+        };
+        use std::cell::Cell;
+        use std::path::{Path, PathBuf};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        struct TempDirGuard(PathBuf);
+
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        struct RefreshFakeOps {
+            roots: WindowsSearchRoots,
+            sibling_exe: String,
+            checks: Cell<usize>,
+            launched: RefCell<Vec<String>>,
+        }
+
+        impl platform::SystemOps for RefreshFakeOps {
+            fn platform_name(&self) -> &'static str {
+                "windows"
+            }
+
+            fn launch_supported(&self) -> bool {
+                true
+            }
+
+            fn find_installation(&self) -> Option<Installation> {
+                let step = self.checks.get();
+                self.checks.set(step + 1);
+                if step == 0 {
+                    None
+                } else {
+                    Some(Installation {
+                        executable_path: self.sibling_exe.clone(),
+                        version: "0.27.5".to_string(),
+                    })
+                }
+            }
+
+            fn classify_install_source(&self, executable_path: &str) -> Option<&'static str> {
+                Some(classify_install_source(executable_path, &self.roots))
+            }
+
+            fn running_process_ids(&self) -> Vec<u32> {
+                Vec::new()
+            }
+
+            fn launch_executable(&self, executable_path: &str) -> anyhow::Result<()> {
+                self.launched.borrow_mut().push(executable_path.to_string());
+                Ok(())
+            }
+
+            fn open_url(&self, _url: &str) -> anyhow::Result<()> {
+                Ok(())
+            }
+        }
+
+        // First-use Windows path provides real local OS settings fallbacks without fake launch.
+        let windows_first_use = FakeOps::windows(false, vec![]);
+        let snap = execute_with_ops(
+            "audio-relay.snapshot",
+            &serde_json::json!({}),
+            &windows_first_use,
+        )
+        .unwrap();
+        assert_eq!(snap["installed"], false);
+        assert_eq!(snap["localAudioSettingsSupported"], true);
+        assert_eq!(snap["soundSettingsUri"], WINDOWS_SOUND_SETTINGS_URI);
+        assert_eq!(snap["bluetoothSettingsUri"], WINDOWS_BLUETOOTH_SETTINGS_URI);
+        assert_eq!(snap["optionalApp"], true);
+        assert_eq!(snap["removable"], true);
+
+        let sound = execute_with_ops(
+            "audio-relay.open-sound-settings",
+            &serde_json::json!({}),
+            &windows_first_use,
+        )
+        .unwrap();
+        assert_eq!(sound["openedUrl"], WINDOWS_SOUND_SETTINGS_URI);
+        assert_eq!(sound["openedLocalUtility"], true);
+
+        let bluetooth = execute_with_ops(
+            "audio-relay.open-bluetooth-settings",
+            &serde_json::json!({}),
+            &windows_first_use,
+        )
+        .unwrap();
+        assert_eq!(bluetooth["openedUrl"], WINDOWS_BLUETOOTH_SETTINGS_URI);
+        assert_eq!(bluetooth["openedLocalUtility"], true);
+        assert_eq!(
+            windows_first_use.opened.borrow().as_slice(),
+            &[
+                WINDOWS_SOUND_SETTINGS_URI.to_string(),
+                WINDOWS_BLUETOOTH_SETTINGS_URI.to_string(),
+            ]
+        );
+
+        let launch_err = execute_with_ops(
+            "audio-relay.launch",
+            &serde_json::json!({}),
+            &windows_first_use,
+        )
+        .unwrap_err();
+        let launch_msg = launch_err.to_string();
+        assert!(launch_msg.contains("声音输出"));
+        assert!(launch_msg.contains("蓝牙配对"));
+        assert!(!launch_msg.contains("下载"));
+        assert!(windows_first_use.launched.borrow().is_empty());
+
+        // Non-Windows platforms reject Windows Settings URIs instead of faking success.
+        let macos = FakeOps {
+            platform: "macos",
+            launch_supported: true,
+            installation: None,
+            pids: vec![],
+            launched: RefCell::new(Vec::new()),
+            opened: RefCell::new(Vec::new()),
+        };
+        for cmd in [
+            "audio-relay.open-sound-settings",
+            "audio-relay.open-bluetooth-settings",
+        ] {
+            let err = execute_with_ops(cmd, &serde_json::json!({}), &macos).unwrap_err();
+            assert!(err.to_string().contains("Windows"));
+        }
+        assert!(macos.opened.borrow().is_empty());
+
+        // Automatic detection covers trusted sibling runtime, portable, per-user, and standard paths.
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let temp_root = TempDirGuard(std::env::temp_dir().join(format!(
+            "mpt-audio-relay-first-use-{}-{stamp}",
+            std::process::id()
+        )));
+        let roots = WindowsSearchRoots {
+            exe_dir: Some(temp_root.0.join("host")),
+            program_files: Some(temp_root.0.join("program-files")),
+            program_files_x86: Some(temp_root.0.join("program-files-x86")),
+            local_app_data: Some(temp_root.0.join("local-app-data")),
+            app_data: Some(temp_root.0.join("app-data")),
+            user_profile: Some(temp_root.0.join("user-profile")),
+            scoop_dir: Some(temp_root.0.join("user-profile").join("scoop")),
+        };
+
+        let sibling_exe = trusted_sibling_paths(roots.exe_dir.as_deref().unwrap())
+            .into_iter()
+            .next()
+            .expect("sibling runtime path should be generated");
+        let candidates = windows_known_paths(&roots);
+        assert_eq!(candidates.first().map(String::as_str), Some(sibling_exe.as_str()));
+
+        let portable_exe = roots
+            .user_profile
+            .as_ref()
+            .unwrap()
+            .join("scoop")
+            .join("apps")
+            .join("audiorelay")
+            .join("current")
+            .join("AudioRelay.exe");
+        let per_user_exe = roots
+            .local_app_data
+            .as_ref()
+            .unwrap()
+            .join("Programs")
+            .join("AudioRelay")
+            .join("AudioRelay.exe");
+        let standard_exe = roots
+            .program_files
+            .as_ref()
+            .unwrap()
+            .join("AudioRelay")
+            .join("AudioRelay.exe");
+
+        let fixtures = [
+            (PathBuf::from(&sibling_exe), "bundled-runtime"),
+            (portable_exe, "portable"),
+            (per_user_exe, "per-user"),
+            (standard_exe, "standard"),
+        ];
+
+        for (exe_path, expected_source) in &fixtures {
+            std::fs::create_dir_all(exe_path.parent().unwrap()).unwrap();
+            std::fs::write(exe_path, b"fixture").unwrap();
+            let found = find_installation(&[], &candidates, |p| Path::new(p).is_file(), |_| None)
+                .expect("fixture executable should be discovered");
+            assert_eq!(PathBuf::from(&found.executable_path), *exe_path);
+            assert_eq!(
+                classify_install_source(&found.executable_path, &roots),
+                *expected_source
+            );
+            std::fs::remove_file(exe_path).unwrap();
+        }
+
+        // Launch re-scans fresh before running so a newly provided trusted sibling is picked up.
+        let refresh_ops = RefreshFakeOps {
+            roots,
+            sibling_exe: sibling_exe.clone(),
+            checks: Cell::new(0),
+            launched: RefCell::new(Vec::new()),
+        };
+        let initial =
+            execute_with_ops("audio-relay.snapshot", &serde_json::json!({}), &refresh_ops).unwrap();
+        assert_eq!(initial["installed"], false);
+
+        let launched =
+            execute_with_ops("audio-relay.launch", &serde_json::json!({}), &refresh_ops).unwrap();
+        assert_eq!(launched["launched"], true);
+        assert_eq!(launched["executablePath"], sibling_exe);
+        assert_eq!(launched["installSource"], "bundled-runtime");
+        assert_eq!(refresh_ops.launched.borrow().as_slice(), &[sibling_exe]);
+        assert!(refresh_ops.checks.get() >= 3);
+
+        // Path validation blocks unverified executable targets.
+        assert!(is_safe_windows_audiorelay_exe(
+            r"C:\MyPowerTools\Runtimes\AudioRelay\AudioRelay.exe"
+        ));
+        assert!(is_safe_windows_audiorelay_exe(
+            r"\\?\C:\Users\demo\AppData\Local\Programs\AudioRelay\audiorelay.exe"
+        ));
+        for rejected in [
+            "",
+            r"Runtimes\AudioRelay\AudioRelay.exe",
+            r"\\server\share\AudioRelay.exe",
+            r"\\?\UNC\server\share\AudioRelay.exe",
+            r"C:\MyPowerTools\Runtimes\..\AudioRelay\AudioRelay.exe",
+            r"C:\Windows\System32\cmd.exe",
+            r"C:\Program Files\AudioRelay\unins000.exe",
+            r"C:\Program Files\AudioRelay\AudioRelay.bat",
+            r"C:\Program Files\AudioRelay\AudioRelay.exe:alt",
+        ] {
+            assert!(
+                !is_safe_windows_audiorelay_exe(rejected),
+                "expected path to be rejected: {rejected}"
+            );
+        }
     }
 }

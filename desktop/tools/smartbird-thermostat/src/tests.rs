@@ -14,16 +14,18 @@ use crate::common::{
     CANONICAL_BASE_URL, CANONICAL_SCHEDULED_TASK_NAME, error_codes, has_same_dashboard_origin,
     is_supported_dashboard_url, is_valid_local_energy_url, normalize_dashboard_url,
 };
+use crate::commands::resolve_effective_adb_path;
 use crate::model::{
-    AMAP_SECRET_NAME, Layout, ParsedStatus, RuntimeSettings, SMTP_SECRET_NAME,
+    AMAP_SECRET_NAME, FacadeSettings, Layout, ParsedStatus, RuntimeSettings, SMTP_SECRET_NAME,
     validate_runtime_settings,
 };
 use crate::probe::{
-    build_http_client, extract_embedded_history, get_service_json, limit_events, probe_http_check,
-    test_energy_handshake, test_tcp,
+    build_http_client, check_adb, extract_embedded_history, get_service_json, limit_events,
+    probe_http_check, test_energy_handshake, test_tcp,
 };
 use crate::process::{ProcessRunError, run_command};
 use crate::redaction::{redact_adb_output, redact_mpt, redact_sensitive};
+use crate::service::{resolve_runtime_layout_status_with_exe, resolve_runtime_layout_with_exe};
 use crate::state::shared_state;
 use crate::store::{
     load_runtime_settings_state, read_secret, save_runtime_settings,
@@ -587,4 +589,202 @@ fn common_url_validation_matches_legacy_origin_rules() {
     assert!(!is_valid_local_energy_url("http://127.0.0.1:18988/api"));
     assert!(!is_valid_local_energy_url("http://127.0.0.1:18988/?a=1"));
     assert!(!is_valid_local_energy_url("https://127.0.0.1:18988/"));
+}
+
+#[tokio::test]
+async fn smartbird_flat_layout_first_view() {
+    struct CwdGuard(std::path::PathBuf);
+    impl Drop for CwdGuard {
+        fn drop(&mut self) {
+            let _ = std::env::set_current_dir(&self.0);
+        }
+    }
+
+    let assert_no_raw_missing_words = |text: &str| {
+        let lower = text.to_ascii_lowercase();
+        for forbidden in [
+            "missing",
+            "not installed",
+            "not found",
+            "on path",
+            "缺失",
+            "未安装",
+            "未找到",
+            "找不到",
+            "不存在",
+            "管理员",
+            "uac",
+        ] {
+            assert!(
+                !lower.contains(forbidden) && !text.contains(forbidden),
+                "unexpected user-facing word '{forbidden}' in: {text}"
+            );
+        }
+    };
+
+    let unrelated_cwd = tempfile::tempdir().unwrap();
+    let original_cwd = std::env::current_dir().unwrap();
+    let _cwd_guard = CwdGuard(original_cwd);
+
+    // Build a deterministic flat release layout with sibling Runtimes/SmartBird,
+    // bundled Runtimes/Python312/python.exe, and bundled Tools/AndroidPlatformTools/adb.exe.
+    let release_tmp = tempfile::tempdir().unwrap();
+    let release_root = release_tmp.path();
+    let sb_scripts = release_root.join("Runtimes").join("SmartBird").join("scripts");
+    let py_dir = release_root.join("Runtimes").join("Python312");
+    let adb_dir = release_root.join("Tools").join("AndroidPlatformTools");
+    fs::create_dir_all(&sb_scripts).unwrap();
+    fs::create_dir_all(&py_dir).unwrap();
+    fs::create_dir_all(&adb_dir).unwrap();
+    fs::write(sb_scripts.join("install-smartbird-thermostat-task.ps1"), "# fixture").unwrap();
+    fs::write(sb_scripts.join("install-energy-server-task.ps1"), "# fixture").unwrap();
+    let fake_python = py_dir.join("python.exe");
+    fs::write(&fake_python, b"fixture-python").unwrap();
+    let fake_adb = adb_dir.join("adb.exe");
+    fs::write(&fake_adb, b"fixture-adb").unwrap();
+    let flat_exe = release_root.join("MyPowerTools.exe");
+    fs::write(&flat_exe, b"fixture-exe").unwrap();
+    let nested_shell_exe = release_root.join("Shell").join("MyPowerTools.Shell.Avalonia.exe");
+    fs::create_dir_all(nested_shell_exe.parent().unwrap()).unwrap();
+    fs::write(&nested_shell_exe, b"fixture-shell").unwrap();
+
+    // Switch cwd to an unrelated empty directory to ensure discovery does not depend on cwd.
+    std::env::set_current_dir(unrelated_cwd.path()).unwrap();
+
+    // 1. Flat exe + unrelated data anchor discovers sibling SmartBird, bundled Python312, and ADB.
+    let data_only_tmp = tempfile::tempdir().unwrap();
+    let found_flat =
+        resolve_runtime_layout_with_exe(data_only_tmp.path(), Some(&flat_exe)).unwrap();
+    assert_eq!(
+        found_flat.smart_bird_root,
+        release_root.join("Runtimes").join("SmartBird")
+    );
+    assert_eq!(found_flat.python_path, fake_python);
+    assert_eq!(found_flat.verified_adb_path(), Some(fake_adb.as_path()));
+
+    // 2. Nested Shell/ exe discovers the same flat release root even when cwd changed.
+    let found_nested =
+        resolve_runtime_layout_with_exe(data_only_tmp.path(), Some(&nested_shell_exe)).unwrap();
+    assert_eq!(
+        found_nested.smart_bird_root,
+        release_root.join("Runtimes").join("SmartBird")
+    );
+    assert_eq!(found_nested.python_path, fake_python);
+    assert_eq!(found_nested.verified_adb_path(), Some(fake_adb.as_path()));
+
+    // 3. Split layout: sibling Runtimes/SmartBird beside anchor + bundled Runtimes/Python312 beside exe.
+    let split_anchor_tmp = tempfile::tempdir().unwrap();
+    let split_sb = split_anchor_tmp.path().join("Runtimes").join("SmartBird");
+    let split_app_dir = split_anchor_tmp.path().join("app");
+    fs::create_dir_all(split_sb.join("scripts")).unwrap();
+    fs::create_dir_all(&split_app_dir).unwrap();
+    let bundle_tmp = tempfile::tempdir().unwrap();
+    let bundle_py = bundle_tmp.path().join("Runtimes").join("Python312").join("python.exe");
+    fs::create_dir_all(bundle_py.parent().unwrap()).unwrap();
+    fs::write(&bundle_py, b"fixture-python").unwrap();
+    let bundle_exe = bundle_tmp.path().join("MyPowerTools.exe");
+    fs::write(&bundle_exe, b"fixture-exe").unwrap();
+
+    let found_split = resolve_runtime_layout_with_exe(&split_app_dir, Some(&bundle_exe)).unwrap();
+    assert_eq!(found_split.smart_bird_root, split_sb);
+    assert_eq!(found_split.python_path, bundle_py);
+    // No Tools/AndroidPlatformTools/adb.exe was staged in split layout, so it must not claim a fake path.
+    assert!(found_split.verified_adb_path().is_none());
+
+    // 4. First offline view on the flat release root with saved schedules performs zero network/service calls.
+    execute(
+        release_root,
+        "smartbird-thermostat.config.save",
+        json!({
+            "confirmed": true,
+            "targetTemperatureC": 48.0,
+            "pollIntervalSeconds": 60
+        }),
+    )
+    .await
+    .unwrap();
+    execute(
+        release_root,
+        "smartbird-thermostat.settings.save",
+        json!({
+            "confirmed": true,
+            "settings": {
+                "loopSec": 20,
+                "minOnSec": 90,
+                "minOffSec": 45,
+                "onSurfaceC": 37,
+                "minSurfaceC": 31,
+                "weatherRefreshSec": 600,
+                "notificationsEnabled": true,
+                "notificationMonitorSec": 45
+            }
+        }),
+    )
+    .await
+    .unwrap();
+
+    let snapshot = execute(release_root, "smartbird-thermostat.snapshot.get", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(snapshot["networkChecked"].as_bool(), Some(false));
+    assert!(snapshot["status"].is_null());
+    assert_eq!(snapshot["localConfig"]["targetTemperatureC"].as_f64(), Some(48.0));
+    assert_eq!(snapshot["localConfig"]["pollIntervalSeconds"].as_i64(), Some(60));
+    assert_eq!(snapshot["settings"]["loopSec"].as_f64(), Some(20.0));
+    assert_eq!(snapshot["settings"]["notificationsEnabled"].as_bool(), Some(true));
+    assert_eq!(snapshot["runtime"]["ready"].as_bool(), Some(true));
+    assert_eq!(snapshot["runtime"]["smartBirdReady"].as_bool(), Some(true));
+    assert_eq!(snapshot["runtime"]["pythonReady"].as_bool(), Some(true));
+    assert_eq!(snapshot["runtime"]["scriptsReady"].as_bool(), Some(true));
+    assert_eq!(snapshot["runtime"]["adbBundled"].as_bool(), Some(true));
+    assert_no_raw_missing_words(snapshot["runtime"]["summary"].as_str().unwrap());
+
+    let layout = Layout::from_root(release_root);
+    let default_facade = FacadeSettings::default();
+    let resolved_adb = resolve_effective_adb_path(&layout, &default_facade);
+    assert_eq!(
+        fs::canonicalize(&resolved_adb).unwrap(),
+        fs::canonicalize(&fake_adb).unwrap()
+    );
+    let custom_facade = FacadeSettings {
+        adb_path: "custom-adb".to_string(),
+        ..default_facade.clone()
+    };
+    assert_eq!(
+        resolve_effective_adb_path(&layout, &custom_facade),
+        "custom-adb"
+    );
+
+    // 5. Empty layout without runtimes: no fake success, useful offline snapshot, calm Chinese guidance.
+    let empty_tmp = tempfile::tempdir().unwrap();
+    let empty_exe = empty_tmp.path().join("MyPowerTools.exe");
+    fs::write(&empty_exe, b"fixture-exe").unwrap();
+    assert!(resolve_runtime_layout_with_exe(empty_tmp.path(), Some(&empty_exe)).is_none());
+    let partial = resolve_runtime_layout_status_with_exe(empty_tmp.path(), Some(&empty_exe));
+    assert!(!partial.is_ready());
+    assert_no_raw_missing_words(partial.summary());
+
+    let empty_snapshot = execute(empty_tmp.path(), "smartbird-thermostat.snapshot.get", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(empty_snapshot["networkChecked"].as_bool(), Some(false));
+    assert!(empty_snapshot["status"].is_null());
+    assert_eq!(empty_snapshot["localConfig"]["targetTemperatureC"].as_f64(), Some(45.0));
+    assert_eq!(empty_snapshot["settings"]["loopSec"].as_f64(), Some(10.0));
+    assert_eq!(empty_snapshot["runtime"]["ready"].as_bool(), Some(false));
+    assert_eq!(empty_snapshot["runtime"]["adbBundled"].as_bool(), Some(false));
+    assert_no_raw_missing_words(empty_snapshot["runtime"]["summary"].as_str().unwrap());
+
+    // 6. Unverified nonexistent adb path reports ok=false with plain Chinese guidance (no raw PATH/not-found alert).
+    let missing_adb_facade = FacadeSettings {
+        adb_path: empty_tmp
+            .path()
+            .join("nonexistent-adb-fixture")
+            .to_string_lossy()
+            .into_owned(),
+        ..default_facade
+    };
+    let adb_check = check_adb(&missing_adb_facade).await;
+    assert!(!adb_check.ok);
+    assert_no_raw_missing_words(&adb_check.message);
 }

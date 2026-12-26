@@ -12,7 +12,9 @@ use crate::models::{
     OperationResult, OverlayStatus, RuntimeProcess, RuntimeSecurityState, RuntimeState,
     SecretUpdate, ServiceStatus, TaskEvent, TaskRequest,
 };
-use crate::platform::{NativeRuntimeController, RuntimeController, runtime_files_available};
+use crate::platform::{
+    NativeRuntimeController, RuntimeController, inspect_runtime_layout, runtime_files_available,
+};
 use crate::redact::{
     limit_text, normalize_screenshot, redact_path, redact_potential_image_payload, redact_sensitive,
     redact_with_known_secrets, sanitize_event_json, trim_single_line,
@@ -784,8 +786,15 @@ async fn refresh(env: &ServiceEnv) -> anyhow::Result<Value> {
 }
 
 async fn runtime_start(env: &ServiceEnv, cancel: &CancellationToken) -> OperationResult {
-    if !runtime_files_available(&env.state.paths.runtime_root) {
-        return OperationResult::err("未找到豆包 Computer Use 本地运行时。", "runtime-missing");
+    let layout = inspect_runtime_layout(&env.state.paths);
+    if !layout.runtime_installed {
+        let message = if !layout.python_path_valid && !layout.python_path_detail.is_empty() {
+            layout.python_path_detail
+        } else {
+            "本地运行环境尚未就绪，请点击“重新检查”确认随附运行组件与 Python 路径后重试。"
+                .to_string()
+        };
+        return OperationResult::err(message, "runtime-missing");
     }
 
     let _ = refresh(env).await;
@@ -1942,7 +1951,8 @@ fn controller_status(env: &ServiceEnv) -> Value {
 
 fn build_ui_snapshot(env: &ServiceEnv, _is_refreshing: bool) -> Value {
     let paths = &env.state.paths;
-    let runtime_installed = runtime_files_available(&paths.runtime_root);
+    let layout = inspect_runtime_layout(paths);
+    let runtime_installed = layout.runtime_installed;
     let secrets = read_secret_configuration(&paths.secret_file);
     let logs = read_log_files(&paths.logs_dir);
     let configuration = ConfigurationState {
@@ -1976,6 +1986,20 @@ fn build_ui_snapshot(env: &ServiceEnv, _is_refreshing: bool) -> Value {
         "moduleId": MODULE_ID,
         "revision": inner.snapshot_revision,
         "runtimeRoot": paths.runtime_root.to_string_lossy(),
+        "runtimeSource": paths.runtime_source(),
+        "runtimeProtected": layout.runtime_protected,
+        "bundledPythonHome": layout
+            .bundled_python_home
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned()),
+        "pythonExecutable": layout
+            .python_executable
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        "pythonPathValid": layout.python_path_valid,
+        "pythonPathMode": layout.python_path_mode,
+        "pythonPathDetail": layout.python_path_detail,
         "runtimeInstalled": runtime_installed,
         "secretConfigured": secrets.ark_api_key_configured,
         "services": inner.services,
@@ -2368,5 +2392,284 @@ fn value_has_content(value: Option<&Value>) -> bool {
         None | Some(Value::Null) => false,
         Some(Value::String(s)) => !s.trim().is_empty(),
         Some(_) => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::{ResolvedPaths, path_starts_with_os, strip_windows_verbatim_prefix};
+
+    struct TempDirGuard(std::path::PathBuf);
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn unique_temp_dir(label: &str) -> TempDirGuard {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "mpt-doubao-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        TempDirGuard(dir)
+    }
+
+    fn write_file(path: &Path, content: &str) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("create parent dir");
+        }
+        std::fs::write(path, content).expect("write fixture file");
+    }
+
+    fn snapshot_files(root: &Path, out: &mut Vec<std::path::PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(root) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                snapshot_files(&path, out);
+            } else {
+                out.push(path);
+            }
+        }
+        out.sort();
+    }
+
+    #[tokio::test]
+    async fn flat_release_runtime_ready_without_setup() {
+        let temp = unique_temp_dir("flat-release");
+        let other_cwd = temp.0.join("unrelated-cwd");
+        let install_dir = temp.0.join("Programs").join("MyPowerTools");
+        let data_root = temp.0.join("user-data").join("doubao-agent");
+        let doubao_dir = install_dir.join("Runtimes").join("Doubao");
+        let python_dir = install_dir.join("Runtimes").join("Python312");
+        std::fs::create_dir_all(&other_cwd).unwrap();
+        std::fs::create_dir_all(&data_root).unwrap();
+        assert!(!path_starts_with_os(&other_cwd, &install_dir));
+        assert!(!path_starts_with_os(&data_root, &install_dir));
+
+        write_file(&install_dir.join("mpt-core.exe"), "stub-exe");
+        let (venv_python, venv_mcp, site_packages, bundled_python) = if cfg!(windows) {
+            (
+                doubao_dir.join(".venv").join("Scripts").join("python.exe"),
+                doubao_dir.join(".venv").join("Scripts").join("mcp-server.exe"),
+                doubao_dir.join(".venv").join("Lib").join("site-packages"),
+                python_dir.join("python.exe"),
+            )
+        } else {
+            (
+                doubao_dir.join(".venv").join("bin").join("python"),
+                doubao_dir.join(".venv").join("bin").join("mcp-server"),
+                doubao_dir
+                    .join(".venv")
+                    .join("lib")
+                    .join("python3.12")
+                    .join("site-packages"),
+                python_dir.join("bin").join("python3"),
+            )
+        };
+        let stale_pyvenv = if cfg!(windows) {
+            "home = C:\\nonexistent-build-host\\Python312\ninclude-system-site-packages = false\n"
+        } else {
+            "home = /nonexistent-build-host/Python312\ninclude-system-site-packages = false\n"
+        };
+        let pyvenv_cfg = doubao_dir.join(".venv").join("pyvenv.cfg");
+        write_file(&pyvenv_cfg, stale_pyvenv);
+        write_file(&venv_python, "stub-venv-python");
+        write_file(&venv_mcp, "stub-mcp");
+        std::fs::create_dir_all(&site_packages).unwrap();
+        write_file(&bundled_python, "stub-bundled-python");
+        write_file(&doubao_dir.join("tool_server").join("main.py"), "# tool");
+        write_file(&doubao_dir.join("tool_server").join("config.toml"), "port = 38102\n");
+        write_file(
+            &doubao_dir
+                .join("mcp_server")
+                .join("src")
+                .join("mcp_server")
+                .join("main.py"),
+            "# mcp",
+        );
+        write_file(
+            &doubao_dir
+                .join("planner")
+                .join("src")
+                .join("planner")
+                .join("app.py"),
+            "# planner",
+        );
+        write_file(&doubao_dir.join("planner").join("config.toml"), "# planner");
+
+        let mut install_files_before = Vec::new();
+        let mut data_files_before = Vec::new();
+        snapshot_files(&install_dir, &mut install_files_before);
+        snapshot_files(&data_root, &mut data_files_before);
+
+        // Simulate flat release layout with exe beside Runtimes/Doubao & Runtimes/Python312
+        // and no DOUBAO_COMPUTER_USE_ROOT override regardless of cwd.
+        let paths = ResolvedPaths::from_root_with_exe_dir_and_env(
+            &data_root,
+            Some(&install_dir),
+            None,
+        );
+        assert_eq!(paths.runtime_root, doubao_dir);
+        assert_eq!(paths.runtime_source(), "bundled");
+        assert!(path_starts_with_os(&paths.secret_file, &data_root));
+        assert!(!path_starts_with_os(&paths.secret_file, &install_dir));
+
+        let custom_root_state = Arc::new(crate::state::RootState {
+            paths: paths.clone(),
+            runtime_gate: tokio::sync::Mutex::new(()),
+            wake: tokio::sync::Notify::new(),
+            inner: std::sync::Mutex::new(crate::state::RootInner {
+                session: crate::models::SessionState::default(),
+                module_settings: crate::models::ModuleSettings::default(),
+                module_settings_revision: 1,
+                snapshot_revision: 0,
+                services: Vec::new(),
+                models: Vec::new(),
+                overlay: crate::models::OverlayStatus::default(),
+                security: RuntimeSecurityState::unverified("尚未读取本机服务端口状态。"),
+                checked_at: None,
+                trace: Vec::new(),
+                screenshot_count: 0,
+                action_count: 0,
+                grounding_count: 0,
+                task_duration_secs: 0,
+                task_running: false,
+                active_task_id: None,
+                next_task_id: 1,
+                last_task_status: "Ready".to_string(),
+                task_cancel: None,
+                run_report: crate::models::RunReport::default(),
+                last_operation_diagnostic: String::new(),
+                notification_event_seq: 0,
+                last_notification_event: None,
+                controller_snapshot: None,
+                controller_last_error: None,
+                controller_running: false,
+                controller_endpoint: None,
+                restart_attempts: 0,
+                last_restart_attempt: None,
+                last_heartbeat_at: None,
+                probe_interval: Duration::from_millis(crate::constants::DEFAULT_PROBE_INTERVAL_MS),
+            }),
+        });
+        let env = ServiceEnv {
+            state: custom_root_state,
+            http: create_loopback_client(Duration::from_secs(1)).unwrap(),
+            endpoints: Endpoints::default(),
+            controller: NativeRuntimeController::shared(),
+        };
+
+        let snap = execute_with_env(&env, "doubao-agent.snapshot.local", json!({}))
+            .await
+            .expect("local snapshot succeeds");
+
+        let expected_python_home =
+            strip_windows_verbatim_prefix(&std::fs::canonicalize(&python_dir).unwrap());
+        let expected_python_exe =
+            strip_windows_verbatim_prefix(&std::fs::canonicalize(&bundled_python).unwrap());
+
+        assert_eq!(snap["runtimeInstalled"], true);
+        assert_eq!(snap["runtimeSource"], "bundled");
+        assert_eq!(snap["runtimeProtected"], true);
+        assert_eq!(snap["runtimeRoot"], doubao_dir.to_string_lossy().as_ref());
+        assert_eq!(snap["pythonPathValid"], true);
+        assert_eq!(snap["pythonPathMode"], "bundled-python");
+        assert_eq!(
+            snap["bundledPythonHome"],
+            expected_python_home.to_string_lossy().as_ref()
+        );
+        assert_eq!(
+            snap["pythonExecutable"],
+            expected_python_exe.to_string_lossy().as_ref()
+        );
+        assert_eq!(snap["allServicesOnline"], false);
+        assert_eq!(snap["taskRunning"], false);
+        assert_eq!(snap["session"]["autoStartEnabled"], false);
+        assert!(!snap["session"]["plannerApiBaseUrl"].as_str().unwrap_or("").is_empty());
+        assert!(
+            snap["configuration"]["settingsFilePath"]
+                .as_str()
+                .is_some_and(|p| path_starts_with_os(Path::new(p), &data_root))
+        );
+
+        // Ensure zero writes to protected/install folders and zero writes during local snapshot.
+        let mut install_files_after = Vec::new();
+        let mut data_files_after = Vec::new();
+        snapshot_files(&install_dir, &mut install_files_after);
+        snapshot_files(&data_root, &mut data_files_after);
+        assert_eq!(install_files_before, install_files_after);
+        assert_eq!(data_files_before, data_files_after);
+        assert_eq!(std::fs::read_to_string(&pyvenv_cfg).unwrap(), stale_pyvenv);
+
+        // Process specs must launch validated bundled Python with safe read-only env flags.
+        let specs = crate::platform::build_process_specifications(&paths);
+        assert_eq!(specs.len(), 3);
+        for spec in &specs {
+            assert_eq!(spec.executable_path, expected_python_exe);
+            assert_eq!(
+                spec.environment.get("PYTHONHOME").map(String::as_str),
+                Some(expected_python_home.to_string_lossy().as_ref())
+            );
+            assert_eq!(
+                spec.environment.get("PYTHONDONTWRITEBYTECODE").map(String::as_str),
+                Some("1")
+            );
+            assert_eq!(
+                spec.environment.get("PYTHONNOUSERSITE").map(String::as_str),
+                Some("1")
+            );
+            assert!(
+                spec.environment
+                    .get("PYTHONPATH")
+                    .is_some_and(|p| p.contains(&site_packages.to_string_lossy().into_owned()))
+            );
+            assert!(spec.removed_env_names.iter().any(|n| n == "PYTHONHOME"));
+            assert!(spec.removed_env_names.iter().any(|n| n == "PYTHONPATH"));
+        }
+
+        // Invalid relative / NUL pyvenv.cfg paths without valid bundled Python must fail closed.
+        let bad_dir = temp.0.join("bad-runtime");
+        let bad_venv_py = if cfg!(windows) {
+            bad_dir.join(".venv").join("Scripts").join("python.exe")
+        } else {
+            bad_dir.join(".venv").join("bin").join("python")
+        };
+        write_file(&bad_venv_py, "stub");
+        write_file(&bad_dir.join(".venv").join("pyvenv.cfg"), "home = ..\\..\\evil\n");
+        write_file(&bad_dir.join("tool_server").join("main.py"), "# tool");
+        write_file(&bad_dir.join("tool_server").join("config.toml"), "port = 38102\n");
+        write_file(
+            &bad_dir
+                .join("mcp_server")
+                .join("src")
+                .join("mcp_server")
+                .join("main.py"),
+            "# mcp",
+        );
+        write_file(
+            &bad_dir.join("planner").join("src").join("planner").join("app.py"),
+            "# planner",
+        );
+        write_file(&bad_dir.join("planner").join("config.toml"), "# planner");
+        assert!(crate::platform::resolve_python_launch_with_exe_dir(&bad_dir, None).is_err());
+        assert!(!crate::platform::runtime_files_available_with_exe_dir(&bad_dir, None));
+        let bad_paths = ResolvedPaths::from_root_with_exe_dir_and_env(
+            &data_root,
+            None,
+            Some(bad_dir.clone()),
+        );
+        let bad_layout = inspect_runtime_layout(&bad_paths);
+        assert!(!bad_layout.python_path_valid);
+        assert!(!bad_layout.runtime_installed);
     }
 }

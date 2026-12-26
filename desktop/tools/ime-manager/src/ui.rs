@@ -114,80 +114,87 @@ struct BackupInfo {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct TaskInfo {
-    task_name: String,
     installed: bool,
-    protected_host_path: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ActionGate {
     enabled: bool,
-    reason_code: Option<String>,
-    reason: Option<String>,
-}
-
-impl ActionGate {
-    fn tooltip_or<'a>(&'a self, fallback: &'a str) -> &'a str {
-        if self.enabled {
-            fallback
-        } else {
-            self.reason.as_deref().unwrap_or(fallback)
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct RemapActionUiState {
     state: String,
     installed: bool,
-    migration_required: bool,
-    state_present: bool,
-    remap_available: bool,
-    broker_available: bool,
-    legacy_remap_detected: bool,
-    legacy_broker_detected: bool,
-    remap_executable: Option<String>,
-    broker_executable: Option<String>,
-    protected_host_path: Option<String>,
-    install_action: ActionGate,
-    migrate_action: ActionGate,
-    uninstall_action: ActionGate,
+    // Runtime install/migrate/uninstall actions request UAC and are intentionally
+    // disabled in daily UI; the Win+Space helper is maintained by app install/update.
     toggle_action: ActionGate,
     verify_action: ActionGate,
-    summary: String,
 }
 
 impl RemapActionUiState {
+    fn is_ready(&self) -> bool {
+        self.installed && self.state == "installed-rust"
+    }
+
     fn state_badge_label(&self) -> &'static str {
         match self.state.as_str() {
-            "installed-rust" => "Rust 宿主已验证",
-            "migration-required" => "需要迁移到 Rust",
-            "stale-state" if self.state_present => "任务状态过期",
-            "stale-state" => "受保护宿主缺失",
-            "not-installed" => "受保护任务未注册",
-            "remap-missing" => "缺少 mpt-remap.exe",
-            "legacy-remap-only" => "仅旧版 .NET 宿主",
-            "broker-missing" => "缺少 mpt-broker.exe",
-            "legacy-broker-only" => "仅旧版 .NET Broker",
-            "untrusted-host" => "宿主校验失败",
+            "installed-rust" if self.installed => "已就绪",
+            "installed-rust" | "migration-required" | "stale-state" => "随更新刷新",
+            "not-installed"
+            | "remap-missing"
+            | "legacy-remap-only"
+            | "broker-missing"
+            | "legacy-broker-only" => "随更新维护",
+            "untrusted-host" => "待修复校验",
             _ => "仅支持 Windows",
         }
     }
 
-    fn is_healthy_rust(&self) -> bool {
-        self.state == "installed-rust"
+    fn maintenance_status_text(&self, win_space_on: bool) -> &'static str {
+        match self.state.as_str() {
+            "installed-rust" if self.installed && win_space_on => {
+                "Win+Space 辅助按键已就绪，可随时切换并点击「应用」。"
+            }
+            "installed-rust" if self.installed => {
+                "Win+Space 辅助按键已就绪，开启后点击「应用」生效。"
+            }
+            "untrusted-host" => {
+                "Win+Space 辅助按键未通过本地校验，已暂停启用；程序修复或更新时会自动恢复。上方输入法与快捷键可正常使用。"
+            }
+            "installed-rust" | "migration-required" | "stale-state" if win_space_on => {
+                "已勾选 Win+Space 偏好；辅助按键会在程序更新时自动刷新，当前暂未生效。上方输入法与快捷键可直接使用。"
+            }
+            "installed-rust" | "migration-required" | "stale-state" => {
+                "Win+Space 辅助按键会在程序更新时自动刷新，日常无需手动操作。上方输入法与快捷键可直接使用。"
+            }
+            "not-installed"
+            | "remap-missing"
+            | "legacy-remap-only"
+            | "broker-missing"
+            | "legacy-broker-only"
+                if win_space_on =>
+            {
+                "已勾选 Win+Space 偏好；辅助按键由程序统一维护并随更新自动配置，当前暂未生效。上方输入法与快捷键可直接使用。"
+            }
+            "not-installed"
+            | "remap-missing"
+            | "legacy-remap-only"
+            | "broker-missing"
+            | "legacy-broker-only" => {
+                "Win+Space 辅助按键由程序统一维护并随更新自动配置，日常无需手动操作。上方输入法与快捷键可直接使用。"
+            }
+            _ => "当前系统不支持 Windows Win+Space 辅助按键。",
+        }
     }
 
     fn needs_attention(&self) -> bool {
-        !self.is_healthy_rust() && self.state != "not-installed"
+        self.state == "untrusted-host"
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum PendingConfirm {
-    Install,
-    Migrate,
-    Uninstall,
     Rollback {
         relative_path: String,
         created_at: String,
@@ -408,7 +415,7 @@ impl Page {
                         .children(|ui| {
                             ui.empty("尚未读取输入法配置")
                                 .icon(IconName::Info)
-                                .description("仅读取当前 Windows 用户的输入法、默认项、切换快捷键和 Win+Space 映射状态。")
+                                .description("点击「读取列表」查看当前 Windows 用户的输入法、默认项和切换快捷键。")
                                 .children(|ui| {
                                     if ui
                                         .button("读取列表")
@@ -435,7 +442,7 @@ impl Page {
                         .children(|ui| {
                             ui.empty("输入法管理器仅支持 Windows")
                                 .icon(IconName::Warning)
-                                .description("Windows 的输入法列表、默认项、切换顺序和受保护 Win+Space 映射均按当前用户存储，其他平台没有对应接口。");
+                                .description("Windows 的输入法列表、默认项和切换顺序按当前用户保存，当前系统没有对应设置。");
                         });
                     return;
                 }
@@ -465,7 +472,7 @@ impl Page {
 
                                 if self.managed_rows.is_empty() {
                                     ui.column().w_fill().py(20).items_center().children(|ui| {
-                                        ui.text("列表为空，请点击右侧「添加」加入已安装的输入法。")
+                                        ui.text("列表为空，请点击右侧「添加」加入可用输入法。")
                                             .text_sm()
                                             .muted();
                                     });
@@ -651,7 +658,7 @@ impl Page {
                         .disabled(!can_interact)
                         .children(|ui| {
                             ui.row().w_fill().items_center().children(|ui| {
-                                ui.text("添加已安装的输入法").font_semibold();
+                                ui.text("添加可用输入法").font_semibold();
                                 ui.spacer();
                                 if ui
                                     .checkbox(
@@ -723,7 +730,7 @@ impl Page {
                                 && self
                                     .remap_actions
                                     .as_ref()
-                                    .is_some_and(|r| !r.toggle_action.enabled);
+                                    .is_some_and(|r| !r.toggle_action.enabled || !r.is_ready());
                             ui.row()
                                 .gap(6)
                                 .items_center()
@@ -737,16 +744,9 @@ impl Page {
                         });
 
                         if let Some(remap) = self.remap_actions.clone() {
-                            if remap.migration_required
-                                || (remap.legacy_remap_detected && !remap.remap_available)
-                                || (remap.legacy_broker_detected && !remap.broker_available)
-                            {
-                                ui.alert(&remap.summary)
-                                    .warning()
-                                    .title(remap.state_badge_label());
-                            }
+                            ui.separator();
                             ui.row().w_fill().gap(8).items_center().children(|ui| {
-                                if remap.is_healthy_rust() {
+                                if remap.is_ready() {
                                     ui.badge(remap.state_badge_label())
                                         .success()
                                         .icon(IconName::Check);
@@ -757,189 +757,70 @@ impl Page {
                                 } else {
                                     ui.badge(remap.state_badge_label()).icon(IconName::Info);
                                 }
-                                ui.text(&remap.summary)
+                                ui.column().w_fill().children(|ui| {
+                                    ui.text(remap.maintenance_status_text(
+                                        self.win_space_maps_to_shift,
+                                    ))
                                     .text_sm()
                                     .muted()
-                                    .truncate();
-                            });
-
-                            ui.flow().gap(8).items_center().children(|ui| {
-                                ui.text(format!(
-                                    "mpt-remap.exe：{}",
-                                    remap.remap_executable.as_deref().unwrap_or("未检测到")
-                                ))
-                                .text_sm()
-                                .mono()
-                                .muted()
-                                .truncate();
-                                ui.text(format!(
-                                    "mpt-broker.exe：{}",
-                                    remap.broker_executable.as_deref().unwrap_or("未检测到")
-                                ))
-                                .text_sm()
-                                .mono()
-                                .muted()
-                                .truncate();
-                                if let Some(protected) = remap.protected_host_path.as_deref() {
-                                    ui.text(format!("受保护路径：{protected}"))
-                                        .text_sm()
-                                        .mono()
-                                        .muted()
-                                        .truncate();
-                                }
-                            });
-
-                            ui.flow().gap(8).items_center().children(|ui| {
+                                    .w_fill();
+                                });
                                 if ui
-                                    .button("验证状态")
+                                    .button("检查状态")
                                     .icon(IconName::Refresh)
                                     .outline()
                                     .small()
                                     .disabled(!remap.verify_action.enabled)
-                                    .tooltip(
-                                        remap.verify_action.tooltip_or("只读校验任务与 Rust 宿主"),
-                                    )
+                                    .tooltip(if remap.verify_action.enabled {
+                                        "重新检查 Win+Space 辅助按键状态（只读）"
+                                    } else {
+                                        "当前系统暂不支持检查"
+                                    })
                                     .clicked()
                                 {
                                     self.pending_confirm = None;
                                     emit = Some(("ime-manager.remap.status".to_owned(), json!({})));
                                 }
-                                if ui
-                                    .button("注册任务")
-                                    .outline()
-                                    .small()
-                                    .disabled(!remap.install_action.enabled)
-                                    .tooltip(remap.install_action.tooltip_or(
-                                        "通过 mpt-broker.exe 请求 UAC 注册 Rust mpt-remap.exe 任务",
-                                    ))
-                                    .clicked()
-                                {
-                                    self.pending_confirm = Some(PendingConfirm::Install);
-                                }
-                                if ui
-                                    .button("迁移到 Rust")
-                                    .primary()
-                                    .small()
-                                    .disabled(!remap.migrate_action.enabled)
-                                    .tooltip(remap.migrate_action.tooltip_or(
-                                        "通过 mpt-broker.exe 将旧版/不一致任务迁移到 Rust mpt-remap.exe",
-                                    ))
-                                    .clicked()
-                                {
-                                    self.pending_confirm = Some(PendingConfirm::Migrate);
-                                }
-                                if ui
-                                    .button("卸载任务")
-                                    .outline()
-                                    .small()
-                                    .disabled(!remap.uninstall_action.enabled)
-                                    .tooltip(remap.uninstall_action.tooltip_or(
-                                        "通过 mpt-broker.exe 请求 UAC 移除受保护任务",
-                                    ))
-                                    .clicked()
-                                {
-                                    self.pending_confirm = Some(PendingConfirm::Uninstall);
-                                }
                             });
-
-                            let disabled_note: Option<&ActionGate> = if (remap.migration_required
-                                || remap.state == "stale-state")
-                                && !remap.migrate_action.enabled
-                            {
-                                Some(&remap.migrate_action)
-                            } else if !remap.installed && !remap.install_action.enabled {
-                                Some(&remap.install_action)
-                            } else if !remap.toggle_action.enabled
-                                && !self.win_space_maps_to_shift
-                            {
-                                Some(&remap.toggle_action)
-                            } else {
-                                None
-                            };
-                            if let Some(gate) = disabled_note
-                                && let Some(reason) = gate.reason.as_deref()
-                            {
-                                let label = match gate.reason_code.as_deref() {
-                                    Some(code) => format!("操作已禁用（{code}）：{reason}"),
-                                    None => format!("操作已禁用：{reason}"),
-                                };
-                                ui.text(label).text_sm().muted();
-                            }
                         } else if let Some(task) = &self.task_info {
-                            ui.row().gap(8).items_center().children(|ui| {
+                            ui.separator();
+                            ui.row().w_fill().gap(8).items_center().children(|ui| {
                                 if task.installed {
-                                    ui.badge("受保护任务已注册")
-                                        .success()
-                                        .icon(IconName::Check);
+                                    ui.badge("已就绪").success().icon(IconName::Check);
+                                    ui.column().w_fill().children(|ui| {
+                                        ui.text(if self.win_space_maps_to_shift {
+                                            "Win+Space 辅助按键已就绪，可随时切换并点击「应用」。"
+                                        } else {
+                                            "Win+Space 辅助按键已就绪，开启后点击「应用」生效。"
+                                        })
+                                        .text_sm()
+                                        .muted()
+                                        .w_fill();
+                                    });
                                 } else {
-                                    ui.badge("受保护任务未注册")
-                                        .warning()
-                                        .icon(IconName::Warning);
+                                    ui.badge("随更新维护").icon(IconName::Info);
+                                    ui.column().w_fill().children(|ui| {
+                                        ui.text(if self.win_space_maps_to_shift {
+                                            "已勾选 Win+Space 偏好；辅助按键会在程序更新时自动配置，当前暂未生效。上方输入法与快捷键可直接使用。"
+                                        } else {
+                                            "Win+Space 辅助按键会在程序更新时自动配置，日常无需手动操作。上方输入法与快捷键可直接使用。"
+                                        })
+                                        .text_sm()
+                                        .muted()
+                                        .w_fill();
+                                    });
                                 }
-                                let detail = task
-                                    .protected_host_path
-                                    .as_deref()
-                                    .unwrap_or(task.task_name.as_str());
-                                ui.text(format!("{} · {detail}", task.task_name))
-                                    .text_sm()
-                                    .muted()
-                                    .truncate();
                             });
                         }
 
-                        if let Some(pending) = self.pending_confirm.clone() {
-                            let (title, prompt, btn_label, cmd_opt) = match &pending {
-                                PendingConfirm::Install => (
-                                    "确认注册受保护任务",
-                                    "将通过 Rust mpt-broker.exe 发起 UAC 授权，把已验证的 mpt-remap.exe 注册为当前用户的受保护登录任务。".to_owned(),
-                                    "确认注册",
-                                    Some((
-                                        "ime-manager.remap.install".to_owned(),
-                                        json!({
-                                            "confirmed": true,
-                                            "expectedState": self.remap_actions.as_ref().map(|r| r.state.clone()),
-                                            "reason": "用户确认注册 Rust mpt-remap.exe 任务"
-                                        }),
-                                    )),
-                                ),
-                                PendingConfirm::Migrate => (
-                                    "确认迁移到 Rust mpt-remap.exe",
-                                    "将先备份当前任务元数据，再通过 Rust mpt-broker.exe 发起 UAC 授权迁移；失败时自动恢复原元数据。".to_owned(),
-                                    "确认迁移",
-                                    Some((
-                                        "ime-manager.remap.migrate".to_owned(),
-                                        json!({
-                                            "confirmed": true,
-                                            "expectedState": self.remap_actions.as_ref().map(|r| r.state.clone()),
-                                            "reason": "用户确认迁移到 Rust mpt-remap.exe"
-                                        }),
-                                    )),
-                                ),
-                                PendingConfirm::Uninstall => (
-                                    "确认卸载受保护任务",
-                                    "将通过 Rust mpt-broker.exe 发起 UAC 授权移除受保护任务及宿主文件。".to_owned(),
-                                    "确认卸载",
-                                    Some((
-                                        "ime-manager.remap.uninstall".to_owned(),
-                                        json!({
-                                            "confirmed": true,
-                                            "expectedState": self.remap_actions.as_ref().map(|r| r.state.clone()),
-                                            "reason": "用户确认卸载 Win+Space 受保护任务"
-                                        }),
-                                    )),
-                                ),
-                                PendingConfirm::Rollback {
-                                    relative_path,
-                                    created_at,
-                                } => (
-                                    "确认回滚输入法备份",
-                                    format!("将恢复备份（{created_at}）中的输入法列表、默认项、快捷键及 Win+Space 开关，并在写入前再次备份当前状态。"),
-                                    "确认回滚",
-                                    self.build_rollback_args(relative_path).map(|args| {
-                                        ("ime-manager.rollback".to_owned(), args)
-                                    }),
-                                ),
-                            };
+                        if let Some(PendingConfirm::Rollback {
+                            relative_path,
+                            created_at,
+                        }) = self.pending_confirm.clone()
+                        {
+                            let cmd_opt = self
+                                .build_rollback_args(&relative_path)
+                                .map(|args| ("ime-manager.rollback".to_owned(), args));
                             ui.column()
                                 .w_fill()
                                 .p(10)
@@ -948,11 +829,15 @@ impl Page {
                                 .border(1, t.accent)
                                 .rounded_md()
                                 .children(|ui| {
-                                    ui.text(title).font_semibold();
-                                    ui.text(prompt).text_sm().muted();
+                                    ui.text("确认回滚输入法备份").font_semibold();
+                                    ui.text(format!(
+                                        "将恢复备份（{created_at}）中的输入法列表、默认项、快捷键及 Win+Space 开关，并在写入前再次备份当前状态。"
+                                    ))
+                                    .text_sm()
+                                    .muted();
                                     ui.row().gap(8).items_center().children(|ui| {
                                         if ui
-                                            .button(btn_label)
+                                            .button("确认回滚")
                                             .primary()
                                             .small()
                                             .disabled(cmd_opt.is_none())
@@ -1126,6 +1011,10 @@ impl Page {
             .and_then(Value::as_array)
             .map(|arr| {
                 arr.iter()
+                    .filter(|c| {
+                        c.get("kind").and_then(Value::as_str)
+                            != Some("win-space-task-not-installed")
+                    })
                     .filter_map(|c| {
                         Some(ConflictBanner {
                             severity: c
@@ -1141,13 +1030,8 @@ impl Page {
             .unwrap_or_default();
 
         self.task_info = envelope.get("winSpaceTask").and_then(|t| {
-            Some(TaskInfo {
-                task_name: t.get("taskName")?.as_str()?.to_owned(),
+            t.as_object().map(|_| TaskInfo {
                 installed: t.get("installed").and_then(Value::as_bool).unwrap_or(false),
-                protected_host_path: t
-                    .get("protectedHostPath")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned),
             })
         });
 
@@ -1198,39 +1082,21 @@ impl Page {
         }
     }
 
-    fn ingest_remap_only(&mut self, envelope: &Value, remap_val: &Value, command: Option<&str>) {
+    fn ingest_remap_only(&mut self, envelope: &Value, remap_val: &Value, _command: Option<&str>) {
         self.awaiting_response = false;
         self.saw_busy = false;
         self.last_remap_value = Some(remap_val.clone());
 
         if let Some(task) = envelope.get("winSpaceTask").and_then(|t| {
-            Some(TaskInfo {
-                task_name: t.get("taskName")?.as_str()?.to_owned(),
+            t.as_object().map(|_| TaskInfo {
                 installed: t.get("installed").and_then(Value::as_bool).unwrap_or(false),
-                protected_host_path: t
-                    .get("protectedHostPath")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned),
             })
         }) {
             self.task_info = Some(task);
         }
 
         if let Some(parsed) = parse_remap_action_status(remap_val) {
-            let summary = parsed.summary.clone();
             self.remap_actions = Some(parsed);
-            match command {
-                Some("ime-manager.remap.install") => {
-                    self.last_apply_notice = Some(format!("已注册受保护任务：{summary}"));
-                }
-                Some("ime-manager.remap.migrate") => {
-                    self.last_apply_notice = Some(format!("已迁移受保护任务：{summary}"));
-                }
-                Some("ime-manager.remap.uninstall") => {
-                    self.last_apply_notice = Some(format!("已卸载受保护任务：{summary}"));
-                }
-                _ => {}
-            }
             self.pending_confirm = None;
         }
     }
@@ -1377,17 +1243,6 @@ impl Page {
                 "语言切换和布局切换均绑定为「{}」，可能导致切换冲突。",
                 self.language_hotkey.label()
             );
-            if !out.iter().any(|c| c.message == msg) {
-                out.push(ConflictBanner {
-                    severity: "warning".to_owned(),
-                    message: msg,
-                });
-            }
-        }
-        if self.win_space_maps_to_shift
-            && self.task_info.as_ref().is_some_and(|t| !t.installed)
-        {
-            let msg = "已开启 Win+Space 映射为 Shift，但尚未检测到受保护重映射任务注册。".to_owned();
             if !out.iter().any(|c| c.message == msg) {
                 out.push(ConflictBanner {
                     severity: "warning".to_owned(),
@@ -1650,77 +1505,456 @@ fn parse_backup_info(value: &Value) -> Option<BackupInfo> {
 
 fn parse_action_gate(value: Option<&Value>) -> ActionGate {
     let Some(obj) = value.and_then(Value::as_object) else {
-        return ActionGate {
-            enabled: false,
-            reason_code: Some("missing".to_owned()),
-            reason: Some("状态不可用".to_owned()),
-        };
+        return ActionGate { enabled: false };
     };
     ActionGate {
         enabled: obj.get("enabled").and_then(Value::as_bool).unwrap_or(false),
-        reason_code: obj
-            .get("reasonCode")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned),
-        reason: obj
-            .get("reason")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned),
     }
 }
 
 fn parse_remap_action_status(value: &Value) -> Option<RemapActionUiState> {
     let obj = value.as_object()?;
     let state = obj.get("state")?.as_str()?.to_owned();
-    let summary = obj
-        .get("summary")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
     Some(RemapActionUiState {
         state,
         installed: obj.get("installed").and_then(Value::as_bool).unwrap_or(false),
-        migration_required: obj
-            .get("migrationRequired")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
-        state_present: obj
-            .get("statePresent")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
-        remap_available: obj
-            .get("remapAvailable")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
-        broker_available: obj
-            .get("brokerAvailable")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
-        legacy_remap_detected: obj
-            .get("legacyRemapDetected")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
-        legacy_broker_detected: obj
-            .get("legacyBrokerDetected")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
-        remap_executable: obj
-            .get("remapExecutable")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned),
-        broker_executable: obj
-            .get("brokerExecutable")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned),
-        protected_host_path: obj
-            .get("protectedHostPath")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned),
-        install_action: parse_action_gate(obj.get("installAction")),
-        migrate_action: parse_action_gate(obj.get("migrateAction")),
-        uninstall_action: parse_action_gate(obj.get("uninstallAction")),
         toggle_action: parse_action_gate(obj.get("toggleAction")),
         verify_action: parse_action_gate(obj.get("verifyAction")),
-        summary,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cpui::accesskit::{Action, ActionRequest, Role, TreeId};
+    use cpui::{Context, Offscreen, Theme};
+
+    const EN_US: &str = "0409:00000409";
+    const MS_PINYIN: &str =
+        "0804:{A028AE76-01B1-46C2-99C4-ACD9858AE02F}{B5FE1F02-D5F2-4445-9C03-C568F23C99A1}";
+
+    const FORBIDDEN_TERMS: &[&str] = &[
+        "安装",
+        "未安装",
+        "缺少",
+        "缺失",
+        "未检测到",
+        "未注册",
+        "注册任务",
+        "迁移",
+        "卸载",
+        "uac",
+        "管理员",
+        "提权",
+        "授权",
+        "审批",
+        "批准",
+        "受保护",
+        "宿主",
+        "mpt-broker",
+        "mpt-remap",
+        "mypowertools.inputremaphost",
+        "mypowertools.elevatedbroker",
+        ".net",
+        "broker",
+        "操作已禁用",
+    ];
+
+    struct Harness {
+        page: Page,
+        snapshot: Value,
+        emitted: Option<(String, Value)>,
+    }
+
+    impl cpui::App for Harness {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            // CPUI runs another build pass after an accessibility click; keep the emitted command.
+            if let Some(cmd) = self.page.show(ui, &self.snapshot) {
+                self.emitted = Some(cmd);
+            }
+        }
+    }
+
+    fn base_snapshot(
+        win_space_on: bool,
+        task_installed: bool,
+        remap_actions: Option<Value>,
+    ) -> Value {
+        let mut envelope = json!({
+            "snapshot": {
+                "platform": "windows",
+                "enabled": [
+                    {
+                        "tipString": MS_PINYIN,
+                        "languageName": "中文(简体)",
+                        "displayName": "微软拼音",
+                        "kind": "text-service",
+                        "kindLabel": "输入法"
+                    },
+                    {
+                        "tipString": EN_US,
+                        "languageName": "英语(美国)",
+                        "displayName": "美式键盘",
+                        "kind": "keyboard-layout",
+                        "kindLabel": "键盘布局"
+                    }
+                ],
+                "available": [],
+                "defaultTipString": MS_PINYIN,
+                "hotkeys": {
+                    "languageHotkey": "ctrl-shift",
+                    "layoutHotkey": "ctrl-shift"
+                },
+                "winSpaceMapsToShift": win_space_on
+            },
+            "conflicts": [
+                {
+                    "kind": "hotkey-duplicate",
+                    "severity": "warning",
+                    "message": "语言切换和布局切换均绑定为「Ctrl + Shift」，可能导致切换冲突。"
+                },
+                {
+                    "kind": "win-space-task-not-installed",
+                    "severity": "warning",
+                    "message": "已开启 Win+Space 映射为 Shift，但尚未检测到受保护重映射任务注册。"
+                }
+            ],
+            "winSpaceTask": {
+                "taskName": "\\MyPowerTools WinSpace Shift",
+                "installed": task_installed,
+                "protectedHostPath": "C:\\Program Files\\MyPowerTools\\InputRemap\\MyPowerTools.InputRemapHost.exe"
+            }
+        });
+        if let Some(remap) = remap_actions {
+            envelope["remapActions"] = remap;
+        }
+        envelope
+    }
+
+    fn remap_payload(state: &str, installed: bool, toggle_enabled: bool) -> Value {
+        json!({
+            "state": state,
+            "installed": installed,
+            "migrationRequired": state == "migration-required",
+            "statePresent": installed || state == "stale-state",
+            "remapAvailable": installed,
+            "brokerAvailable": installed,
+            "legacyRemapDetected": state == "legacy-remap-only" || state == "migration-required",
+            "legacyBrokerDetected": state == "legacy-broker-only",
+            "remapExecutable": if installed { Value::String("C:\\Apps\\mpt-remap.exe".to_owned()) } else { Value::Null },
+            "brokerExecutable": if installed { Value::String("C:\\Apps\\mpt-broker.exe".to_owned()) } else { Value::Null },
+            "protectedHostPath": "C:\\Program Files\\MyPowerTools\\InputRemap\\MyPowerTools.InputRemapHost.exe",
+            "installAction": { "enabled": true, "reasonCode": "install-needed", "reason": "请通过 mpt-broker.exe 请求 UAC 注册任务" },
+            "migrateAction": { "enabled": true, "reasonCode": "migration-required", "reason": "需要迁移旧版 .NET 宿主 MyPowerTools.InputRemapHost.exe" },
+            "uninstallAction": { "enabled": true, "reasonCode": "ready", "reason": "通过 mpt-broker.exe 请求 UAC 卸载任务" },
+            "toggleAction": { "enabled": toggle_enabled, "reasonCode": "task-not-installed", "reason": "启用前请通过 mpt-broker.exe 注册受保护任务。" },
+            "verifyAction": { "enabled": true },
+            "summary": "缺少 mpt-remap.exe 与 mpt-broker.exe，仅检测到旧版 .NET Broker (MyPowerTools.ElevatedBroker.exe)，请管理员授权 UAC 安装或迁移。"
+        })
+    }
+
+    fn collect_node_texts(tree: &cpui::accesskit::TreeUpdate) -> Vec<String> {
+        let mut texts = Vec::new();
+        for (_, node) in &tree.nodes {
+            if let Some(label) = node.label() {
+                texts.push(label.to_owned());
+            }
+            if let Some(value) = node.value() {
+                texts.push(value.to_owned());
+            }
+            if let Some(desc) = node.description() {
+                texts.push(desc.to_owned());
+            }
+        }
+        texts
+    }
+
+    fn assert_no_forbidden_terms(texts: &[String], context: &str) {
+        for text in texts {
+            let lower = text.to_lowercase();
+            for term in FORBIDDEN_TERMS {
+                assert!(
+                    !lower.contains(term),
+                    "context={context}: forbidden term {term:?} leaked in UI text {text:?}"
+                );
+            }
+        }
+    }
+
+    fn assert_no_privileged_command(emitted: &Option<(String, Value)>, context: &str) {
+        if let Some((cmd, _)) = emitted {
+            assert!(
+                !matches!(
+                    cmd.as_str(),
+                    "ime-manager.remap.install"
+                        | "ime-manager.remap.migrate"
+                        | "ime-manager.remap.uninstall"
+                ),
+                "context={context}: unexpected privileged command emitted: {cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn ime_page_has_no_install_or_uac_prompt() {
+        let states = [
+            ("not-installed", false, false, "随更新维护"),
+            ("migration-required", true, false, "随更新刷新"),
+            ("stale-state", false, false, "随更新刷新"),
+            ("remap-missing", false, false, "随更新维护"),
+            ("legacy-remap-only", false, false, "随更新维护"),
+            ("broker-missing", false, false, "随更新维护"),
+            ("legacy-broker-only", false, false, "随更新维护"),
+            ("untrusted-host", false, false, "待修复校验"),
+            ("installed-rust", false, true, "随更新刷新"),
+            ("installed-rust", true, true, "已就绪"),
+            ("unsupported", false, false, "仅支持 Windows"),
+        ];
+
+        for (state, installed, toggle_enabled, expected_badge) in states {
+            let parsed =
+                parse_remap_action_status(&remap_payload(state, installed, toggle_enabled))
+                    .expect("parse remap status");
+            assert_eq!(parsed.state_badge_label(), expected_badge, "state={state}");
+            assert_eq!(
+                parsed.is_ready(),
+                installed && state == "installed-rust",
+                "state={state}"
+            );
+            assert_eq!(
+                parsed.needs_attention(),
+                state == "untrusted-host",
+                "state={state}"
+            );
+            for win_space_on in [false, true] {
+                let text = parsed.maintenance_status_text(win_space_on);
+                assert_no_forbidden_terms(
+                    &[parsed.state_badge_label().to_owned(), text.to_owned()],
+                    state,
+                );
+                if win_space_on && !parsed.is_ready() && state != "untrusted-host" && state != "unsupported" {
+                    assert!(
+                        text.contains("暂未生效"),
+                        "state={state}: must honestly report inactive state, got {text:?}"
+                    );
+                }
+            }
+        }
+
+        // Verify stale remap responses never surface install/migrate/uninstall wording.
+        let mut stale_page = Page::default();
+        stale_page.ingest_response(
+            &base_snapshot(
+                true,
+                false,
+                Some(remap_payload("not-installed", false, false)),
+            ),
+            &base_snapshot(true, false, None)["snapshot"],
+            Some("ime-manager.snapshot"),
+        );
+        assert!(
+            stale_page
+                .conflicts
+                .iter()
+                .all(|c| !c.message.contains("受保护") && !c.message.contains("注册"))
+        );
+        assert_eq!(stale_page.conflicts.len(), 1);
+        for cmd in [
+            "ime-manager.remap.install",
+            "ime-manager.remap.migrate",
+            "ime-manager.remap.uninstall",
+        ] {
+            stale_page.ingest_remap_only(
+                &json!({ "winSpaceTask": { "installed": false } }),
+                &remap_payload("not-installed", false, false),
+                Some(cmd),
+            );
+            assert_eq!(stale_page.last_apply_notice, None);
+        }
+
+        // Render every user-visible state via CPUI offscreen and inspect accessibility tree.
+        let mut target = Offscreen::new(960.0, 1200.0, 1.0).expect("create offscreen target");
+        let scenarios = [
+            (
+                "not-installed-off",
+                base_snapshot(
+                    false,
+                    false,
+                    Some(remap_payload("not-installed", false, false)),
+                ),
+                true,
+                true,
+            ),
+            (
+                "not-installed-saved-on",
+                base_snapshot(
+                    true,
+                    false,
+                    Some(remap_payload("not-installed", false, false)),
+                ),
+                false,
+                false,
+            ),
+            (
+                "migration-required",
+                base_snapshot(
+                    false,
+                    true,
+                    Some(remap_payload("migration-required", true, false)),
+                ),
+                true,
+                false,
+            ),
+            (
+                "untrusted-host",
+                base_snapshot(
+                    false,
+                    false,
+                    Some(remap_payload("untrusted-host", false, false)),
+                ),
+                true,
+                false,
+            ),
+            (
+                "installed-ready",
+                base_snapshot(
+                    false,
+                    true,
+                    Some(remap_payload("installed-rust", true, true)),
+                ),
+                false,
+                false,
+            ),
+            (
+                "task-fallback-on",
+                base_snapshot(true, false, None),
+                false,
+                false,
+            ),
+        ];
+
+        for (label, snapshot, expect_switch_disabled, check_local_apply) in scenarios {
+            let mut ctx = Context::new(Theme::light());
+            let mut harness = Harness {
+                page: Page::default(),
+                snapshot,
+                emitted: None,
+            };
+            ctx.frame(&mut target, &mut harness);
+            assert_no_privileged_command(&harness.emitted, label);
+
+            let tree = ctx.accessibility();
+            let texts = collect_node_texts(&tree);
+            assert_no_forbidden_terms(&texts, label);
+
+            assert!(
+                texts.iter().any(|t| t.contains("微软拼音")),
+                "{label}: detected input method should be prioritized and visible"
+            );
+            assert!(
+                texts.iter().any(|t| t.contains("美式键盘")),
+                "{label}: second detected input method should be visible"
+            );
+            assert!(
+                texts.iter().any(|t| t.contains("语言切换和布局切换均绑定为")),
+                "{label}: real hotkey conflict should remain visible"
+            );
+
+            let switch_node = tree
+                .nodes
+                .iter()
+                .find(|(_, node)| {
+                    node.role() == Role::Switch
+                        && node.label() == Some("Win + Space 触发一次 Shift")
+                })
+                .map(|(_, node)| node)
+                .expect("Win+Space switch present");
+            assert_eq!(
+                switch_node.is_disabled(),
+                expect_switch_disabled,
+                "{label}: unexpected Win+Space switch disabled state"
+            );
+
+            if label == "not-installed-saved-on" || label == "task-fallback-on" {
+                assert!(
+                    texts.iter().any(|t| t.contains("暂未生效")),
+                    "{label}: must honestly note helper is not yet active"
+                );
+            }
+            if label == "installed-ready" {
+                assert!(
+                    texts.iter().any(|t| t == "已就绪"),
+                    "{label}: ready state should display 已就绪 badge"
+                );
+            }
+            if label == "untrusted-host" {
+                assert!(
+                    texts.iter().any(|t| t == "待修复校验"),
+                    "{label}: untrusted host should display 待修复校验 badge"
+                );
+            }
+
+            if check_local_apply {
+                // Read-only status button emits ime-manager.remap.status without UAC.
+                let (check_id, _) = tree
+                    .nodes
+                    .iter()
+                    .find(|(_, node)| node.role() == Role::Button && node.label() == Some("检查状态"))
+                    .expect("检查状态 button present");
+                assert!(ctx.accessibility_action(ActionRequest {
+                    action: Action::Click,
+                    target_tree: TreeId::ROOT,
+                    target_node: *check_id,
+                    data: None,
+                }));
+                harness.emitted = None;
+                ctx.frame(&mut target, &mut harness);
+                assert_eq!(
+                    harness.emitted.as_ref().map(|(c, _)| c.as_str()),
+                    Some("ime-manager.remap.status")
+                );
+
+                // Local language mapping selection and apply remain fully usable.
+                harness.page.selected_tip = Some(EN_US.to_owned());
+                harness.page.set_selected_default();
+                let args = harness
+                    .page
+                    .build_apply_args()
+                    .expect("local mapping apply args available");
+                assert_eq!(args["defaultTipString"], EN_US);
+                assert_eq!(args["winSpaceMapsToShift"], false);
+                ctx.frame(&mut target, &mut harness);
+                let after = ctx.accessibility();
+                let apply_btn = after
+                    .nodes
+                    .iter()
+                    .find(|(_, node)| node.role() == Role::Button && node.label() == Some("应用"))
+                    .map(|(_, node)| node)
+                    .expect("应用 button present");
+                assert!(!apply_btn.is_disabled(), "应用 button must be enabled for local mapping edits");
+            }
+        }
+
+        // Confirm user-data rollback consent dialog remains intact and free of install/UAC prompts.
+        let mut ctx = Context::new(Theme::light());
+        let mut rollback_harness = Harness {
+            page: Page::default(),
+            snapshot: base_snapshot(
+                false,
+                false,
+                Some(remap_payload("not-installed", false, false)),
+            ),
+            emitted: None,
+        };
+        rollback_harness.page.pending_confirm = Some(PendingConfirm::Rollback {
+            relative_path: "state/tools/ime-manager/backups/latest.json".to_owned(),
+            created_at: "2026-12-26T00:00:00.000Z".to_owned(),
+        });
+        ctx.frame(&mut target, &mut rollback_harness);
+        let rollback_texts = collect_node_texts(&ctx.accessibility());
+        assert_no_forbidden_terms(&rollback_texts, "rollback-confirm");
+        assert!(rollback_texts.iter().any(|t| t == "确认回滚输入法备份"));
+        assert!(rollback_texts.iter().any(|t| t == "确认回滚"));
+        assert!(rollback_texts.iter().any(|t| t == "取消"));
+    }
 }

@@ -5,7 +5,8 @@
 //! - SDDL-based protected DACLs (admin-only & caller-only) and owner SID checks
 //! - Named Mutex & Named Semaphore synchronization guards
 //! - `BCryptGenRandom` CSPRNG
-//! - `ShellExecuteExW` (`runas`, `SW_HIDE`) elevation launcher with UAC cancel detection
+//! - Same-token `std::process::Command` launcher for the prevalidated fixed Rust broker GUI PE
+//!   (verb-free, `CREATE_NO_WINDOW`, exact verified parent `current_dir`)
 //! - `SeDebugPrivilege` scoped guard + `NtQuerySystemInformation(64)` PID 4 handle sampling
 //! - SCM service restart with `TermService` dependent service ordering & recovery
 //! - DPAPI-protected named-pipe secret transport
@@ -17,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, DuplicateHandle, ERROR_ACCESS_DENIED, ERROR_CANCELLED, ERROR_FILE_NOT_FOUND,
+    CloseHandle, DuplicateHandle, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND,
     ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_LEVEL, ERROR_MORE_DATA, ERROR_NOT_ALL_ASSIGNED,
     ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_NOT_ACTIVE,
     GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, LUID,
@@ -85,16 +86,13 @@ use windows_sys::Win32::System::Services::{
 };
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, CreateMutexW, CreateSemaphoreW, GetCurrentProcess, GetExitCodeProcess, OpenProcess,
-    OpenProcessToken, PROCESS_DUP_HANDLE, ReleaseMutex, ReleaseSemaphore, TerminateProcess,
-    WaitForSingleObject,
+    CreateEventW, CreateMutexW, CreateSemaphoreW, GetCurrentProcess, OpenProcess, OpenProcessToken,
+    PROCESS_DUP_HANDLE, ReleaseMutex, ReleaseSemaphore, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::Shell::{
     CommandLineToArgvW, FOLDERID_LocalAppData, FOLDERID_ProgramData, FOLDERID_ProgramFiles,
-    FOLDERID_ProgramFilesX86, KF_FLAG_DEFAULT, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
-    SHGetKnownFolderPath, ShellExecuteExW,
+    FOLDERID_ProgramFilesX86, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
 use crate::file_handles::{
     HandleObservation, HandleProbeError, HandleProbeOutput, aggregate_observations,
@@ -127,14 +125,13 @@ const SERVICE_INTERACTIVE_PROCESS: u32 = 0x0000_0100;
 const POLICY_ALL_ACCESS: u32 = 0x000F_0FFF;
 const SYSTEM_EXTENDED_HANDLE_INFO: u32 = 64;
 const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004u32 as i32;
+const STATUS_ACCESS_DENIED: i32 = 0xC000_0022u32 as i32;
 const DUPLICATE_SAME_ACCESS: u32 = 0x0000_0002;
-const STILL_ACTIVE: u32 = 259;
 const ERROR_IO_PENDING_CODE: u32 = 997;
 const ERROR_PIPE_CONNECTED_CODE: u32 = 535;
 const WAIT_TIMEOUT_CODE: u32 = 258;
-const SEE_MASK_NOASYNC_FLAG: u32 = 0x0000_0100;
-const SEE_MASK_FLAG_NO_UI_FLAG: u32 = 0x0000_0400;
-const MAX_SHELL_EXECUTE_PARAMS_UTF16: usize = 4096;
+const CREATE_NO_WINDOW_FLAG: u32 = 0x0800_0000;
+const MAX_BROKER_PARAMS_UTF16: usize = 4096;
 
 // File system dangerous write/modify rights checked against non-admin standard principals.
 const DANGEROUS_USER_RIGHTS: u32 = 0x0000_0002 // FILE_WRITE_DATA / FILE_ADD_FILE
@@ -750,13 +747,108 @@ impl std::fmt::Display for RunasError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::UacCancelled => f.write_str("Windows UAC confirmation was cancelled."),
-            Self::Cancelled => f.write_str("Elevated Broker operation was cancelled."),
-            Self::TimedOut => f.write_str("Elevated Broker exceeded its execution deadline."),
+            Self::Cancelled => f.write_str("Broker operation was cancelled."),
+            Self::TimedOut => f.write_str("Broker exceeded its execution deadline."),
             Self::Failed(msg) => f.write_str(msg),
         }
     }
 }
 
+pub(crate) fn validate_same_token_broker_launch(
+    executable: &Path,
+    args: &[String],
+    working_dir: Option<&Path>,
+) -> Result<(PathBuf, PathBuf), RunasError> {
+    crate::protected::reject_device_or_ads_path(executable).map_err(RunasError::Failed)?;
+    if !executable.is_absolute() {
+        return Err(RunasError::Failed(
+            "Broker path is missing or is not absolute.".to_owned(),
+        ));
+    }
+    crate::protected::ensure_no_reparse_point(executable).map_err(RunasError::Failed)?;
+    let normalized_exe = crate::protected::normalize_lexical(executable);
+    if !normalized_exe.is_absolute() || !normalized_exe.is_file() {
+        return Err(RunasError::Failed(
+            "Broker path is missing or is not absolute.".to_owned(),
+        ));
+    }
+    let name_ok = normalized_exe
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case(crate::protected::RUST_BROKER_FILE_NAME));
+    if !name_ok {
+        return Err(RunasError::Failed(
+            "Broker binary must be the fixed Rust mpt-broker.exe executable.".to_owned(),
+        ));
+    }
+    crate::protected::ensure_no_reparse_point(&normalized_exe).map_err(RunasError::Failed)?;
+    if !crate::protected::is_gui_pe_executable(&normalized_exe).map_err(RunasError::Failed)? {
+        return Err(RunasError::Failed(
+            "Broker binary must be a Windows GUI subsystem executable.".to_owned(),
+        ));
+    }
+    let verified_parent = normalized_exe
+        .parent()
+        .ok_or_else(|| RunasError::Failed("Broker executable has no parent directory.".to_owned()))?
+        .to_path_buf();
+    if !verified_parent.is_dir() {
+        return Err(RunasError::Failed(
+            "Broker executable parent directory is missing.".to_owned(),
+        ));
+    }
+    if let Some(dir) = working_dir {
+        crate::protected::reject_device_or_ads_path(dir).map_err(RunasError::Failed)?;
+        if !dir.is_absolute() {
+            return Err(RunasError::Failed(
+                "Broker working directory must be absolute.".to_owned(),
+            ));
+        }
+        crate::protected::ensure_no_reparse_point(dir).map_err(RunasError::Failed)?;
+        if !crate::protected::paths_equal(dir, &verified_parent) {
+            return Err(RunasError::Failed(
+                "Broker working directory must match the verified executable parent directory."
+                    .to_owned(),
+            ));
+        }
+    }
+    if args.iter().any(|a| a.contains('\0')) {
+        return Err(RunasError::Failed(
+            "Broker command line contains a NUL character.".to_owned(),
+        ));
+    }
+    let params_joined = args
+        .iter()
+        .map(|a| quote_windows_argument(a))
+        .collect::<Vec<_>>()
+        .join(" ");
+    if params_joined.encode_utf16().count() + 1 > MAX_BROKER_PARAMS_UTF16 {
+        return Err(RunasError::Failed(
+            "Broker command line exceeded safety limit.".to_owned(),
+        ));
+    }
+    Ok((normalized_exe, verified_parent))
+}
+
+pub(crate) fn build_same_token_broker_command(
+    executable: &Path,
+    args: &[String],
+    verified_parent: &Path,
+) -> std::process::Command {
+    use std::os::windows::process::CommandExt;
+
+    let mut cmd = std::process::Command::new(executable);
+    cmd.args(args)
+        .current_dir(verified_parent)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW_FLAG);
+    cmd
+}
+
+/// Launches the prevalidated fixed Rust `mpt-broker.exe` GUI executable with the current
+/// process token using verb-free `std::process::Command`, `CREATE_NO_WINDOW`, and
+/// `current_dir` set to its exact verified parent directory.
 pub(crate) fn shell_execute_runas_wait_typed(
     executable: &Path,
     args: &[String],
@@ -764,100 +856,48 @@ pub(crate) fn shell_execute_runas_wait_typed(
     timeout: Duration,
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<i32, RunasError> {
-    crate::protected::reject_device_or_ads_path(executable).map_err(RunasError::Failed)?;
-    if !executable.is_absolute() || !executable.is_file() {
-        return Err(RunasError::Failed(
-            "Elevated Broker path is missing or is not absolute.".to_owned(),
-        ));
-    }
-    crate::protected::ensure_no_reparse_point(executable).map_err(RunasError::Failed)?;
-    if !crate::protected::is_gui_pe_executable(executable).map_err(RunasError::Failed)? {
-        return Err(RunasError::Failed(
-            "Elevated Broker binary must be a Windows GUI subsystem executable.".to_owned(),
-        ));
-    }
+    let (normalized_exe, verified_parent) =
+        validate_same_token_broker_launch(executable, args, working_dir)?;
     if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
         return Err(RunasError::Cancelled);
     }
-
-    let verb = to_wide("runas");
-    let file = path_to_wide(executable);
-    let params_joined = args
-        .iter()
-        .map(|a| quote_windows_argument(a))
-        .collect::<Vec<_>>()
-        .join(" ");
-    let params = to_wide(&params_joined);
-    if params.len() > MAX_SHELL_EXECUTE_PARAMS_UTF16 {
-        return Err(RunasError::Failed(
-            "Elevated Broker command line exceeded safety limit.".to_owned(),
-        ));
+    if timeout.is_zero() {
+        return Err(RunasError::TimedOut);
     }
-    let effective_dir = working_dir.or_else(|| executable.parent());
-    let dir_wide = effective_dir.map(path_to_wide);
 
-    let mut sei: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
-    sei.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
-    sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC_FLAG | SEE_MASK_FLAG_NO_UI_FLAG;
-    sei.lpVerb = verb.as_ptr();
-    sei.lpFile = file.as_ptr();
-    sei.lpParameters = params.as_ptr();
-    sei.lpDirectory = dir_wide.as_ref().map_or(std::ptr::null(), |d| d.as_ptr());
-    sei.nShow = SW_HIDE;
+    let mut cmd = build_same_token_broker_command(&normalized_exe, args, &verified_parent);
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| RunasError::Failed(format!("Failed to launch Broker process: {e}")))?;
 
-    let ok = unsafe { ShellExecuteExW(&mut sei) };
-    if ok == 0 {
-        let err = unsafe { GetLastError() };
-        if err == ERROR_CANCELLED {
-            return Err(RunasError::UacCancelled);
-        }
-        return Err(RunasError::Failed(format!(
-            "ShellExecuteExW failed with Win32 error {err}."
-        )));
-    }
-    if sei.hProcess.is_null() {
-        return Err(RunasError::Failed(
-            "Elevated Broker process handle was unavailable.".to_owned(),
-        ));
-    }
-    let process = OwnedHandle(sei.hProcess);
     let deadline = Instant::now() + timeout;
     loop {
         if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
-            unsafe {
-                let _ = TerminateProcess(process.0, 1);
-            }
+            let _ = child.kill();
+            let _ = child.wait();
             return Err(RunasError::Cancelled);
         }
-        let now = Instant::now();
-        if now >= deadline {
-            unsafe {
-                let _ = TerminateProcess(process.0, 1);
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status.code().unwrap_or(-1)),
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(RunasError::TimedOut);
+                }
+                let slice = (deadline - now).min(Duration::from_millis(25));
+                std::thread::sleep(slice);
             }
-            return Err(RunasError::TimedOut);
-        }
-        let slice = (deadline - now).min(Duration::from_millis(100));
-        let wait_ms = slice.as_millis().max(1).min(u32::MAX as u128) as u32;
-        let waited = unsafe { WaitForSingleObject(process.0, wait_ms) };
-        if waited == WAIT_OBJECT_0 {
-            break;
-        }
-        if waited != WAIT_TIMEOUT_CODE {
-            unsafe {
-                let _ = TerminateProcess(process.0, 1);
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(RunasError::Failed(format!(
+                    "Failed while waiting for Broker process: {e}"
+                )));
             }
-            return Err(RunasError::Failed(format!(
-                "WaitForSingleObject failed with status {waited}."
-            )));
         }
     }
-    let mut exit_code = STILL_ACTIVE;
-    if unsafe { GetExitCodeProcess(process.0, &mut exit_code) } == 0 {
-        return Err(RunasError::Failed(
-            "Failed to query elevated Broker exit code.".to_owned(),
-        ));
-    }
-    Ok(exit_code as i32)
 }
 
 pub fn shell_execute_runas_wait_cancellable(
@@ -979,8 +1019,12 @@ impl DpapiSecretPipeServer {
                         unsafe {
                             let _ = CancelIoEx(self.handle.0, &overlapped);
                             let mut transferred = 0u32;
-                            let _ =
-                                GetOverlappedResult(self.handle.0, &overlapped, &mut transferred, 1);
+                            let _ = GetOverlappedResult(
+                                self.handle.0,
+                                &overlapped,
+                                &mut transferred,
+                                1,
+                            );
                         }
                         return Err("Secret pipe wait cancelled or timed out.".to_owned());
                     }
@@ -1002,8 +1046,12 @@ impl DpapiSecretPipeServer {
                         unsafe {
                             let _ = CancelIoEx(self.handle.0, &overlapped);
                             let mut transferred = 0u32;
-                            let _ =
-                                GetOverlappedResult(self.handle.0, &overlapped, &mut transferred, 1);
+                            let _ = GetOverlappedResult(
+                                self.handle.0,
+                                &overlapped,
+                                &mut transferred,
+                                1,
+                            );
                         }
                         return Err(format!("WaitForSingleObject(pipe) failed: {waited}"));
                     }
@@ -1311,7 +1359,7 @@ struct SystemHandleTableEntryInfoEx {
     reserved: u32,
 }
 
-fn query_extended_handle_table() -> Result<Vec<u8>, HandleProbeError> {
+fn query_extended_handle_table() -> Result<Option<Vec<u8>>, HandleProbeError> {
     const MAX_BUFFER_BYTES: usize = 512 * 1024 * 1024;
     let mut requested = 128usize * 1024 * 1024;
     for _ in 0..5 {
@@ -1326,7 +1374,10 @@ fn query_extended_handle_table() -> Result<Vec<u8>, HandleProbeError> {
             )
         };
         if status == 0 {
-            return Ok(buf);
+            return Ok(Some(buf));
+        }
+        if status == STATUS_ACCESS_DENIED {
+            return Ok(None);
         }
         if status != STATUS_INFO_LENGTH_MISMATCH {
             return Err(HandleProbeError::Rejected(format!(
@@ -1354,7 +1405,26 @@ pub fn sample_system_file_handles(
     maximum_samples: usize,
 ) -> Result<HandleProbeOutput, HandleProbeError> {
     let debug = DebugPrivilegeScope::enable();
-    let buffer = query_extended_handle_table()?;
+    let Some(buffer) = query_extended_handle_table()? else {
+        let filter_instances = read_live_filter_instances();
+        let summary = format!(
+            "Broker running with the current token lacks access to query the system handle table (NTSTATUS 0xc0000022 / Win32 5); this protected diagnostic is unavailable without separate administrator privileges. Enumerated {} live minifilter-to-volume instances instead.",
+            filter_instances.len()
+        );
+        return Ok(HandleProbeOutput {
+            total_file_handles: 0,
+            requested_samples: 0,
+            attempted_samples: 0,
+            duplicated_samples: 0,
+            resolved_path_samples: 0,
+            debug_privilege_enabled: debug.enabled,
+            requires_kernel_driver: false,
+            native_error_code: ERROR_ACCESS_DENIED as i32,
+            summary,
+            groups: Vec::new(),
+            filter_instances,
+        });
+    };
     let header_bytes = std::mem::size_of::<usize>() * 2;
     let entry_bytes = std::mem::size_of::<SystemHandleTableEntryInfoEx>();
     if buffer.len() < header_bytes {
@@ -1411,15 +1481,32 @@ pub fn sample_system_file_handles(
     let sys_proc = unsafe { OpenProcess(PROCESS_DUP_HANDLE, 0, 4) };
     if sys_proc.is_null() {
         let err = unsafe { GetLastError() } as i32;
-        let summary = if err == 5 {
-            format!(
-                "Administrator Broker and SeDebugPrivilege were accepted, but Windows denied PROCESS_DUP_HANDLE for PID 4 with error 5. Enumerated {} live minifilter-to-volume instances instead.",
-                filter_instances.len()
-            )
+        let elevated_with_debug = is_current_process_elevated() && debug.enabled;
+        let (requires_kernel_driver, summary) = if err == ERROR_ACCESS_DENIED as i32 {
+            if elevated_with_debug {
+                (
+                    true,
+                    format!(
+                        "Administrator Broker and SeDebugPrivilege were accepted, but Windows denied PROCESS_DUP_HANDLE for PID 4 with error 5. Enumerated {} live minifilter-to-volume instances instead.",
+                        filter_instances.len()
+                    ),
+                )
+            } else {
+                (
+                    false,
+                    format!(
+                        "Broker running with the current token lacks access to open PID 4 with PROCESS_DUP_HANDLE (Win32 5); this protected diagnostic is unavailable without separate administrator privileges. Enumerated {} live minifilter-to-volume instances instead.",
+                        filter_instances.len()
+                    ),
+                )
+            }
         } else {
-            format!(
-                "Administrator Broker could not open PID 4 with PROCESS_DUP_HANDLE (Win32 {err}). Enumerated {} live minifilter-to-volume instances.",
-                filter_instances.len()
+            (
+                false,
+                format!(
+                    "Broker could not open PID 4 with PROCESS_DUP_HANDLE (Win32 {err}). Enumerated {} live minifilter-to-volume instances.",
+                    filter_instances.len()
+                ),
             )
         };
         return Ok(HandleProbeOutput {
@@ -1429,7 +1516,7 @@ pub fn sample_system_file_handles(
             duplicated_samples: 0,
             resolved_path_samples: 0,
             debug_privilege_enabled: debug.enabled,
-            requires_kernel_driver: err == 5,
+            requires_kernel_driver,
             native_error_code: err,
             summary,
             groups: Vec::new(),
@@ -2312,9 +2399,8 @@ fn write_nssm_parameters(config: &NssmServiceConfiguration) -> Result<(), NssmEx
     if config.application.trim().is_empty() {
         return Err(NssmExecError::argument("Application is required."));
     }
-    let canonical_affinity = canonicalize_affinity_spec(&config.affinity).map_err(|_| {
-        NssmExecError::argument(format!("Invalid affinity '{}'.", config.affinity))
-    })?;
+    let canonical_affinity = canonicalize_affinity_spec(&config.affinity)
+        .map_err(|_| NssmExecError::argument(format!("Invalid affinity '{}'.", config.affinity)))?;
     let priority = priority_constant(&config.priority).ok_or_else(|| {
         NssmExecError::argument(format!("Invalid priority '{}'.", config.priority))
     })?;
@@ -3368,8 +3454,7 @@ pub fn nssm_set_object_name_secure(
     let well_known = well_known_account_name(raw_account);
     let virtual_acct = is_virtual_account(service_name, raw_account);
     let effective_account = well_known.unwrap_or(raw_account);
-    let local_system =
-        well_known.is_some_and(|w| w.eq_ignore_ascii_case("LocalSystem"));
+    let local_system = well_known.is_some_and(|w| w.eq_ignore_ascii_case("LocalSystem"));
     if well_known.is_none() && !virtual_acct {
         grant_logon_as_service_if_needed(service_name, effective_account)?;
     }
@@ -3599,8 +3684,7 @@ pub fn nssm_capture_snapshot(
         config.stop_method_skip = reg_read_dword(pk.0, "AppStopMethodSkip", 0);
         config.stop_method_console_milliseconds =
             reg_read_dword(pk.0, "AppStopMethodConsole", 1500);
-        config.stop_method_window_milliseconds =
-            reg_read_dword(pk.0, "AppStopMethodWindow", 1500);
+        config.stop_method_window_milliseconds = reg_read_dword(pk.0, "AppStopMethodWindow", 1500);
         config.stop_method_threads_milliseconds =
             reg_read_dword(pk.0, "AppStopMethodThreads", 1500);
         config.kill_process_tree = reg_read_dword(pk.0, "AppKillProcessTree", 1) != 0;
@@ -3754,4 +3838,91 @@ pub fn nssm_restore_snapshot(snapshot: &NssmMigrationSnapshot) -> Result<(), Nss
         QueryServiceConfig2W,
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TempDirGuard(PathBuf);
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn same_user_launch_keeps_normalized_parent_alive() {
+        let ts = Timestamp::now_utc();
+        let root = std::env::temp_dir().join(format!(
+            "mpt-broker-win-native-same-user-{}-{}-{}",
+            std::process::id(),
+            ts.unix_secs(),
+            ts.nanos()
+        ));
+        let _guard = TempDirGuard(root.clone());
+
+        let broker_dir = root.join("Broker");
+        let ignored_dir = root.join("Ignored");
+        std::fs::create_dir_all(&broker_dir).expect("create broker dir");
+        std::fs::create_dir_all(&ignored_dir).expect("create ignored dir");
+
+        let expected_exe = broker_dir.join(crate::protected::RUST_BROKER_FILE_NAME);
+        let mut pe = vec![0u8; 256];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3C..0x40].copy_from_slice(&0x40u32.to_le_bytes());
+        pe[0x40..0x44].copy_from_slice(b"PE\0\0");
+        let opt = 0x40 + 24;
+        pe[opt..opt + 2].copy_from_slice(&0x020Bu16.to_le_bytes());
+        pe[opt + 68..opt + 70]
+            .copy_from_slice(&crate::protected::IMAGE_SUBSYSTEM_WINDOWS_GUI.to_le_bytes());
+        std::fs::write(&expected_exe, pe).expect("write GUI PE fixture");
+
+        let unnormalized_exe = root
+            .join("Ignored")
+            .join("..")
+            .join(".")
+            .join("Broker")
+            .join(crate::protected::RUST_BROKER_FILE_NAME);
+        let unnormalized_dir = root.join("Ignored").join("..").join("Broker");
+        let args = vec!["--broker-check".to_owned()];
+
+        let (normalized_exe, verified_parent) =
+            validate_same_token_broker_launch(&unnormalized_exe, &args, None)
+                .expect("same-user launch validation should succeed without working_dir");
+        assert!(crate::protected::paths_equal(
+            &normalized_exe,
+            &expected_exe
+        ));
+        assert!(crate::protected::paths_equal(&verified_parent, &broker_dir));
+        assert!(!normalized_exe.components().any(|c| matches!(
+            c,
+            std::path::Component::ParentDir | std::path::Component::CurDir
+        )));
+        assert!(!verified_parent.components().any(|c| matches!(
+            c,
+            std::path::Component::ParentDir | std::path::Component::CurDir
+        )));
+        assert_eq!(normalized_exe.parent(), Some(verified_parent.as_path()));
+
+        let (normalized_with_dir, parent_with_dir) =
+            validate_same_token_broker_launch(&unnormalized_exe, &args, Some(&unnormalized_dir))
+                .expect("same-user launch validation should accept normalized-equal working_dir");
+        assert_eq!(normalized_with_dir, normalized_exe);
+        assert_eq!(parent_with_dir, verified_parent);
+
+        let mismatched =
+            validate_same_token_broker_launch(&unnormalized_exe, &args, Some(&ignored_dir));
+        assert!(matches!(
+            mismatched,
+            Err(RunasError::Failed(ref msg)) if msg.contains("parent directory")
+        ));
+
+        let cmd = build_same_token_broker_command(&normalized_exe, &args, &verified_parent);
+        assert_eq!(cmd.get_program(), normalized_exe.as_os_str());
+        assert_eq!(cmd.get_current_dir(), Some(verified_parent.as_path()));
+        let collected_args: Vec<&std::ffi::OsStr> = cmd.get_args().collect();
+        assert_eq!(collected_args, [std::ffi::OsStr::new("--broker-check")]);
+    }
 }

@@ -18,6 +18,10 @@ mod secret_test;
 mod mac_hotkeys;
 mod notification_events;
 mod transfer_events;
+#[cfg(any(windows,test))]
+mod transfer_companion;
+#[cfg(windows)]
+mod remap_companion;
 #[cfg(windows)]
 mod input_events;
 mod tool_events;

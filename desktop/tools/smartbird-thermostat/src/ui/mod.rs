@@ -51,7 +51,13 @@ impl Page {
             self.draw_toolbar(ui, busy, &mut emitted, &mut requested_confirm);
 
             if !host_error.is_empty() {
-                ui.alert(host_error.as_str()).title("操作未完成").danger();
+                let (display_error, is_warning) = state::present_host_error(host_error.as_str());
+                let alert = ui.alert(display_error.as_str());
+                if is_warning {
+                    alert.title("本机环境待准备").warning();
+                } else {
+                    alert.title("操作未完成").danger();
+                }
             }
             if let Some(msg) = self.state.local_notice.as_deref() {
                 let alert = ui.alert(msg);
@@ -171,6 +177,8 @@ impl Page {
                     ui.badge("服务已连接").success().icon(IconName::Success);
                 } else if self.state.has_status {
                     ui.badge("服务离线").warning().icon(IconName::Warning);
+                } else if self.state.has_snapshot {
+                    ui.badge("离线待连接").icon(IconName::Info);
                 } else {
                     ui.badge("待查询状态").icon(IconName::Info);
                 }
@@ -331,6 +339,75 @@ mod tests {
 
         s.runtime_draft.energy_server_url = "http://127.0.0.1:18988/".to_string();
         assert!(s.build_runtime_save_args().is_ok());
+    }
+
+    #[test]
+    fn flat_layout_snapshot_populates_runtime_and_sanitizes_raw_dependency_alert() {
+        let mut s = PageState::default();
+        let snap = json!({
+            "_command": "smartbird-thermostat.snapshot.get",
+            "networkChecked": false,
+            "dashboardUrl": "http://127.0.0.1:19002/",
+            "localConfig": {
+                "targetTemperatureC": 48.0,
+                "pollIntervalSeconds": 60,
+                "eventLimit": 25,
+                "notifyOnAlarm": true
+            },
+            "settings": {
+                "loopSec": 20,
+                "minOnSec": 90,
+                "minOffSec": 45,
+                "marginC": 6,
+                "onSurfaceC": 37,
+                "minSurfaceC": 31,
+                "weatherRefreshSec": 600,
+                "notificationsEnabled": true,
+                "notificationMonitorSec": 45
+            },
+            "runtime": {
+                "ready": false,
+                "smartBirdReady": true,
+                "pythonReady": false,
+                "scriptsReady": true,
+                "adbBundled": false,
+                "adbPath": "adb",
+                "smartBirdPath": "release/Runtimes/SmartBird",
+                "pythonPath": "",
+                "summary": "已识别 SmartBird 目录，可在完成 Python 运行组件准备后重试。"
+            },
+            "status": null
+        });
+
+        s.sync_snapshot(&snap);
+        assert!(s.has_snapshot);
+        assert!(!s.has_status);
+        assert!(s.runtime.known);
+        assert!(!s.runtime.ready);
+        assert!(s.runtime.smart_bird_ready);
+        assert!(!s.runtime.python_ready);
+        assert!(s.runtime.scripts_ready);
+        assert_eq!(s.facade_draft.target_temperature_c, "48.0");
+        assert_eq!(s.runtime_draft.loop_sec, "20");
+
+        let (friendly, is_warn) =
+            super::state::present_host_error("adb executable was not found on PATH.");
+        assert!(is_warn);
+        assert!(!friendly.to_ascii_lowercase().contains("not found"));
+        assert!(!friendly.contains("缺失"));
+        assert!(!friendly.contains("未安装"));
+
+        let (real_err, is_warn) = super::state::present_host_error("目标温度必须位于 0 到 120 °C。");
+        assert!(!is_warn);
+        assert_eq!(real_err, "目标温度必须位于 0 到 120 °C。");
+
+        let banner = super::state::present_status_banner(
+            "SmartBird HTTP status: error sending request; ADB devices: executable was not found on PATH.",
+            "Connect SmartBird hardware services or update settings with reachable endpoints.",
+        );
+        assert!(!banner.to_ascii_lowercase().contains("not found"));
+        assert!(!banner.to_ascii_lowercase().contains("error sending request"));
+        assert!(banner.contains("重试连接"));
     }
 
     #[test]

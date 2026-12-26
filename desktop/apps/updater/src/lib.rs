@@ -13,12 +13,16 @@ pub mod archive;
 pub mod cli;
 pub mod consent;
 pub mod engine;
+#[cfg(any(windows, test))]
+mod enrollment;
 pub mod error;
 pub mod feed;
+mod handoff;
 pub mod hash;
 pub mod layout;
 pub mod package_store;
 pub mod path_guard;
+mod reopen;
 pub mod signature;
 pub mod time;
 pub mod transaction;

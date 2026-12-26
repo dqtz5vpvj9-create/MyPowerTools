@@ -1,13 +1,15 @@
 use cpui::accesskit::Role;
-use cpui::{IconName, Key, Shortcut, Style, Ui};
+use cpui::{IconName, Key, Shortcut, Style, Tone, Ui};
 use serde_json::json;
 
 use crate::snapshot::{
-    SnapshotView, ToolEntry, resolve_tool_icon, search_score, tool_status_for,
+    SnapshotView, ToolEntry, ToolReadState, push_tool_read_state_counts, resolve_tool_icon,
+    search_score, tool_is_enabled_effective, tool_read_hint, tool_read_state, tool_status_for,
 };
 use crate::theme::WorkspacePalette;
 use crate::widgets::{
-    FocusSurface, focus_surface, panel_card, pin_toggle, star_toggle, status_pill, tool_icon_tile,
+    FocusSurface, focus_surface, panel_card, pin_toggle, star_toggle, status_pill,
+    tone_text_color, tool_icon_tile,
 };
 use crate::{CatalogFilter, Workspace, WorkspaceEvent, emit};
 
@@ -73,7 +75,8 @@ pub(crate) fn render_catalog(
                     let visible = filtered_tools(ws, snapshot);
                     if search_submitted
                         && !ws.catalog_query.trim().is_empty()
-                        && let Some(first_enabled) = visible.iter().find(|tool| tool.is_enabled())
+                        && let Some(first_enabled) =
+                            visible.iter().find(|tool| tool_is_enabled_effective(tool))
                     {
                         emit(event, "navigate", json!({ "id": first_enabled.id }));
                     }
@@ -125,12 +128,10 @@ fn render_catalog_header(ui: &mut Ui<'_>, snapshot: &SnapshotView, palette: &Wor
     let subtitle = if snapshot.tools.is_empty() {
         "尚未发现可打开的工具模块。".to_string()
     } else {
-        format!(
-            "共 {} 个工具 · {} 个就绪 · {} 个已收藏",
-            snapshot.tools.len(),
-            snapshot.ready_tool_count(),
-            snapshot.favorite_tool_count()
-        )
+        let mut parts = vec![format!("共 {} 个工具", snapshot.tools.len())];
+        push_tool_read_state_counts(snapshot, &mut parts);
+        parts.push(format!("{} 个已收藏", snapshot.favorite_tool_count()));
+        parts.join(" · ")
     };
     ui.column().w_fill().gap(3).children(|ui| {
         ui.title("全部工具");
@@ -149,6 +150,8 @@ fn render_toolbar(
     focus_search: bool,
 ) -> bool {
     let attention_count = snapshot.attention_tool_count();
+    let ready_count = snapshot.ready_tool_count();
+    let has_read_states = snapshot.has_tool_read_states();
 
     let render_search = |ws: &mut Workspace, ui: &mut Ui<'_>| {
         let resp = ui
@@ -173,7 +176,12 @@ fn render_toolbar(
             .children(|group| {
                 group.item(CatalogFilter::All, "全部");
                 group.item(CatalogFilter::Favorites, "收藏");
-                group.item(CatalogFilter::Ready, "就绪");
+                let ready_label = if has_read_states && ready_count > 0 {
+                    format!("就绪 {ready_count}")
+                } else {
+                    "就绪".to_string()
+                };
+                group.item(CatalogFilter::Ready, ready_label);
                 let attention_label = if attention_count > 0 {
                     format!("需关注 {attention_count}")
                 } else {
@@ -273,12 +281,21 @@ fn render_tool_row(
 ) -> bool {
     let t = &palette.theme;
     let info = tool_status_for(tool);
-    let enabled = tool.is_enabled();
+    let enabled = tool_is_enabled_effective(tool);
+    let read_hint = tool_read_hint(tool);
+    let read_state = tool_read_state(tool).map(|(state, _)| state);
     let icon = resolve_tool_icon(tool);
-    let open_aria = if enabled {
-        format!("打开 {}", tool.title)
+    let open_label = if enabled && read_state == Some(ToolReadState::Retry) {
+        "重试"
     } else {
+        "打开"
+    };
+    let open_aria = if !enabled {
         format!("{}（已禁用）", tool.title)
+    } else if read_state == Some(ToolReadState::Retry) {
+        format!("打开 {}（重试）", tool.title)
+    } else {
+        format!("打开 {}", tool.title)
     };
     let row_aria = if !enabled {
         format!("{}（已禁用）", tool.title)
@@ -288,9 +305,15 @@ fn render_tool_row(
         format!("{}，{}", tool.title, tool.description)
     };
     let row_desc = if !enabled {
-        Some("该工具已禁用")
+        Some("该工具已禁用".to_string())
+    } else if let Some(hint) = read_hint.as_deref() {
+        Some(if tool.id.is_empty() {
+            format!("{}：{hint}", info.label)
+        } else {
+            format!("{}：{hint} · {}", info.label, tool.id)
+        })
     } else {
-        (!tool.id.is_empty()).then_some(tool.id.as_str())
+        (!tool.id.is_empty()).then(|| tool.id.clone())
     };
     let inner_r = (t.radius_lg - 1.0).max(0.0);
     let mut pin_changed = false;
@@ -310,8 +333,8 @@ fn render_tool_row(
                 ui,
                 Role::Button,
                 &row_aria,
-                row_desc,
-                row_desc,
+                row_desc.as_deref(),
+                row_desc.as_deref(),
                 FocusSurface {
                     outer: Style::stack().w_fill().rounded(t.radius),
                     inner: Style::row().w_fill().gap(11).items_center(),
@@ -349,6 +372,17 @@ fn render_tool_row(
                                     .text_color(t.muted_foreground)
                                     .truncate();
                             }
+                            if let Some(hint) = read_hint.as_deref() {
+                                ui.text(hint)
+                                    .text_size(11.5)
+                                    .text_color(match info.tone {
+                                        Tone::Warning | Tone::Danger => {
+                                            tone_text_color(palette, info.tone)
+                                        }
+                                        _ => t.muted_foreground,
+                                    })
+                                    .truncate();
+                            }
                         });
                     },
                 },
@@ -371,7 +405,7 @@ fn render_tool_row(
                     }
                     if !narrow
                         && ui
-                            .button("打开")
+                            .button(open_label)
                             .outline()
                             .small()
                             .disabled(!enabled)

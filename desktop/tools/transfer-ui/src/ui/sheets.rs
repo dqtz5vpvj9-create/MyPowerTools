@@ -11,8 +11,8 @@ use crate::model::{
 use crate::preview::{self, CodeKind};
 
 use super::{
-    FILE_DIALOG_DROP_FILE, FILE_DIALOG_RECEIVE_DIR, Page, SHEET_ID, SheetKind, cloud,
-    copy_code_button, draw_notice_bar, draw_qr_code, sheet_side, spacer_line_label,
+    FILE_DIALOG_DROP_FILE, Page, SHEET_ID, SheetKind, cloud, copy_code_button, draw_notice_bar,
+    draw_qr_code, sheet_side, spacer_line_label,
 };
 
 pub(super) fn show(page: &mut Page, ui: &mut Ui<'_>) {
@@ -179,7 +179,12 @@ fn draw_setup(page: &mut Page, ui: &mut Ui<'_>) {
                     page.open_sheet(ui, SheetKind::Link);
                 }
             }
-            SetupNav::Receive => page.open_sheet(ui, SheetKind::Receive),
+            SetupNav::Receive => {
+                page.open_sheet(ui, SheetKind::Receive);
+                if !page.state.legacy.loaded {
+                    page.emit(commands::INSPECT, json!({}));
+                }
+            }
             SetupNav::DevicePicker => {
                 page.open_sheet(ui, SheetKind::DevicePicker);
                 page.emit(commands::ASSISTANT_DEVICES, json!({}));
@@ -636,8 +641,9 @@ fn draw_forward_confirm(page: &mut Page, ui: &mut Ui<'_>) {
 }
 
 fn draw_receive(page: &mut Page, ui: &mut Ui<'_>) {
-    let receiving = page.state.assistant.receiving;
-    ui.text("开启后自动接收消息和不超过 15 MB 的附件；更大的文件需点按下载。")
+    let receiving = page.is_receiving();
+    let tailnet_listener = page.is_tailnet_listener_running();
+    ui.text("无需先配置服务器即可在本机开启接收。开启后自动接收消息和不超过 15 MB 的附件；更大的文件需点按下载。")
         .text_sm()
         .muted();
     ui.card().children(|ui| {
@@ -645,10 +651,12 @@ fn draw_receive(page: &mut Page, ui: &mut Ui<'_>) {
         spacer_line_label(
             ui,
             "局域网监听",
-            if page.state.assistant.tailnet_listener {
+            if tailnet_listener {
                 "运行中"
+            } else if receiving {
+                "等待网络直连（中转仍可接收）"
             } else {
-                "未启动（中转仍可接收）"
+                "未启动"
             },
         );
         if !page.state.assistant.receiving_note.is_empty() {
@@ -661,6 +669,7 @@ fn draw_receive(page: &mut Page, ui: &mut Ui<'_>) {
         .icon(if receiving { IconName::Pause } else { IconName::Play })
         .primary()
         .w_fill()
+        .disabled(page.state.meta.busy)
         .clicked()
     {
         page.emit(
@@ -672,18 +681,12 @@ fn draw_receive(page: &mut Page, ui: &mut Ui<'_>) {
             json!({}),
         );
     }
-    if ui
-        .button("选择收件保存位置")
-        .icon(IconName::FolderOpen)
-        .outline()
-        .w_fill()
-        .clicked()
-    {
-        ui.show_file_dialog(
-            FILE_DIALOG_RECEIVE_DIR,
-            FileDialog::open_folder().title("选择收件文件夹"),
-        );
-    }
+
+    ui.card().gap(8).children(|ui| {
+        ui.text("保存位置与接收限制").font_semibold().text_sm();
+        super::draw_receive_settings_fields(page, ui, true);
+    });
+
     if ui
         .button("显示我的文件互传码")
         .icon(IconName::Key)

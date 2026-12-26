@@ -15,11 +15,11 @@
     "mpt-remap.exe",
     "mpt-transfer-mcp.exe",
     "mpt-web.exe",
-    "mpt-updater.exe"
+    "mpt-updater.exe",
+    "mpt-capture.exe",
+    "mpt-maintenance.exe"
   ],
-  "optionalRootExecutables": [
-    "mpt-capture.exe"
-  ],
+  "optionalRootExecutables": [],
   "devOverlay": {
     "mode": "rust-only",
     "requiresInstaller": false,

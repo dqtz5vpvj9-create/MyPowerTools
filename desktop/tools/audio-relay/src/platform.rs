@@ -5,7 +5,13 @@ use crate::locator::Installation;
 pub(crate) trait SystemOps {
     fn platform_name(&self) -> &'static str;
     fn launch_supported(&self) -> bool;
+    fn local_settings_supported(&self) -> bool {
+        self.platform_name() == "windows"
+    }
     fn find_installation(&self) -> Option<Installation>;
+    fn classify_install_source(&self, _executable_path: &str) -> Option<&'static str> {
+        None
+    }
     fn running_process_ids(&self) -> Vec<u32>;
     fn launch_executable(&self, executable_path: &str) -> anyhow::Result<()>;
     fn open_url(&self, url: &str) -> anyhow::Result<()>;
@@ -25,13 +31,22 @@ impl SystemOps for NativeOps {
 
     fn find_installation(&self) -> Option<Installation> {
         let registrations = windows_impl::read_registrations();
-        let known_paths = windows_impl::known_paths();
+        let roots = windows_impl::search_roots();
+        let known_paths = crate::locator::windows_known_paths(&roots);
         crate::locator::find_installation(
             &registrations,
             &known_paths,
-            |path| std::path::Path::new(path).is_file(),
+            windows_impl::is_verified_executable,
             windows_impl::read_file_product_version,
         )
+    }
+
+    fn classify_install_source(&self, executable_path: &str) -> Option<&'static str> {
+        let roots = windows_impl::search_roots();
+        Some(crate::locator::classify_install_source(
+            executable_path,
+            &roots,
+        ))
     }
 
     fn running_process_ids(&self) -> Vec<u32> {
@@ -39,10 +54,16 @@ impl SystemOps for NativeOps {
     }
 
     fn launch_executable(&self, executable_path: &str) -> anyhow::Result<()> {
+        if !windows_impl::is_verified_executable(executable_path) {
+            anyhow::bail!("AudioRelay 可执行文件路径未通过安全校验。");
+        }
         windows_impl::shell_execute(executable_path)
     }
 
     fn open_url(&self, url: &str) -> anyhow::Result<()> {
+        if !crate::is_allowed_external_or_settings_uri(url) {
+            anyhow::bail!("不允许打开未登记的链接。");
+        }
         windows_impl::shell_execute(url)
     }
 }
@@ -384,31 +405,31 @@ mod windows_impl {
         out
     }
 
-    pub(super) fn known_paths() -> Vec<String> {
-        let mut out = Vec::new();
-        for key in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"] {
-            let Some(root) = std::env::var_os(key) else {
-                continue;
-            };
-            if root.is_empty() {
-                continue;
+    pub(super) fn search_roots() -> crate::locator::WindowsSearchRoots {
+        fn env_dir(name: &str) -> Option<PathBuf> {
+            let value = std::env::var_os(name)?;
+            if value.is_empty() {
+                return None;
             }
-            let base = PathBuf::from(root);
-            out.push(
-                base.join("AudioRelay")
-                    .join("AudioRelay.exe")
-                    .to_string_lossy()
-                    .into_owned(),
-            );
-            out.push(
-                base.join("Programs")
-                    .join("AudioRelay")
-                    .join("AudioRelay.exe")
-                    .to_string_lossy()
-                    .into_owned(),
-            );
+            Some(PathBuf::from(value))
         }
-        out
+
+        crate::locator::WindowsSearchRoots {
+            exe_dir: std::env::current_exe()
+                .ok()
+                .and_then(|path| path.parent().map(PathBuf::from)),
+            program_files: env_dir("ProgramFiles"),
+            program_files_x86: env_dir("ProgramFiles(x86)"),
+            local_app_data: env_dir("LOCALAPPDATA"),
+            app_data: env_dir("APPDATA"),
+            user_profile: env_dir("USERPROFILE"),
+            scoop_dir: env_dir("SCOOP"),
+        }
+    }
+
+    pub(super) fn is_verified_executable(path: &str) -> bool {
+        crate::locator::is_safe_windows_audiorelay_exe(path)
+            && std::path::Path::new(path).is_file()
     }
 
     pub(super) fn read_file_product_version(path: &str) -> Option<String> {

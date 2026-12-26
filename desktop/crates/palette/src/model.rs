@@ -68,6 +68,12 @@ impl CommandSpec {
         self.kind.eq_ignore_ascii_case("navigation")
     }
 
+    pub fn is_dynamic(&self) -> bool {
+        let kind = self.kind.to_ascii_lowercase();
+        let execution = self.execution.to_ascii_lowercase();
+        kind.contains("dynamic") || execution.contains("dynamic")
+    }
+
     pub fn is_disabled(&self) -> bool {
         self.disabled
     }
@@ -85,6 +91,99 @@ impl CommandSpec {
             || lower.contains("confirm")
             || lower.contains("danger")
             || lower.contains("elevat")
+            || lower.contains("broker")
+    }
+
+    /// Concise plain-Chinese execution mode label for non-technical users.
+    pub fn plain_mode_label(&self) -> &'static str {
+        let lower = self.execution.to_ascii_lowercase();
+        if self.is_dynamic() {
+            "动态操作（先核对预览）"
+        } else if self.requires_dry_run() {
+            "先预览再确认"
+        } else if self.requires_elevation || lower.contains("broker") || lower.contains("elevat") {
+            "受控变更（需先确认）"
+        } else if self.danger || lower.contains("confirm") || lower.contains("danger") {
+            "执行前需确认"
+        } else if lower.is_empty() || lower == "direct" || lower == "open" {
+            if self.is_navigation() {
+                "直接打开"
+            } else {
+                "标准操作"
+            }
+        } else if lower.contains("http") || lower.contains("runtime") {
+            "工具操作"
+        } else {
+            "按预览参数执行"
+        }
+    }
+
+    /// Plain-Chinese preview explaining what this action will do and the next step.
+    pub fn plain_action_preview(&self) -> String {
+        let target = non_empty_or(self.title.clone(), &self.id);
+        if self.is_disabled() {
+            let reason = plain_reason_text(&self.disabled_reason);
+            if reason.is_empty() {
+                return format!(
+                    "“{target}”当前暂不可用。下一步：返回列表选择其他可用操作，或前往对应工具页面查看状态。"
+                );
+            }
+            return format!(
+                "“{target}”当前暂不可用：{reason}。下一步：返回列表选择其他可用操作，或前往对应工具页面查看状态。"
+            );
+        }
+        if self.is_navigation() && !self.requires_confirmation() && !self.requires_dry_run() {
+            return format!(
+                "将在当前窗口打开“{target}”页面，不会修改系统设置。点击“打开”即可前往。"
+            );
+        }
+        if self.requires_elevation || self.execution.to_ascii_lowercase().contains("broker") {
+            return format!(
+                "将按上方参数预览对“{target}”执行受控变更。请先核对目标与参数，勾选下方确认项后才会提交；如需改用常规方式，可返回对应工具页面查看。"
+            );
+        }
+        if self.danger {
+            return format!(
+                "将按上方参数预览执行“{target}”，此操作可能修改或删除重要数据。请先核对目标与参数，确认无误后再勾选下方确认项。"
+            );
+        }
+        if self.requires_dry_run() {
+            return format!(
+                "将先预演检查“{target}”的参数。请点击“校验参数”并核对预览内容，确认无误后即可执行。"
+            );
+        }
+        if self.is_dynamic() {
+            return format!(
+                "“{target}”为当前工具提供的动态操作。请核对上方目标与参数预览，确认无误后再点击执行。"
+            );
+        }
+        if !self.parameters.is_empty() {
+            return format!(
+                "将按上方参数预览执行“{target}”（共 {} 项参数）。确认参数无误后点击“确认执行”。",
+                self.parameters.len()
+            );
+        }
+        format!("将执行“{target}”（无额外参数），不会更改其他工具配置。点击“确认执行”即可开始。")
+    }
+
+    /// Plain-Chinese confirmation prompt that keeps the real consent barrier without internal jargon.
+    pub fn plain_confirmation_text(&self) -> String {
+        let target = non_empty_or(self.title.clone(), &self.id);
+        if !self.danger_reason.is_empty() {
+            let reason = plain_danger_reason(&self.danger_reason);
+            format!(
+                "“{target}”执行前需要您确认（{reason}）。请先核对上方操作预览与参数，确认无误后再勾选下方确认项。"
+            )
+        } else if self.requires_elevation || self.execution.to_ascii_lowercase().contains("broker")
+        {
+            format!(
+                "“{target}”涉及受控变更，执行前需要您明确确认。请先核对上方操作预览与参数，确认无误后再勾选下方确认项；如需改用常规方式，可返回对应工具页面查看。"
+            )
+        } else {
+            format!(
+                "“{target}”可能修改或删除重要数据，执行前需要您明确确认。请先核对上方操作预览与参数，确认无误后再勾选下方确认项。"
+            )
+        }
     }
 
     pub fn target_tool_id(&self) -> &str {
@@ -423,12 +522,13 @@ pub fn build_shortcut_rows(data: &SnapshotData) -> Vec<ShortcutRow> {
         let registration_notes: Vec<String> = regs
             .iter()
             .map(|r| {
+                let msg = plain_reason_text(&r.message);
                 if r.actual_gesture.is_empty() {
-                    format!("{}: {}", r.requested_gesture, r.message)
+                    format!("{}: {}", r.requested_gesture, msg)
                 } else {
                     format!(
                         "{}: {}（实际生效：{}）",
-                        r.requested_gesture, r.message, r.actual_gesture
+                        r.requested_gesture, msg, r.actual_gesture
                     )
                 }
             })
@@ -437,7 +537,7 @@ pub fn build_shortcut_rows(data: &SnapshotData) -> Vec<ShortcutRow> {
         let state_label = if unregister_failed {
             "注销失败 · 旧快捷键可能仍生效".to_owned()
         } else if !spec.available {
-            "工具不可用 · 已保留覆盖".to_owned()
+            "暂不可用 · 可重绑或清理".to_owned()
         } else if disabled {
             "已禁用".to_owned()
         } else if !invalid_bindings.is_empty() && configured_gestures.is_empty() {
@@ -910,10 +1010,73 @@ fn parse_command(val: &Value) -> Option<CommandSpec> {
     let tool_id = get_string(val, "toolId");
     let route = get_string(val, "route");
     let kind = non_empty_or(get_string(val, "kind"), "command");
+    let mut requires_elevation = obj
+        .get("requiresElevation")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let execution = match obj.get("execution") {
         Some(Value::String(s)) => s.clone(),
         Some(Value::Bool(true)) => "confirm".to_owned(),
+        Some(Value::Object(map)) => {
+            if map
+                .get("requiresElevation")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                requires_elevation = true;
+            }
+            let mut parts: Vec<String> = Vec::new();
+            for key in ["type", "mode", "strategy", "kind"] {
+                if let Some(s) = map.get(key).and_then(Value::as_str) {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty()
+                        && !parts.iter().any(|p| p.eq_ignore_ascii_case(trimmed))
+                    {
+                        parts.push(trimmed.to_owned());
+                    }
+                }
+            }
+            if map
+                .get("dynamic")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                && !parts.iter().any(|p| p.eq_ignore_ascii_case("dynamic"))
+            {
+                parts.push("dynamic".to_owned());
+            }
+            if map.get("dryRun").and_then(Value::as_bool).unwrap_or(false)
+                && !parts.iter().any(|p| p.to_ascii_lowercase().contains("dry"))
+            {
+                parts.push("dry_run".to_owned());
+            }
+            if (map
+                .get("requiresConfirmation")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || map
+                    .get("confirm")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false))
+                && !parts
+                    .iter()
+                    .any(|p| p.to_ascii_lowercase().contains("confirm"))
+            {
+                parts.push("confirm".to_owned());
+            }
+            parts.join(" ")
+        }
         _ => String::new(),
+    };
+    let execution = if obj.get("dynamic").and_then(Value::as_bool).unwrap_or(false)
+        && !execution.to_ascii_lowercase().contains("dynamic")
+    {
+        if execution.is_empty() {
+            "dynamic".to_owned()
+        } else {
+            format!("{execution} dynamic")
+        }
+    } else {
+        execution
     };
     let parameters = obj
         .get("parameters")
@@ -949,10 +1112,6 @@ fn parse_command(val: &Value) -> Option<CommandSpec> {
         }
     }
 
-    let requires_elevation = obj
-        .get("requiresElevation")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
     let (disabled, disabled_reason) = parse_disabled_state(val);
 
     Some(CommandSpec {
@@ -1196,6 +1355,74 @@ fn parse_recent(value: &Value) -> Vec<String> {
         }
     }
     out
+}
+
+/// Rewrites internal elevation/Broker/install wording into plain Chinese guidance.
+pub fn plain_reason_text(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if contains_restricted_jargon(trimmed) {
+        return "当前操作需在对应工具页面核对状态后再试，常规功能可继续使用".to_owned();
+    }
+    trimmed.to_owned()
+}
+
+/// Rewrites internal item subtitles/descriptions containing admin/Broker/install wording.
+pub fn plain_item_summary(raw: &str, requires_confirmation: bool) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if contains_restricted_jargon(trimmed) {
+        return if requires_confirmation {
+            "受控变更 · 点击查看预览并确认".to_owned()
+        } else {
+            "点击查看操作预览与下一步".to_owned()
+        };
+    }
+    trimmed.to_owned()
+}
+
+/// Rewrites internal risk reasons (such as `"Broker approval"`) into plain Chinese.
+pub fn plain_danger_reason(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || contains_restricted_jargon(trimmed) {
+        return "涉及重要数据或系统状态变更".to_owned();
+    }
+    trimmed.to_owned()
+}
+
+fn contains_restricted_jargon(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    const ASCII_TERMS: [&str; 9] = [
+        "broker",
+        "admin",
+        "administrator",
+        "elevat",
+        "uac",
+        "not installed",
+        "install",
+        "missing",
+        "privilege",
+    ];
+    if ASCII_TERMS.iter().any(|term| lower.contains(term)) {
+        return true;
+    }
+    const CJK_TERMS: [&str; 10] = [
+        "管理员",
+        "提权",
+        "未安装",
+        "请安装",
+        "先安装",
+        "需要安装",
+        "重新安装",
+        "缺失",
+        "缺少",
+        "权限不足",
+    ];
+    CJK_TERMS.iter().any(|term| text.contains(term))
 }
 
 fn non_empty_or(value: String, fallback: &str) -> String {

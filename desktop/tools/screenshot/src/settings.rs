@@ -28,12 +28,12 @@ pub fn settings_schema_json() -> Value {
                 "title": "截图程序",
                 "enum": ["auto", "kuaika", "native"],
                 "default": "auto",
-                "description": "auto：Windows/macOS 使用 Snow Shot，Linux 使用 Flameshot；kuaika：快咔；native：内置原生截图与标注。"
+                "description": "auto：优先使用已有的外部截图程序，否则自动使用内置原生截图；kuaika：快咔；native：内置原生截图与标注。"
             },
             "executablePath": {
                 "type": "string",
                 "title": "截图程序路径",
-                "description": "留空则自动查找所选程序。快咔可指定可执行文件、macOS .app 或 Linux AppImage；平台默认使用 Snow Shot / Flameshot。",
+                "description": "留空则自动查找；未找到外部程序时自动使用内置原生截图。快咔可指定可执行文件、macOS .app 或 Linux AppImage。",
                 "default": ""
             },
             "launchWithMyPowerTools": {

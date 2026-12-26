@@ -1,83 +1,58 @@
-# MyPowerTools Windows Packaging (Rust Native)
+# MyPowerTools Windows packaging
 
-This directory defines the Rust-native Windows release layout, staging script, and
-Inno Setup wrapper for MyPowerTools with **zero .NET dependencies**.
+## What ships
 
-## Required Flat Root Layout
+`layout-spec.json` lists the ten required Windows x64 executables. The CPUI desktop, resident core, command line, broker, remap helper, transfer MCP, web host, updater, screenshot tool and maintenance client are native Rust programs. The screenshot and maintenance binaries are required on every new build. Existing eight- and nine-program native builds are recognized as upgrade sources.
 
-`layout-spec.json` defines the 8 required compiled Rust executables placed directly at
-the release root:
+`stage-windows-release.ps1` validates an isolated directory of release binaries and writes a flat native payload. Keep the Cargo cache, PDBs, build tools, user data and signing material outside it. The offline Python and Android assets have their own staging directory. The full Windows installer needs both directories.
 
-- `MyPowerTools.exe`
-- `mpt-core.exe`
-- `mpt.exe`
-- `mpt-broker.exe`
-- `mpt-remap.exe`
-- `mpt-transfer-mcp.exe`
-- `mpt-web.exe`
-- `mpt-updater.exe`
+## Build and verify
 
-Optional root executable (`optionalRootExecutables`):
-
-- `mpt-capture.exe` — staged and verified **only** when present in `-BinaryDir`
-  (omitted cleanly when not built; never required).
-
-## Staging a Release
-
-`stage-windows-release.ps1` takes a compiled binary directory and stages the layout
-atomically:
+Build from `desktop` with the pinned Rust toolchain. Use the repository's synchronized checkout and public deployment script for local installation.
 
 ```powershell
-pwsh -NoLogo -NoProfile -NonInteractive -File desktop/packaging/windows/stage-windows-release.ps1 `
-  -BinaryDir target/x86_64-pc-windows-msvc/release `
-  -OutputDir artifacts/release/win-x64-rust `
-  -Version 1.0.0 `
-  -Channel stable `
-  -CreateZip `
-  -AllowUnsigned
+$spec = Get-Content -Raw -LiteralPath .\packaging\windows\layout-spec.json | ConvertFrom-Json
+$bins = foreach ($name in $spec.rootExecutables) {
+    '--bin'
+    [IO.Path]::GetFileNameWithoutExtension($name)
+}
+cargo build --release --locked --features mpt-screenshot/capture-bin @bins
+cargo test --workspace --all-features --all-targets --no-fail-fast --locked
 ```
 
-The script enforces:
-
-1. All 8 required root executables exist and are ordinary files (no symlinks).
-2. Optional `mpt-capture.exe` is staged only when present, and passes the same
-   non-symlink and zero-CLR checks.
-3. Zero forbidden .NET directories (`Runtime/dotnet`, `shared/Microsoft.*`, `host/fxr`).
-4. Zero forbidden .NET files (`hostfxr.dll`, `coreclr.dll`, `clrjit.dll`,
-   `*.runtimeconfig.json`, `*.deps.json`, `MyPowerTools.*.dll`).
-5. PE header inspection rejecting any `.exe` or `.dll` containing a CLR COM descriptor.
-6. No private key material (`*private*`, `*.key`, `*.pem`, `*.pfx`) may be staged.
-7. Emits `build-provenance.json` (`schemaVersion: 3`, `runtime: "rust-native"`,
-   `dotnetRequired: false`) and deterministic `MyPowerTools-win-x64.manifest.json`.
-8. Performs **no** live downloads, **no** installs, and **no** signing. Unsigned
-   `channel-<channel>.json` is written only when `-AllowUnsigned` is explicitly passed.
-
-## Rust-Only Windows Dev Layout (Version-Pinned Subdirectories)
-
-`start-windows-dev-rust.ps1` updates a Rust-only Windows development layout **without**
-running any installer (`MyPowerTools.iss`, `install-windows.ps1`, `msiexec`, or
-`mpt-updater.exe install`) and **without** requiring any `.NET` runtime:
+From the repository root, point `$binDir` at a clean directory containing just the ten binaries. Supply local cache paths for an offline build. Use a fresh output directory for each job.
 
 ```powershell
-pwsh -NoLogo -NoProfile -NonInteractive -File desktop/packaging/windows/start-windows-dev-rust.ps1 `
-  -BinaryDir target/x86_64-pc-windows-msvc/debug `
-  -Version 0.1.0
+$win = '.\desktop\packaging\windows'
+& "$win\stage-windows-release.ps1" -BinaryDir $binDir -OutputDir $nativeDir -Version $version -Channel local
+& '.\scripts\stage-tool-runtimes.ps1' -Offline -PublishRoot $runtimeDir -PythonRuntimeSource $pythonDir -DoubaoVenvSource $doubaoDir -PlatformToolsSource $platformTools
+& "$win\test-runtime-layout.ps1" -SelfTest
+& "$win\test-runtime-layout.ps1" -Root $runtimeDir
+& "$win\test-staging-paths.ps1"
+& $iscc "/DMyAppVersion=$version" "/DMyStagedDir=$nativeDir" "/DMyRuntimeDir=$runtimeDir" "/DMyOutputDir=$outDir" "/DMyReleaseChannel=local" "$win\MyPowerTools.iss"
 ```
 
-By default it stages into `%LOCALAPPDATA%\Programs\MyPowerTools\app-<Version>` (or a
-validated relative `-AppSubdir`, or flat root with `-Flat`), writes
-`dev-update.manifest.json` (`installerExecuted: false`, `runtime: "rust-native"`) and
-`active-version.json` (no symlinks/junctions), preserves `%LOCALAPPDATA%\MyPowerTools`,
-and verifies `mpt-capture.exe` only when staged. Pass `-SkipProcessStop -NoOpenShell`
-for isolated offline verification or `-DryRun` to inspect the plan without writing disk.
+Use absolute paths with Inno Setup. The local channel is for verification. The release stage refuses .NET artifacts and links. Runtime verification checks the separate offline dependency tree for unwanted files, credentials, missing entry points, managed binaries and reparse points.
 
-## Installer & Upgrade Flow
+For local use, an optional personal AudioRelay cache can live in ignored `artifacts/runtime-cache/AudioRelay-0.27.5/app`. The development installer checks its content against the pinned set of unmodified application files before placing it alongside MPT in the current user's Programs directory. It preserves an existing client and excludes the driver installer. AudioRelay has its own runtime and is excluded from MPT packages and OTA payloads.
 
-- `MyPowerTools.iss`: Inno Setup 6 wrapper sharing the legacy `AppId` and `SetupMutex`
-  so upgrades safely stop old `.NET` / Rust processes, back up legacy `.NET` installs to
-  `MyPowerTools.__legacy_backup__.<timestamp>`, write `ota-state/installed-release.json`,
-  and preserve `%LOCALAPPDATA%\MyPowerTools` user data on both upgrade and uninstall.
-- `mpt-updater.exe ui`: native CPUI `=0.4.3` Windows install/upgrade wizard backed by
-  the `mpt-updater` Rust crate (`desktop/apps/updater/`), enforcing Ed25519 signature
-  verification (`ed25519-dalek`), downgrade protection, explicit user consent, backup +
-  rollback, and interrupted transaction recovery.
+## Windows enrollment
+
+The installer runs as the interactive user. During the first installation it starts `mpt-maintenance.exe --ensure` and waits for Windows consent. Windows registers `MyPowerToolsMaintenance` in the Service Control Manager as an on-demand LocalService program. It exits when the check finishes. It accepts no arbitrary service arguments. The current user can query and start this fixed service. No password or administrator token is stored.
+
+Later installations select `--update` when either an installed maintenance client or a protected enrollment record exists. That entry point cannot launch an elevation dialog. The maintenance service verifies the enrollment, existing image, installation owner and protected sequence. A broken registration stops the replacement before the current desktop is closed. `--status` reports only enrollment state and sequence. `--preflight` is read-only.
+
+A regular desktop update replaces files under the user's Programs directory. Only an authentic newer maintenance package can replace the component inside the service-controlled payload directory. The initial bootstrap stays fixed. To prepare a new package, use the separate offline packaging binary.
+
+```text
+mpt-maintenance-envelope prepare <image> <sequence> <new-header>
+mpt-maintenance-envelope assemble <image> <sequence> <detached-signature> <new-package>
+```
+
+Sign the exact 52-byte header with the release team's existing Ed25519 signing workflow. Supply the binary 64-byte detached signature to `assemble`. Pass the resulting file to `stage-windows-release.ps1 -MaintenancePackage` alongside the matching executable. The native client and the service each verify the signed header and payload. A local build without a newly signed package retains the already enrolled protected version.
+
+## Local operation and recovery
+
+Use `scripts/Start-MyPowerTools-Dev.ps1 -Rust -Configuration Release -PrepareRustUpdate` to build, verify the ten hashes and check the planned installation mode without switching applications or requesting elevation. The corresponding `-ReplaceCurrent` action stops the installed application after preflight, preserves the user's profile and transfer identity, restores active services, and checks the live desktop. A failed live switch restores the previous application. Use `-RollbackRust` for an explicit rollback. `-RepairRustComponents` restores shared runtime assets using the recorded installation transaction.
+
+The standard Inno installer retains the existing AppId. It keeps the user's data directory and previous startup preferences. Signed OTA updates reopen the desktop or resident core when that process was closed by the update. An incomplete rollback leaves a transaction marker for recovery.

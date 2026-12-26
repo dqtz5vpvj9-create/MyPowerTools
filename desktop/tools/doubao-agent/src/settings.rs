@@ -39,8 +39,28 @@ pub struct ResolvedPaths {
 
 impl ResolvedPaths {
     pub fn from_root(root: &Path) -> Self {
-        let runtime_root = non_empty_env_path("DOUBAO_COMPUTER_USE_ROOT")
-            .unwrap_or_else(|| root.join("runtime"));
+        let exe_dir = current_exe_dir();
+        Self::from_root_with_exe_dir_and_env(
+            root,
+            exe_dir.as_deref(),
+            non_empty_env_path("DOUBAO_COMPUTER_USE_ROOT"),
+        )
+    }
+
+    pub fn from_root_with_exe_dir(root: &Path, exe_dir: Option<&Path>) -> Self {
+        Self::from_root_with_exe_dir_and_env(
+            root,
+            exe_dir,
+            non_empty_env_path("DOUBAO_COMPUTER_USE_ROOT"),
+        )
+    }
+
+    pub fn from_root_with_exe_dir_and_env(
+        root: &Path,
+        exe_dir: Option<&Path>,
+        env_runtime_override: Option<PathBuf>,
+    ) -> Self {
+        let (runtime_root, _) = resolve_runtime_root(root, exe_dir, env_runtime_override);
         let secret_file = non_empty_env_path("DOUBAO_COMPUTER_USE_ENV")
             .unwrap_or_else(|| root.join("secrets").join("doubao-computer-use.env"));
         let logs_dir = root.join("logs");
@@ -58,12 +78,225 @@ impl ResolvedPaths {
             cache_dir: root.join("cache"),
         }
     }
+
+    /// Classifies where `runtime_root` originated (`"env"`, `"data-root"`, `"bundled"`, `"custom"`, or `"default"`).
+    pub fn runtime_source(&self) -> &'static str {
+        if let Some(env_root) = non_empty_env_path("DOUBAO_COMPUTER_USE_ROOT")
+            && paths_equal_os(&self.runtime_root, &env_root)
+        {
+            return "env";
+        }
+        if path_starts_with_os(&self.runtime_root, &self.data_root) {
+            return if self.runtime_root.is_dir() {
+                "data-root"
+            } else {
+                "default"
+            };
+        }
+        if let Some(exe_dir) = current_exe_dir()
+            && paths_equal_os(&self.runtime_root, &exe_dir.join("Runtimes").join("Doubao"))
+        {
+            return "bundled";
+        }
+        if is_bundled_doubao_dir_name(&self.runtime_root) {
+            return "bundled";
+        }
+        "custom"
+    }
+}
+
+/// Returns `true` when `value` is non-empty after trimming and contains no NUL or line breaks.
+pub(crate) fn is_valid_path_text(value: &str) -> bool {
+    !value.trim().is_empty() && !value.chars().any(|ch| matches!(ch, '\0' | '\r' | '\n'))
+}
+
+/// Returns the parent directory of the running executable when available and absolute.
+pub(crate) fn current_exe_dir() -> Option<PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+        .filter(|dir| dir.is_absolute())
+}
+
+/// Resolves the Doubao runtime root without relying on the process working directory.
+///
+/// Order: explicit `DOUBAO_COMPUTER_USE_ROOT` override, complete `data_root/runtime`,
+/// bundled `<exe_dir>/Runtimes/Doubao` (complete first, then existing directory),
+/// existing `data_root/runtime`, and finally default `data_root/runtime`.
+pub(crate) fn resolve_runtime_root(
+    root: &Path,
+    exe_dir: Option<&Path>,
+    env_override: Option<PathBuf>,
+) -> (PathBuf, &'static str) {
+    if let Some(override_path) = env_override
+        && is_valid_path_text(&override_path.to_string_lossy())
+    {
+        return (override_path, "env");
+    }
+
+    let data_runtime = root.join("runtime");
+    if crate::platform::runtime_files_available_with_exe_dir(&data_runtime, None) {
+        return (data_runtime, "data-root");
+    }
+
+    if let Some(dir) = exe_dir
+        && dir.is_absolute()
+    {
+        let bundled = dir.join("Runtimes").join("Doubao");
+        if crate::platform::runtime_files_available_with_exe_dir(&bundled, Some(dir)) {
+            return (bundled, "bundled");
+        }
+        if bundled.is_dir() {
+            return (bundled, "bundled");
+        }
+    }
+
+    if data_runtime.is_dir() {
+        (data_runtime, "data-root")
+    } else {
+        (data_runtime, "default")
+    }
+}
+
+/// Strips Windows extended-length verbatim prefixes (`\\?\` / `\\?\UNC\`) for clean Python
+/// env vars and user-facing display while preserving the real path.
+pub(crate) fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let raw = path.to_string_lossy();
+        if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = raw.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    path.to_path_buf()
+}
+
+/// Component-wise containment check (case-insensitive on Windows).
+pub(crate) fn path_starts_with_os(path: &Path, base: &Path) -> bool {
+    let path_clean = strip_windows_verbatim_prefix(path);
+    let base_clean = strip_windows_verbatim_prefix(base);
+    let mut path_comps = path_clean.components();
+    for base_comp in base_clean.components() {
+        let Some(path_comp) = path_comps.next() else {
+            return false;
+        };
+        if cfg!(windows) {
+            if !path_comp
+                .as_os_str()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&base_comp.as_os_str().to_string_lossy())
+            {
+                return false;
+            }
+        } else if path_comp != base_comp {
+            return false;
+        }
+    }
+    true
+}
+
+pub(crate) fn paths_equal_os(left: &Path, right: &Path) -> bool {
+    let left_canon = fs::canonicalize(left).unwrap_or_else(|_| left.to_path_buf());
+    let right_canon = fs::canonicalize(right).unwrap_or_else(|_| right.to_path_buf());
+    path_starts_with_os(&left_canon, &right_canon) && path_starts_with_os(&right_canon, &left_canon)
+}
+
+fn is_bundled_doubao_dir_name(path: &Path) -> bool {
+    let name_matches = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("Doubao"));
+    let parent_matches = path
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("Runtimes"));
+    name_matches && parent_matches
+}
+
+/// Returns `true` when `path` should be treated as protected / read-only (outside `data_root`,
+/// inside the running app install folder, or under OS/application system directories).
+pub(crate) fn is_protected_path(path: &Path, data_root: &Path) -> bool {
+    let canon_path = fs::canonicalize(path).ok();
+    let canon_data = fs::canonicalize(data_root).ok();
+
+    let under_data_root = path_starts_with_os(path, data_root)
+        || match (canon_path.as_deref(), canon_data.as_deref()) {
+            (Some(p), Some(d)) => path_starts_with_os(p, d),
+            _ => false,
+        };
+    if !under_data_root {
+        return true;
+    }
+
+    let check_under = |root: &Path| {
+        path_starts_with_os(path, root)
+            || canon_path
+                .as_deref()
+                .is_some_and(|p| path_starts_with_os(p, root))
+            || fs::canonicalize(root).ok().is_some_and(|canon_root| {
+                path_starts_with_os(path, &canon_root)
+                    || canon_path
+                        .as_deref()
+                        .is_some_and(|p| path_starts_with_os(p, &canon_root))
+            })
+    };
+
+    if let Some(exe_dir) = current_exe_dir()
+        && check_under(&exe_dir)
+    {
+        return true;
+    }
+
+    #[cfg(windows)]
+    {
+        for key in [
+            "ProgramFiles",
+            "ProgramFiles(x86)",
+            "ProgramW6432",
+            "ProgramData",
+            "SystemRoot",
+            "WINDIR",
+        ] {
+            if let Some(val) = std::env::var_os(key).filter(|v| !v.is_empty())
+                && check_under(Path::new(&val))
+            {
+                return true;
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        for root in [
+            "/Applications",
+            "/System",
+            "/usr",
+            "/bin",
+            "/sbin",
+            "/Library",
+            "/opt",
+        ] {
+            if check_under(Path::new(root)) {
+                return true;
+            }
+        }
+    }
+
+    false
 }
 
 fn non_empty_env_path(key: &str) -> Option<PathBuf> {
-    std::env::var_os(key)
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
+    let raw = std::env::var_os(key)?;
+    let text = raw.to_string_lossy();
+    let trimmed = text.trim();
+    if !is_valid_path_text(trimmed) {
+        return None;
+    }
+    Some(PathBuf::from(trimmed))
 }
 
 /// Validates and normalizes `plannerApiBaseUrl`.

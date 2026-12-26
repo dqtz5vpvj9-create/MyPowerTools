@@ -12,7 +12,8 @@ use crate::gesture::{
     replace_platform_bindings,
 };
 use crate::model::{
-    ShortcutRow, ShortcutSpec, SnapshotData, build_shortcut_rows, preview_conflict_resolution,
+    ShortcutRow, ShortcutSpec, SnapshotData, build_shortcut_rows, plain_reason_text,
+    preview_conflict_resolution,
 };
 use crate::search;
 use crate::theme::{hover_row_bg, inset_bg, selected_row_bg, selected_row_border};
@@ -299,7 +300,8 @@ impl ShortcutsState {
                     });
 
                 if !data.error.is_empty() {
-                    ui.alert(&data.error).danger().title("配置错误");
+                    let err_text = plain_reason_text(&data.error);
+                    ui.alert(&err_text).danger().title("配置错误");
                 }
 
                 // Filter & actions toolbar.
@@ -739,7 +741,8 @@ impl ShortcutsState {
                 });
             ui.text(&spec.id).text_sm().mono().muted();
             if !spec.description.is_empty() {
-                ui.text(&spec.description).text_sm().muted();
+                let desc = plain_reason_text(&spec.description);
+                ui.text(&desc).text_sm().muted();
             }
             ui.row().gap(6).flex_wrap().children(|ui| {
                 ui.badge(spec.scope_label());
@@ -747,12 +750,17 @@ impl ShortcutsState {
                     ui.badge("允许在文本框中触发").primary();
                 }
                 if !spec.available {
-                    ui.badge("未安装 / 不可用").warning();
+                    ui.badge("暂不可用 · 可重绑").warning();
                 }
             });
         });
 
         // Native registration feedback, invalid bindings, unregister failure, and precedence.
+        if !spec.available {
+            ui.alert("此快捷键对应的操作当前暂不可用，原有绑定已保留。可点击“录制按键”重新绑定，或点击“恢复默认”清理该覆盖。")
+                .warning()
+                .title("暂不可用 · 可修复");
+        }
         if row.unregister_failed {
             ui.alert("旧快捷键注销失败，操作系统中可能仍保留原有绑定。")
                 .danger()

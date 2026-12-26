@@ -13,7 +13,7 @@ mod sidebar;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use cpui::{Color, IconName, Rect, Side, Ui};
+use cpui::{Color, FileDialog, FileDialogOutcome, IconName, Rect, Side, Ui};
 use serde_json::{Value, json};
 
 use crate::commands;
@@ -155,6 +155,7 @@ pub struct Page {
     last_event_seq: u64,
     pending_refresh: u8,
     after_apply_pending: bool,
+    receiving_prefers_legacy: bool,
 }
 
 impl Page {
@@ -455,7 +456,120 @@ impl Page {
         self.narrow_chat_open = true;
     }
 
+    pub(crate) fn is_receiving(&self) -> bool {
+        if self.receiving_prefers_legacy {
+            self.state.legacy.receiving
+        } else if self.state.assistant.loaded {
+            self.state.assistant.receiving
+        } else {
+            self.state.legacy.receiving
+        }
+    }
+
+    pub(crate) fn is_tailnet_listener_running(&self) -> bool {
+        if self.receiving_prefers_legacy {
+            self.state.legacy.tailnet_listener
+        } else if self.state.assistant.loaded {
+            self.state.assistant.tailnet_listener
+        } else {
+            self.state.legacy.tailnet_listener
+        }
+    }
+
+    pub(crate) fn receive_directory_text(&self) -> &str {
+        let form = self.forms.adv_receive_dir.trim();
+        if !form.is_empty() {
+            form
+        } else {
+            self.state.legacy.receive_directory.trim()
+        }
+    }
+
+    pub(crate) fn target_requires_pairing(&self) -> bool {
+        self.active_target_device_id.as_deref().is_some_and(|id| {
+            self.state
+                .remembered_devices()
+                .into_iter()
+                .find(|d| d.device_id == id)
+                .is_some_and(|d| d.requires_pairing || !d.can_private_message)
+        })
+    }
+
+    pub(crate) fn has_delivery_target(&self) -> bool {
+        if self.active_target_device_id.is_some() {
+            return !self.target_requires_pairing();
+        }
+        let identity = &self.state.assistant.identity;
+        (identity.public_state() == "public" && identity.authorization_error.is_empty())
+            || identity.linked
+    }
+
+    pub(crate) fn build_receive_settings_args(&self) -> Result<Value, &'static str> {
+        let mut args = serde_json::Map::new();
+        let device_id = self.forms.adv_device_id.trim();
+        if !device_id.is_empty() {
+            args.insert("deviceId".to_owned(), json!(device_id));
+        }
+        let receive_dir = self.forms.adv_receive_dir.trim();
+        if !receive_dir.is_empty() {
+            args.insert("receiveDirectory".to_owned(), json!(receive_dir));
+        }
+        args.insert(
+            "listenAddress".to_owned(),
+            json!(self.forms.adv_listen_ip.trim()),
+        );
+        let max_gib = self.forms.adv_max_gib_text.trim();
+        if !max_gib.is_empty() {
+            match max_gib.parse::<i64>() {
+                Ok(gib) if (1..=1024).contains(&gib) => {
+                    args.insert("maxReceiveGiB".to_owned(), json!(gib));
+                }
+                _ => return Err("接收上限请填写 1 到 1024 之间的整数。"),
+            }
+        }
+        Ok(Value::Object(args))
+    }
+
+    fn attachment_notice(&self, verb: &str, added: usize, noun: &str) -> String {
+        if self.active_target_device_id.is_some() {
+            if self.target_requires_pairing() {
+                format!("已{verb} {added} {noun}；发送给该设备前需先完成配对。")
+            } else {
+                format!("已{verb} {added} {noun}，点发送。")
+            }
+        } else if !self.has_delivery_target() {
+            format!("已{verb} {added} {noun}；未连接设备前仅暂存本机，送达对方需先添加设备。")
+        } else {
+            format!("已{verb} {added} {noun}，点发送。")
+        }
+    }
+
     fn after_snapshot_applied(&mut self, cmd: &str) {
+        let is_legacy_inspect = cmd == commands::INSPECT
+            || (cmd.is_empty()
+                && self.state.meta.error.is_empty()
+                && self.last_snapshot.get("settings").is_some()
+                && self.last_snapshot.get("peers").is_some());
+        let is_assistant_inspect = matches!(cmd, commands::ASSISTANT_INSPECT | commands::ASSISTANT_SYNC)
+            || (cmd.is_empty()
+                && self.state.meta.error.is_empty()
+                && self.last_snapshot.get("identity").is_some()
+                && self.last_snapshot.get("items").is_some());
+        if is_legacy_inspect {
+            self.receiving_prefers_legacy = true;
+        } else if is_assistant_inspect {
+            self.receiving_prefers_legacy = false;
+        }
+        if self.sheet == SheetKind::Receive
+            && matches!(
+                cmd,
+                commands::CONFIGURE | commands::RECEIVE_START | commands::RECEIVE_STOP
+            )
+            && !self.state.last_notice_is_error
+            && !self.state.last_notice.is_empty()
+        {
+            self.set_sheet_feedback(self.state.last_notice.clone(), false);
+        }
         if cmd == commands::ASSISTANT_SEND && !self.state.last_notice_is_error {
             self.forms.composer_text.clear();
             self.forms.attachments.clear();
@@ -512,7 +626,7 @@ impl Page {
                     .unwrap_or_default();
             }
         }
-        if cmd == commands::INSPECT && !self.forms.adv_settings_seeded {
+        if is_legacy_inspect && !self.forms.adv_settings_seeded {
             self.forms.adv_settings_seeded = true;
             self.forms.adv_receive_dir = self.state.legacy.receive_directory.clone();
             self.forms.adv_device_id = self.state.legacy.local_device_id.clone();
@@ -547,42 +661,79 @@ impl Page {
     }
 
     fn poll_file_dialogs(&mut self, ui: &mut Ui<'_>) {
-        if let Some(paths) = ui.file_dialog_result(FILE_DIALOG_ATTACH_FILES) {
-            let added = add_unique_paths(&mut self.forms.attachments, paths);
-            if added > 0 {
-                self.forms.draft_dirty = true;
-                self.set_notice(format!("已添加 {added} 个文件，点发送。"), false);
+        match ui.file_dialog_outcome(FILE_DIALOG_ATTACH_FILES) {
+            Some(FileDialogOutcome::Chosen(paths)) => {
+                let added = add_unique_paths(&mut self.forms.attachments, paths);
+                if added > 0 {
+                    self.forms.draft_dirty = true;
+                    let msg = self.attachment_notice("添加", added, "个文件");
+                    self.set_notice(msg, false);
+                }
             }
-        }
-        if let Some(paths) = ui.file_dialog_result(FILE_DIALOG_ATTACH_IMAGES) {
-            let added = add_unique_paths(&mut self.forms.attachments, paths);
-            if added > 0 {
-                self.forms.draft_dirty = true;
-                self.set_notice(format!("已添加 {added} 张图片，点发送。"), false);
+            Some(FileDialogOutcome::Unavailable) => {
+                self.set_notice("未能打开系统文件选择框，可直接把文件拖入窗口。", true);
             }
+            _ => {}
         }
-        if let Some(paths) = ui.file_dialog_result(FILE_DIALOG_RECEIVE_DIR)
-            && let Some(dir) = paths.first()
-        {
-            let text = dir.to_string_lossy().into_owned();
-            if !text.is_empty() {
-                self.forms.adv_receive_dir = text.clone();
-                self.emit(commands::CONFIGURE, json!({ "receiveDirectory": text }));
+        match ui.file_dialog_outcome(FILE_DIALOG_ATTACH_IMAGES) {
+            Some(FileDialogOutcome::Chosen(paths)) => {
+                let added = add_unique_paths(&mut self.forms.attachments, paths);
+                if added > 0 {
+                    self.forms.draft_dirty = true;
+                    let msg = self.attachment_notice("添加", added, "张图片");
+                    self.set_notice(msg, false);
+                }
             }
-        }
-        if let Some(paths) = ui.file_dialog_result(FILE_DIALOG_DROP_FILE)
-            && let Some(file) = paths.first()
-        {
-            self.forms.drop_file_path = file.to_string_lossy().into_owned();
-        }
-        if let Some(paths) = ui.file_dialog_result(FILE_DIALOG_ADVANCED_FILES) {
-            let added = add_unique_paths(&mut self.forms.adv_files, paths);
-            if added > 0 {
-                self.set_notice(
-                    format!("已添加 {added} 个文件（共 {} 个）。", self.forms.adv_files.len()),
-                    false,
-                );
+            Some(FileDialogOutcome::Unavailable) => {
+                self.set_notice("未能打开图片选择框，可直接把图片拖入窗口。", true);
             }
+            _ => {}
+        }
+        match ui.file_dialog_outcome(FILE_DIALOG_RECEIVE_DIR) {
+            Some(FileDialogOutcome::Chosen(paths)) => {
+                if let Some(dir) = paths.first() {
+                    let text = dir.to_string_lossy().into_owned();
+                    if !text.is_empty() {
+                        self.forms.adv_receive_dir = text.clone();
+                        self.emit(commands::CONFIGURE, json!({ "receiveDirectory": text }));
+                    }
+                }
+            }
+            Some(FileDialogOutcome::Unavailable) => {
+                let msg = "未能打开文件夹选择框，可在“接收设置”中直接填写保存路径。";
+                if self.sheet == SheetKind::Receive {
+                    self.set_sheet_feedback(msg, true);
+                } else {
+                    self.set_notice(msg, true);
+                }
+            }
+            _ => {}
+        }
+        match ui.file_dialog_outcome(FILE_DIALOG_DROP_FILE) {
+            Some(FileDialogOutcome::Chosen(paths)) => {
+                if let Some(file) = paths.first() {
+                    self.forms.drop_file_path = file.to_string_lossy().into_owned();
+                }
+            }
+            Some(FileDialogOutcome::Unavailable) => {
+                self.set_sheet_feedback("未能打开文件选择框，可直接把文件拖入窗口或填写路径。", true);
+            }
+            _ => {}
+        }
+        match ui.file_dialog_outcome(FILE_DIALOG_ADVANCED_FILES) {
+            Some(FileDialogOutcome::Chosen(paths)) => {
+                let added = add_unique_paths(&mut self.forms.adv_files, paths);
+                if added > 0 {
+                    self.set_notice(
+                        format!("已添加 {added} 个文件（共 {} 个）。", self.forms.adv_files.len()),
+                        false,
+                    );
+                }
+            }
+            Some(FileDialogOutcome::Unavailable) => {
+                self.set_notice("未能打开系统文件选择框，可直接把文件拖入窗口。", true);
+            }
+            _ => {}
         }
     }
 
@@ -608,7 +759,8 @@ impl Page {
             let added = add_unique_paths(&mut self.forms.attachments, &paths);
             if added > 0 {
                 self.forms.draft_dirty = true;
-                self.set_notice(format!("已拖入 {added} 个附件，点发送。"), false);
+                let msg = self.attachment_notice("拖入", added, "个附件");
+                self.set_notice(msg, false);
             }
         }
     }
@@ -802,6 +954,86 @@ pub(crate) fn spacer_line_label(ui: &mut Ui<'_>, label: &str, value: &str) {
             ui.text(label).text_sm().muted();
             ui.text(value).text_sm().truncate();
         });
+}
+
+pub(crate) fn draw_receive_settings_fields(
+    page: &mut Page,
+    ui: &mut Ui<'_>,
+    in_sheet: bool,
+) {
+    ui.row().w_fill().gap(6).items_end().children(|ui| {
+        ui.field("收件 / 下载保存路径").children(|ui| {
+            ui.text_input(&mut page.forms.adv_receive_dir)
+                .placeholder("选择或输入本地绝对路径")
+                .w_fill();
+        });
+        if ui
+            .button("选目录")
+            .icon(IconName::FolderOpen)
+            .outline()
+            .small()
+            .clicked()
+        {
+            ui.show_file_dialog(
+                FILE_DIALOG_RECEIVE_DIR,
+                FileDialog::open_folder().title("选择接收文件夹"),
+            );
+        }
+    });
+    if in_sheet {
+        ui.field("本机收件箱名称").children(|ui| {
+            ui.text_input(&mut page.forms.adv_device_id).w_fill();
+        });
+        ui.field("本机 Tailscale IP").children(|ui| {
+            ui.text_input(&mut page.forms.adv_listen_ip)
+                .placeholder("留空自动识别")
+                .w_fill();
+        });
+        ui.field("接收上限 (GiB)").children(|ui| {
+            ui.text_input(&mut page.forms.adv_max_gib_text)
+                .placeholder("1–1024")
+                .w(120);
+        });
+    } else {
+        ui.row().w_fill().gap(8).children(|ui| {
+            ui.field("本机收件箱名称").children(|ui| {
+                ui.text_input(&mut page.forms.adv_device_id).w(180);
+            });
+            ui.field("本机 Tailscale IP").children(|ui| {
+                ui.text_input(&mut page.forms.adv_listen_ip)
+                    .placeholder("留空自动识别")
+                    .w(180);
+            });
+            ui.field("接收上限 (GiB)").children(|ui| {
+                ui.text_input(&mut page.forms.adv_max_gib_text)
+                    .placeholder("1–1024")
+                    .w(90);
+            });
+        });
+    }
+    if ui
+        .button("保存设置")
+        .primary()
+        .small()
+        .disabled(page.state.meta.busy)
+        .clicked()
+    {
+        match page.build_receive_settings_args() {
+            Ok(args) => {
+                if in_sheet {
+                    page.clear_sheet_feedback();
+                }
+                page.emit(commands::CONFIGURE, args);
+            }
+            Err(msg) => {
+                if in_sheet {
+                    page.set_sheet_feedback(msg, true);
+                } else {
+                    page.set_notice(msg, true);
+                }
+            }
+        }
+    }
 }
 
 pub(crate) fn copy_code_button(ui: &mut Ui<'_>, label: &str, value: &str) -> bool {
@@ -1205,5 +1437,193 @@ mod tests {
         assert!(host.page.forms.cloud_account_id.is_empty());
         assert!(host.emitted.is_empty());
         assert_no_cookies(&ctx.accessibility(), &secrets);
+    }
+
+    #[test]
+    fn initial_transfer_local_actions() {
+        use cpui::accesskit::{Action, ActionRequest, Role, TreeId};
+        use cpui::{App, Context, FileDialogKind, FrameOutput, Offscreen, Theme};
+
+        struct TempDir(PathBuf);
+        impl TempDir {
+            fn new() -> Self {
+                let path = std::env::temp_dir().join(format!(
+                    "mpt-ft-local-actions-{}",
+                    std::process::id()
+                ));
+                let _ = std::fs::remove_dir_all(&path);
+                std::fs::create_dir_all(&path).expect("create temp dir");
+                Self(path)
+            }
+        }
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        struct Host {
+            page: Page,
+            snapshot: Value,
+            emitted: Vec<(String, Value)>,
+        }
+        impl App for Host {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                if let Some(cmd) = self.page.show(ui, &self.snapshot) {
+                    self.emitted.push(cmd);
+                }
+            }
+        }
+
+        let click_label =
+            |ctx: &mut Context, target: &mut Offscreen, host: &mut Host, label: &str| -> FrameOutput {
+                let tree = ctx.accessibility();
+                let (node_id, _) = tree
+                    .nodes
+                    .iter()
+                    .find(|(_, node)| node.role() == Role::Button && node.label() == Some(label))
+                    .unwrap_or_else(|| panic!("missing button '{label}'"));
+                assert!(ctx.accessibility_action(ActionRequest {
+                    action: Action::Click,
+                    target_tree: TreeId::ROOT,
+                    target_node: *node_id,
+                    data: None,
+                }));
+                ctx.frame(target, host)
+            };
+
+        let temp = TempDir::new();
+        let receive_dir = temp.0.join("incoming");
+        std::fs::create_dir_all(&receive_dir).expect("create receive dir");
+        let sample_file = temp.0.join("report.txt");
+        std::fs::write(&sample_file, b"local pick fixture").expect("write sample file");
+        let receive_dir_str = receive_dir.to_string_lossy().into_owned();
+        let sample_file_str = sample_file.to_string_lossy().into_owned();
+
+        let mut target = Offscreen::new(960.0, 680.0, 1.0).expect("offscreen target");
+        let mut theme = Theme::light();
+        theme.motion = 0.0;
+        let mut ctx = Context::new(theme);
+        let mut host = Host {
+            page: Page::new(),
+            snapshot: json!({
+                "_command": commands::INSPECT,
+                "_busy": false,
+                "localDeviceId": "pc-a1b2c3d4",
+                "localName": "Desktop",
+                "receiving": false,
+                "tailnetListener": false,
+                "openListRunning": false,
+                "adminUrl": "",
+                "busy": false,
+                "settings": {
+                    "deviceId": "pc-a1b2c3d4",
+                    "receiveDirectory": receive_dir_str,
+                    "listenAddress": "",
+                    "webDavUrl": "",
+                    "username": "",
+                    "maxReceiveGiB": 20,
+                    "peers": []
+                },
+                "peers": [],
+                "cloud": { "configured": false, "reachable": false, "message": "" }
+            }),
+            emitted: Vec::new(),
+        };
+
+        // Initial frame must render local receive controls and file picker without auto-starting
+        // a listener or upload, and without showing dead-end/admin/missing-runtime messaging.
+        let initial_out = ctx.frame(&mut target, &mut host);
+        assert!(initial_out.drawn);
+        assert!(host.emitted.is_empty());
+
+        let tree = ctx.accessibility();
+        assert!(tree.nodes.iter().any(|(_, n)| {
+            n.value().is_some_and(|v| v.contains("本机接收：已暂停"))
+        }));
+        assert!(tree.nodes.iter().any(|(_, n)| {
+            n.value().is_some_and(|v| v.contains("未连接其他设备") && v.contains("添加设备"))
+        }));
+        for forbidden in ["尚未加载会话", "未安装", "缺失", "管理员", "UAC"] {
+            assert!(
+                !tree.nodes.iter().any(|(_, n)| {
+                    n.value().is_some_and(|v| v.contains(forbidden))
+                        || n.label().is_some_and(|l| l.contains(forbidden))
+                }),
+                "unexpected dead-end or privileged text '{forbidden}'"
+            );
+        }
+        for label in ["允许接收", "接收设置", "文件"] {
+            assert!(
+                tree.nodes
+                    .iter()
+                    .any(|(_, n)| n.role() == Role::Button && n.label() == Some(label)),
+                "expected initial button '{label}'"
+            );
+        }
+
+        // Local receive toggle directly emits the real receive command.
+        click_label(&mut ctx, &mut target, &mut host, "允许接收");
+        assert_eq!(
+            host.emitted,
+            vec![(commands::RECEIVE_START.to_owned(), json!({}))]
+        );
+        host.emitted.clear();
+
+        // Actual send file picker opens directly on initial page without server setup or peer.
+        let picker_out = click_label(&mut ctx, &mut target, &mut host, "文件");
+        let (dialog_id, dialog) = picker_out.file_dialog.expect("file picker dialog");
+        assert_eq!(dialog.kind, FileDialogKind::OpenFiles);
+        assert_eq!(dialog.title.as_deref(), Some("选择要发送的文件"));
+
+        ctx.input.file_dialog = Some((dialog_id, vec![sample_file.clone()]));
+        ctx.frame(&mut target, &mut host);
+        assert_eq!(host.page.forms.attachments, vec![sample_file_str]);
+        assert!(host.emitted.is_empty());
+        assert!(ctx.accessibility().nodes.iter().any(|(_, n)| {
+            n.value()
+                .is_some_and(|v| v.contains("仅暂存本机") && v.contains("添加设备"))
+        }));
+
+        // Opening receive settings reuses established settings/limit fields seeded from inspect.
+        click_label(&mut ctx, &mut target, &mut host, "接收设置");
+        for _ in 0..2 {
+            ctx.frame(&mut target, &mut host);
+        }
+        assert_eq!(host.page.sheet, SheetKind::Receive);
+        assert_eq!(host.page.forms.adv_receive_dir, receive_dir_str);
+        assert_eq!(host.page.forms.adv_device_id, "pc-a1b2c3d4");
+        assert_eq!(host.page.forms.adv_max_gib_text, "20");
+        assert!(host.emitted.is_empty());
+
+        let folder_out = click_label(&mut ctx, &mut target, &mut host, "选目录");
+        let (_, folder_dialog) = folder_out.file_dialog.expect("receive folder dialog");
+        assert_eq!(folder_dialog.kind, FileDialogKind::OpenFolder);
+        assert_eq!(folder_dialog.title.as_deref(), Some("选择接收文件夹"));
+
+        // Invalid limit must not emit configure or claim success.
+        host.page.forms.adv_max_gib_text = "0".to_owned();
+        ctx.frame(&mut target, &mut host);
+        click_label(&mut ctx, &mut target, &mut host, "保存设置");
+        assert!(host.emitted.is_empty());
+        assert!(host.page.sheet_feedback_warning);
+        assert!(host.page.sheet_feedback.contains("1 到 1024"));
+
+        // Valid limit emits configure with established settings/limit fields.
+        host.page.forms.adv_max_gib_text = "12".to_owned();
+        ctx.frame(&mut target, &mut host);
+        click_label(&mut ctx, &mut target, &mut host, "保存设置");
+        assert_eq!(
+            host.emitted,
+            vec![(
+                commands::CONFIGURE.to_owned(),
+                json!({
+                    "deviceId": "pc-a1b2c3d4",
+                    "receiveDirectory": receive_dir_str,
+                    "listenAddress": "",
+                    "maxReceiveGiB": 12
+                }),
+            )]
+        );
     }
 }

@@ -7,7 +7,7 @@ use chrono::Utc;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
-use crate::common::{MODULE_ID, error_codes, is_required_check};
+use crate::common::{DEFAULT_ADB_PATH, MODULE_ID, error_codes, is_required_check};
 use crate::model::{
     AMAP_SECRET_NAME, FacadeSettings, Layout, ParsedStatus, RuntimeSettings, SMTP_SECRET_NAME,
     build_uri, check_raw_runtime_settings_json, read_bool, read_str, safe_uri_string,
@@ -20,8 +20,8 @@ use crate::probe::{
 };
 use crate::redaction::{redact_mpt, redact_path};
 use crate::service::{
-    apply_runtime_tasks, resolve_runtime_layout, restart_scheduled_task, run_energy_task_mode,
-    start_scheduled_task,
+    apply_runtime_tasks, resolve_runtime_layout_status, restart_scheduled_task,
+    run_energy_task_mode, start_scheduled_task,
 };
 use crate::state::{RootState, shared_state};
 use crate::store::{
@@ -177,6 +177,7 @@ async fn snapshot_get(
         "dashboardUrl": runtime.settings.dashboard_base_url(),
         "localConfig": facade.to_json(),
         "sourceRuntime": source_runtime_json(layout, &facade),
+        "runtime": runtime_status_json(layout, &facade),
         "settings": runtime.settings,
         "hasAmapKey": runtime.secrets.has_amap_key,
         "hasSmtpPassword": runtime.secrets.has_smtp_password,
@@ -210,6 +211,7 @@ async fn overview_refresh(
         "dashboardUrl": runtime.settings.dashboard_base_url(),
         "localConfig": facade.to_json(),
         "sourceRuntime": source_runtime_json(layout, &facade),
+        "runtime": runtime_status_json(layout, &facade),
         "settings": runtime.settings,
         "hasAmapKey": runtime.secrets.has_amap_key,
         "hasSmtpPassword": runtime.secrets.has_smtp_password,
@@ -242,7 +244,9 @@ async fn status_summary(
     )
     .await;
     let (energy_check, energy_online, energy_url) = check_energy_server(&client, &options).await;
-    let adb_check = check_adb(&options).await;
+    let mut adb_options = options.clone();
+    adb_options.adb_path = resolve_effective_adb_path(layout, &options);
+    let adb_check = check_adb(&adb_options).await;
 
     let checks = vec![service_check.clone(), energy_check.clone(), adb_check.clone()];
     let required_ok = checks
@@ -289,12 +293,13 @@ async fn status_summary(
         "service": service_check.to_json(),
         "dependencies": [energy_check.to_json(), adb_check.to_json()],
         "telemetry": telemetry,
+        "runtime": runtime_status_json(layout, &options),
         "rawStatus": status_json,
         "history": history,
         "nextAction": if required_ok {
             ""
         } else {
-            "Connect SmartBird hardware services or update settings with reachable endpoints."
+            "当前处于离线状态：可先查看和保存温控计划与设置，连接本机服务后点击重试。"
         }
     });
 
@@ -330,7 +335,7 @@ async fn events_list(
         "nextAction": if response.ok {
             ""
         } else {
-            "Expose SmartBird /api/events or keep the module in degraded event-source mode."
+            "当前暂未读取到事件流：可先查看本地配置与状态，服务连接后点击刷新事件。"
         }
     });
 
@@ -349,6 +354,7 @@ fn config_get(layout: &Layout, args: &Value) -> Value {
         "moduleId": MODULE_ID,
         "localConfig": options.to_json(),
         "sourceRuntime": source_runtime_json(layout, &options),
+        "runtime": runtime_status_json(layout, &options),
         "state": "ready",
         "nextAction": "使用原生控制界面或可选浏览器链接查看实时温控状态。"
     })
@@ -388,7 +394,9 @@ async fn hardware_diagnostics(
     let options = resolve_options(layout, args);
     let client = build_http_client()?;
     let (energy_check, _, _) = check_energy_server(&client, &options).await;
-    let adb_check = check_adb(&options).await;
+    let mut adb_options = options.clone();
+    adb_options.adb_path = resolve_effective_adb_path(layout, &options);
+    let adb_check = check_adb(&adb_options).await;
     let deps = vec![energy_check, adb_check];
     let ready = deps
         .iter()
@@ -427,8 +435,9 @@ fn self_test(
         },
         "scheduledTaskName": options.scheduled_task_name,
         "serviceLogPath": redact_path(&service_log_path.to_string_lossy()),
+        "runtime": runtime_status_json(layout, &options),
         "hardware": {
-            "adbPath": options.adb_path
+            "adbPath": redact_path(&resolve_effective_adb_path(layout, &options))
         }
     });
     append_module_log(layout, &state.log_lock, "self-test completed");
@@ -620,9 +629,7 @@ async fn settings_test(
         ("ADB".to_string(), false, "ADB：未配置设备".to_string())
     } else {
         let facade = load_facade_settings(layout);
-        let adb_path = resolve_runtime_layout(&layout.root)
-            .map(|r| r.adb_path.to_string_lossy().into_owned())
-            .unwrap_or(facade.adb_path);
+        let adb_path = resolve_effective_adb_path(layout, &facade);
         let mut online = 0usize;
         for serial in &serials {
             if test_adb_serial(&adb_path, serial).await {
@@ -684,6 +691,48 @@ async fn energy_start(layout: &Layout) -> anyhow::Result<Value> {
 
 async fn energy_stop(layout: &Layout) -> anyhow::Result<Value> {
     run_energy_task_mode(layout, "Stop").await
+}
+
+pub(crate) fn resolve_effective_adb_path(layout: &Layout, facade: &FacadeSettings) -> String {
+    let configured = facade.adb_path.trim();
+    if !configured.is_empty() && configured != DEFAULT_ADB_PATH {
+        return configured.to_string();
+    }
+    if let Some(bundled) = resolve_runtime_layout_status(&layout.root).bundled_adb_path {
+        return bundled.to_string_lossy().into_owned();
+    }
+    if configured.is_empty() {
+        DEFAULT_ADB_PATH.to_string()
+    } else {
+        configured.to_string()
+    }
+}
+
+fn runtime_status_json(layout: &Layout, facade: &FacadeSettings) -> Value {
+    let discovery = resolve_runtime_layout_status(&layout.root);
+    let ready = discovery.is_ready();
+    let scripts_ready = discovery.scripts_ready();
+    let adb_bundled = discovery.bundled_adb_path.is_some();
+    let effective_adb = resolve_effective_adb_path(layout, facade);
+    json!({
+        "ready": ready,
+        "smartBirdReady": discovery.smart_bird_root.is_some(),
+        "pythonReady": discovery.python_path.is_some(),
+        "scriptsReady": scripts_ready,
+        "adbBundled": adb_bundled,
+        "smartBirdPath": discovery
+            .smart_bird_root
+            .as_deref()
+            .map(|p| redact_path(&p.to_string_lossy()))
+            .unwrap_or_default(),
+        "pythonPath": discovery
+            .python_path
+            .as_deref()
+            .map(|p| redact_path(&p.to_string_lossy()))
+            .unwrap_or_default(),
+        "adbPath": redact_path(&effective_adb),
+        "summary": discovery.summary()
+    })
 }
 
 fn source_runtime_json(layout: &Layout, options: &FacadeSettings) -> Value {

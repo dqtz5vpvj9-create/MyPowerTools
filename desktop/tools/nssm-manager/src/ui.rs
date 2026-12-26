@@ -7,7 +7,9 @@
 //!   keys `_command`, `_route`, `_error`, and `_busy`.
 //! - Renders no global navigation or page title.
 //! - Uses no hardcoded mock state. First render with `{}` emits one safe read-only
-//!   `nssm-manager.list` query; never emits automatic writes.
+//!   `nssm-manager.list` query (with `includeNative: true` so ordinary native
+//!   Windows services are visible when no custom NSSM services exist); never emits
+//!   automatic writes.
 
 use cpui::{IconName, Tone, Ui};
 use serde_json::{Value, json};
@@ -65,6 +67,55 @@ const HOOK_EVENT_OPTIONS: &[(usize, &str)] = &[
     (3, "Power"),
     (4, "Rotate"),
 ];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum ServiceStateFilter {
+    #[default]
+    All,
+    Running,
+    Stopped,
+    Paused,
+    Pending,
+    Unknown,
+}
+
+const STATE_FILTER_OPTIONS: &[(ServiceStateFilter, &str)] = &[
+    (ServiceStateFilter::All, "全部状态"),
+    (ServiceStateFilter::Running, "运行中"),
+    (ServiceStateFilter::Stopped, "已停止"),
+    (ServiceStateFilter::Paused, "已暂停"),
+    (ServiceStateFilter::Pending, "切换中"),
+    (ServiceStateFilter::Unknown, "未知"),
+];
+
+impl ServiceStateFilter {
+    fn matches(self, state: NssmServiceState) -> bool {
+        match self {
+            Self::All => true,
+            Self::Running => state == NssmServiceState::Running,
+            Self::Stopped => state == NssmServiceState::Stopped,
+            Self::Paused => state == NssmServiceState::Paused,
+            Self::Pending => matches!(
+                state,
+                NssmServiceState::StartPending
+                    | NssmServiceState::StopPending
+                    | NssmServiceState::ContinuePending
+                    | NssmServiceState::PausePending
+            ),
+            Self::Unknown => state == NssmServiceState::Unknown,
+        }
+    }
+}
+
+const DEFAULT_STATUS_MESSAGE: &str = "正在准备加载 Windows 服务列表，也可点击「刷新」。";
+const DEFAULT_COMPAT_NOTE: &str = "选择服务后查看运行状态与基本信息。";
+const NATIVE_SERVICE_NOTE: &str = "这是 Windows 原生服务，当前可直接查看运行状态与基本信息。";
+const LIST_GUIDANCE_NOTE: &str =
+    "可按名称、路径或状态筛选；修改、删除及高风险变更前会先展示影响预览。";
+const FOOTER_GUIDANCE_NOTE: &str = "提交修改前会先展示影响预览；重要变更需勾选确认后再执行。";
+const EMPTY_LIST_TITLE: &str = "暂无可显示服务";
+const EMPTY_LIST_DESC: &str =
+    "点击「刷新」读取本机 Windows 服务列表，也可点击「新建服务」创建托管服务。";
 
 #[derive(Debug, Clone)]
 struct EditorDraft {
@@ -297,6 +348,9 @@ pub struct Page {
     last_snapshot: Value,
     services: Vec<NssmServiceSnapshot>,
     search_text: String,
+    state_filter: ServiceStateFilter,
+    requested_include_native: bool,
+    pending_native_fallback: bool,
     selected_service_name: Option<String>,
     loaded: Option<NssmServiceConfiguration>,
     is_new: bool,
@@ -329,6 +383,9 @@ impl Default for Page {
             last_snapshot: Value::Null,
             services: Vec::new(),
             search_text: String::new(),
+            state_filter: ServiceStateFilter::All,
+            requested_include_native: false,
+            pending_native_fallback: false,
             selected_service_name: None,
             loaded: None,
             is_new: false,
@@ -337,9 +394,9 @@ impl Default for Page {
             selected_hook_event: 0,
             selected_hook_action: 0,
             selected_hook_command: String::new(),
-            status_message: "点击「刷新」加载 NSSM 兼容服务列表。".to_string(),
+            status_message: DEFAULT_STATUS_MESSAGE.to_string(),
             local_error: None,
-            compatibility_note: "选择服务后显示宿主兼容信息。".to_string(),
+            compatibility_note: DEFAULT_COMPAT_NOTE.to_string(),
             impact_text: "尚未生成变更预览。".to_string(),
             impact_confirmed: false,
             pending_approval_key: None,
@@ -385,14 +442,22 @@ impl Page {
                     .and_then(Value::as_str)
                     .is_none()
             {
-                emit(&mut emitted, "nssm-manager.list", json!({}));
+                self.emit_list(&mut emitted);
             }
-        } else if self.pending_refresh_after_write && !busy && host_error.is_none() {
-            self.pending_refresh_after_write = false;
-            emit(&mut emitted, "nssm-manager.list", json!({}));
-        } else if !busy && host_error.is_none() && emitted.is_none() {
-            if let Some(target) = self.pending_get_after_refresh.take() {
-                emit(&mut emitted, "nssm-manager.get", json!({ "serviceName": target }));
+        }
+        if emitted.is_none() && !busy && host_error.is_none() {
+            if self.pending_refresh_after_write {
+                self.pending_refresh_after_write = false;
+                self.emit_list(&mut emitted);
+            } else if self.pending_native_fallback {
+                self.pending_native_fallback = false;
+                self.emit_list(&mut emitted);
+            } else if let Some(target) = self.pending_get_after_refresh.take() {
+                emit(
+                    &mut emitted,
+                    "nssm-manager.get",
+                    json!({ "serviceName": target }),
+                );
             }
         }
 
@@ -453,6 +518,7 @@ impl Page {
 
         if let Some(err) = host_error {
             self.pending_refresh_after_write = false;
+            self.pending_native_fallback = false;
             self.pending_get_after_refresh = None;
             if command == "nssm-manager.get" {
                 self.loaded = None;
@@ -483,26 +549,41 @@ impl Page {
                         .collect();
                 }
                 let plat = self.platform_label.as_deref().unwrap_or("unknown");
-                let elev = if self.elevated_known == Some(true) {
-                    "已提权"
+                self.status_message = if self.supported_platform == Some(false) {
+                    format!("运行平台：{plat} · 仅支持浏览，无法直接读取 Windows 服务。")
                 } else {
-                    "标准权限"
+                    format!("运行平台：{plat} · 可直接读取 Windows 服务列表。")
                 };
-                self.status_message = format!("运行平台：{plat} · {elev}");
             }
             "nssm-manager.list" => {
-                if let Ok(list) = serde_json::from_value::<Vec<NssmServiceSnapshot>>(strip_host_meta(snapshot)) {
+                if let Ok(mut list) =
+                    serde_json::from_value::<Vec<NssmServiceSnapshot>>(strip_host_meta(snapshot))
+                {
+                    list.sort_by_key(|s| !s.is_nssm_compatible);
                     let prev_image = self.selected_snapshot().map(|s| s.image_path.clone());
                     self.services = list;
                     let mut drifted_image = false;
+                    if self.services.is_empty() && !self.requested_include_native {
+                        self.pending_native_fallback = true;
+                    } else {
+                        self.pending_native_fallback = false;
+                    }
                     if let Some(sel) = self.selected_service_name.clone() {
-                        if self
+                        if let Some(cur) = self
                             .services
                             .iter()
-                            .any(|s| s.name.eq_ignore_ascii_case(&sel))
+                            .find(|s| s.name.eq_ignore_ascii_case(&sel))
+                            .cloned()
                         {
-                            drifted_image =
-                                self.invalidate_pending_if_drifted(prev_image.as_deref());
+                            if !cur.is_nssm_compatible {
+                                self.loaded = None;
+                                self.pending_get_after_refresh = None;
+                                self.reset_confirmation();
+                                self.compatibility_note = NATIVE_SERVICE_NOTE.to_string();
+                            } else {
+                                drifted_image =
+                                    self.invalidate_pending_if_drifted(prev_image.as_deref());
+                            }
                         } else if !self.is_new {
                             self.selected_service_name = None;
                             self.loaded = None;
@@ -515,20 +596,40 @@ impl Page {
                         }
                         if let Some(first) = self.services.first() {
                             self.selected_service_name = Some(first.name.clone());
+                            if !first.is_nssm_compatible {
+                                self.compatibility_note = NATIVE_SERVICE_NOTE.to_string();
+                            }
                         }
                     }
                     if let Some(target) = self.pending_get_after_refresh.as_deref()
                         && !self
                             .services
                             .iter()
-                            .any(|s| s.name.eq_ignore_ascii_case(target))
+                            .any(|s| s.name.eq_ignore_ascii_case(target) && s.is_nssm_compatible)
                     {
                         self.pending_get_after_refresh = None;
                     }
+                    let compat_count = self
+                        .services
+                        .iter()
+                        .filter(|s| s.is_nssm_compatible)
+                        .count();
+                    let native_count = self.services.len() - compat_count;
                     self.status_message = if drifted_image {
                         "服务 ImagePath 已变化，待确认操作已失效，请重新预览并确认。".to_string()
+                    } else if self.services.is_empty() {
+                        "当前未发现可显示的服务，可点击「刷新」重试。".to_string()
+                    } else if compat_count > 0 && native_count > 0 {
+                        format!(
+                            "已加载 {} 个服务（{} 个 NSSM 兼容，{} 个系统原生）。",
+                            self.services.len(),
+                            compat_count,
+                            native_count
+                        )
+                    } else if native_count > 0 {
+                        format!("当前无自定义 NSSM 服务，已直接显示 {native_count} 个系统原生服务。")
                     } else {
-                        format!("已发现 {} 个 NSSM 兼容服务。", self.services.len())
+                        format!("已发现 {compat_count} 个 NSSM 兼容服务。")
                     };
                 }
             }
@@ -592,13 +693,13 @@ impl Page {
                 }
                 self.is_new = false;
                 self.clear_impact();
-                self.status_message = "服务安装请求已通过 Broker 完成。".to_string();
+                self.status_message = "服务创建已完成。".to_string();
                 self.pending_refresh_after_write = true;
             }
             "nssm-manager.apply" => {
                 self.pending_get_after_refresh = self.current_service_name();
                 self.clear_impact();
-                self.status_message = "配置已通过 Broker 应用。".to_string();
+                self.status_message = "服务配置已更新。".to_string();
                 self.pending_refresh_after_write = true;
             }
             "nssm-manager.remove" => {
@@ -607,11 +708,11 @@ impl Page {
                 self.is_new = false;
                 self.pending_get_after_refresh = None;
                 self.clear_impact();
-                self.status_message = "服务已通过 Broker 删除。".to_string();
+                self.status_message = "服务已删除。".to_string();
                 self.pending_refresh_after_write = true;
             }
             "nssm-manager.control" => {
-                self.status_message = "服务控制命令已通过 Broker 执行。".to_string();
+                self.status_message = "服务状态控制命令已执行。".to_string();
                 self.pending_refresh_after_write = true;
             }
             "nssm-manager.migrate" => {
@@ -650,11 +751,11 @@ impl Page {
                     ui.spinner();
                     ui.badge("处理中").primary();
                 } else if self.supported_platform == Some(false) {
-                    ui.badge("只读 / 非 Windows").warning();
-                } else if self.elevated_known == Some(true) {
-                    ui.badge("管理员权限").success();
+                    ui.badge("仅浏览").warning();
+                } else if !self.services.is_empty() {
+                    ui.badge("已就绪").success();
                 } else {
-                    ui.badge("Broker 审批").primary();
+                    ui.badge("服务列表").primary();
                 }
                 ui.text(self.status_message.as_str())
                     .text_sm()
@@ -662,14 +763,14 @@ impl Page {
                     .truncate()
                     .w_fill();
                 if ui
-                    .button("检查环境")
-                    .icon(IconName::Info)
-                    .outline()
+                    .button("刷新")
+                    .icon(IconName::Refresh)
+                    .primary()
                     .small()
                     .disabled(busy)
                     .clicked()
                 {
-                    emit(emitted, "nssm-manager.health", json!({}));
+                    self.emit_list(emitted);
                 }
                 let read_only_platform = self.supported_platform == Some(false);
                 if ui
@@ -683,14 +784,14 @@ impl Page {
                     self.start_new_service();
                 }
                 if ui
-                    .button("刷新")
-                    .icon(IconName::Refresh)
-                    .primary()
+                    .button("检查环境")
+                    .icon(IconName::Info)
+                    .outline()
                     .small()
                     .disabled(busy)
                     .clicked()
                 {
-                    emit(emitted, "nssm-manager.list", json!({}));
+                    emit(emitted, "nssm-manager.health", json!({}));
                 }
             });
     }
@@ -702,21 +803,11 @@ impl Page {
         emitted: &mut Option<(String, Value)>,
     ) {
         let t = ui.theme();
-        let needle = self.search_text.trim().to_ascii_lowercase();
-        let filtered: Vec<NssmServiceSnapshot> = self
-            .services
-            .iter()
-            .filter(|svc| {
-                needle.is_empty()
-                    || svc.name.to_ascii_lowercase().contains(&needle)
-                    || svc.display_name.to_ascii_lowercase().contains(&needle)
-                    || svc.application.to_ascii_lowercase().contains(&needle)
-            })
-            .cloned()
-            .collect();
+        let filtered = self.filtered_services();
+        let has_filters = self.has_active_filters();
 
-        let count_text = if needle.is_empty() {
-            format!("{} 个兼容服务", self.services.len())
+        let count_text = if !has_filters {
+            format!("共 {} 项", self.services.len())
         } else {
             format!("显示 {} / {}", filtered.len(), self.services.len())
         };
@@ -739,14 +830,45 @@ impl Page {
                     .clearable()
                     .small()
                     .w_fill();
+                ui.row().w_fill().gap(6).items_center().children(|ui| {
+                    ui.text("状态").text_sm().muted();
+                    ui.select(&mut self.state_filter, STATE_FILTER_OPTIONS)
+                        .small()
+                        .w_fill();
+                    if has_filters && ui.button("重置").ghost().small().clicked() {
+                        self.search_text.clear();
+                        self.state_filter = ServiceStateFilter::All;
+                    }
+                });
 
                 if filtered.is_empty() {
-                    let desc = if self.services.is_empty() {
-                        "当前未加载到 NSSM 兼容服务，可点击「刷新」或「新建服务」。"
+                    if self.services.is_empty() {
+                        ui.empty(EMPTY_LIST_TITLE)
+                            .icon(IconName::Server)
+                            .description(EMPTY_LIST_DESC)
+                            .children(|ui| {
+                                if ui
+                                    .button("刷新")
+                                    .icon(IconName::Refresh)
+                                    .primary()
+                                    .small()
+                                    .disabled(busy)
+                                    .clicked()
+                                {
+                                    self.emit_list(emitted);
+                                }
+                            });
                     } else {
-                        "没有匹配当前筛选条件的服务。"
-                    };
-                    ui.empty("暂无服务").icon(IconName::Server).description(desc);
+                        ui.empty("无匹配服务")
+                            .icon(IconName::Search)
+                            .description("没有匹配当前搜索或状态筛选的服务。")
+                            .children(|ui| {
+                                if ui.button("清除筛选").outline().small().clicked() {
+                                    self.search_text.clear();
+                                    self.state_filter = ServiceStateFilter::All;
+                                }
+                            });
+                    }
                 } else {
                     let mut clicked_name: Option<String> = None;
                     let selected_name = self.selected_service_name.clone();
@@ -758,6 +880,18 @@ impl Page {
                             let border_color = if is_selected { t.accent } else { t.border };
                             let bg_color = if is_selected { t.muted } else { t.surface };
                             let tone = state_tone(svc.state);
+                            let kind_label = if !svc.is_nssm_compatible {
+                                "原生"
+                            } else if svc.is_managed_by_c_sharp {
+                                "托管"
+                            } else {
+                                "NSSM"
+                            };
+                            let path_preview = if !svc.application.is_empty() {
+                                svc.application.as_str()
+                            } else {
+                                svc.image_path.as_str()
+                            };
                             let (_, card_resp) = ui.key(svc.name.as_str(), |ui| {
                                 ui.column()
                                     .w_fill()
@@ -784,9 +918,20 @@ impl Page {
                                                 .w_fill();
                                                 ui.badge(svc.state.label_zh()).tone(tone);
                                             });
-                                        ui.text(svc.name.as_str()).text_sm().muted().truncate();
-                                        if !svc.application.is_empty() {
-                                            ui.text(svc.application.as_str())
+                                        ui.row()
+                                            .w_fill()
+                                            .gap(6)
+                                            .items_center()
+                                            .children(|ui| {
+                                                ui.text(svc.name.as_str())
+                                                    .text_sm()
+                                                    .muted()
+                                                    .truncate()
+                                                    .w_fill();
+                                                ui.text(kind_label).text_sm().muted();
+                                            });
+                                        if !path_preview.is_empty() {
+                                            ui.text(path_preview)
                                                 .text_sm()
                                                 .muted()
                                                 .mono()
@@ -799,16 +944,34 @@ impl Page {
                             }
                         }
                     });
-                    if let Some(name) = clicked_name {
-                        self.selected_service_name = Some(name.clone());
+                    if let Some(name) = clicked_name
+                        && let Some(svc) = self
+                            .services
+                            .iter()
+                            .find(|s| s.name.eq_ignore_ascii_case(&name))
+                            .cloned()
+                    {
+                        self.selected_service_name = Some(svc.name.clone());
                         self.is_new = false;
                         self.local_error = None;
                         self.reset_confirmation();
-                        emit(
-                            emitted,
-                            "nssm-manager.get",
-                            json!({ "serviceName": name }),
-                        );
+                        if svc.is_nssm_compatible {
+                            emit(
+                                emitted,
+                                "nssm-manager.get",
+                                json!({ "serviceName": svc.name }),
+                            );
+                        } else {
+                            self.loaded = None;
+                            self.pending_get_after_refresh = None;
+                            self.compatibility_note = NATIVE_SERVICE_NOTE.to_string();
+                            let display = if svc.display_name.is_empty() {
+                                svc.name.as_str()
+                            } else {
+                                svc.display_name.as_str()
+                            };
+                            self.status_message = format!("已选择系统服务 {display}（只读浏览）。");
+                        }
                     }
                 }
 
@@ -819,9 +982,7 @@ impl Page {
                     .border(1, t.border)
                     .rounded_sm()
                     .children(|ui| {
-                        ui.text("写入与控制均仅经 Elevated Broker 审批执行，删除、迁移、回滚及高风险修改需二次确认。")
-                            .text_sm()
-                            .muted();
+                        ui.text(LIST_GUIDANCE_NOTE).text_sm().muted();
                     });
             });
     }
@@ -834,6 +995,8 @@ impl Page {
     ) {
         let t = ui.theme();
         let selected = self.selected_snapshot().cloned();
+        let is_native_selected =
+            selected.as_ref().is_some_and(|s| !s.is_nssm_compatible) && !self.is_new;
         let is_existing = self.loaded.is_some() && !self.is_new;
         let can_edit = !busy && self.loaded.is_some();
 
@@ -852,9 +1015,13 @@ impl Page {
         };
 
         let subtitle = if self.is_new {
-            "填写服务名、程序路径与参数，提交前将展示影响范围并经 Broker 审批。".to_string()
+            "填写服务名、程序路径与参数，提交前会先展示变更影响预览。".to_string()
         } else if let Some(svc) = &selected {
-            format!("{} · {}", svc.name, svc.startup_type.label_zh())
+            if svc.is_nssm_compatible {
+                format!("{} · {}", svc.name, svc.startup_type.label_zh())
+            } else {
+                format!("{} · Windows 原生服务", svc.name)
+            }
         } else {
             "从左侧选择服务，或点击上方「新建服务」。".to_string()
         };
@@ -869,6 +1036,8 @@ impl Page {
             "将由 nssm-manager.exe 托管".to_string()
         } else if selected.as_ref().is_some_and(|s| s.is_managed_by_c_sharp) {
             "nssm-manager.exe".to_string()
+        } else if selected.as_ref().is_some_and(|s| !s.is_nssm_compatible) {
+            "Windows 原生服务（只读浏览）".to_string()
         } else if selected.is_some() {
             "原版 NSSM 兼容宿主".to_string()
         } else {
@@ -909,7 +1078,7 @@ impl Page {
                     });
                     ui.row().gap(6).items_center().children(|ui| {
                         if self.is_new {
-                            ui.badge("未安装").warning();
+                            ui.badge("新建草稿").warning();
                         } else if selected.is_some() {
                             ui.badge(state.label_zh()).tone(state_tone(state));
                         }
@@ -931,78 +1100,156 @@ impl Page {
                         }
                     }
                 });
-                ui.flow().gap(6).children(|ui| {
-                    let control_btns: &[(&str, &str, IconName, bool)] = &[
-                        ("启动", "start", IconName::Play, can_start),
-                        ("停止", "stop", IconName::Stop, can_stop),
-                        ("暂停", "pause", IconName::Pause, can_pause),
-                        ("继续", "continue", IconName::Play, can_continue),
-                        ("重启", "restart", IconName::Refresh, can_restart),
-                        ("轮转日志", "rotate", IconName::Rollback, can_rotate),
-                    ];
-                    for &(label, action, icon, enabled) in control_btns {
-                        if ui
-                            .button(label)
-                            .icon(icon)
-                            .outline()
-                            .small()
-                            .disabled(!enabled)
-                            .tooltip("通过 Broker 审批后执行服务控制动作。")
-                            .clicked()
-                        {
-                            if let Some(name) = self.current_service_name() {
-                                let mut args = json!({
-                                    "serviceName": name,
-                                    "action": action,
-                                });
-                                if let Some(img) = selected.as_ref().map(|s| s.image_path.as_str()) {
-                                    if !img.is_empty() {
-                                        args["expectedImagePath"] = Value::String(img.to_string());
+                if is_native_selected {
+                    ui.text("当前为原生系统服务只读视图，可直接查看状态与路径信息；自定义托管服务支持启停与参数编辑。")
+                        .text_sm()
+                        .muted();
+                } else {
+                    ui.flow().gap(6).children(|ui| {
+                        let control_btns: &[(&str, &str, IconName, bool)] = &[
+                            ("启动", "start", IconName::Play, can_start),
+                            ("停止", "stop", IconName::Stop, can_stop),
+                            ("暂停", "pause", IconName::Pause, can_pause),
+                            ("继续", "continue", IconName::Play, can_continue),
+                            ("重启", "restart", IconName::Refresh, can_restart),
+                            ("轮转日志", "rotate", IconName::Rollback, can_rotate),
+                        ];
+                        for &(label, action, icon, enabled) in control_btns {
+                            if ui
+                                .button(label)
+                                .icon(icon)
+                                .outline()
+                                .small()
+                                .disabled(!enabled)
+                                .tooltip("变更当前服务运行状态，执行后自动刷新列表。")
+                                .clicked()
+                            {
+                                if let Some(name) = self.current_service_name() {
+                                    let mut args = json!({
+                                        "serviceName": name,
+                                        "action": action,
+                                    });
+                                    if let Some(img) = selected.as_ref().map(|s| s.image_path.as_str()) {
+                                        if !img.is_empty() {
+                                            args["expectedImagePath"] = Value::String(img.to_string());
+                                        }
                                     }
+                                    emit(emitted, "nssm-manager.control", args);
                                 }
-                                emit(emitted, "nssm-manager.control", args);
                             }
                         }
-                    }
-                });
+                    });
+                }
             });
 
-        // Editor card
+        // Native read-only detail card or editable NSSM configuration card.
+        if let Some(svc) = selected.as_ref().filter(|s| !s.is_nssm_compatible && !self.is_new) {
+            self.render_native_service_detail(ui, svc);
+        } else {
+            ui.column()
+                .fill()
+                .p(12)
+                .gap(8)
+                .bg_surface()
+                .bordered()
+                .rounded_lg()
+                .disabled(!can_edit)
+                .children(|ui| {
+                    if self.loaded.is_none() {
+                        ui.empty("选择服务查看详情")
+                            .icon(IconName::Settings)
+                            .description("从左侧选择服务查看状态或配置，也可点击「刷新」更新列表。");
+                    } else {
+                        ui.tabs(&mut self.selected_tab, TABS).line();
+                        ui.row().w_fill().h(1).bg(t.border);
+
+                        ui.scroll().w_fill().h_fill().gap(8).children(|ui| match self.selected_tab {
+                            0 => self.render_tab_app(ui),
+                            1 => self.render_tab_service(ui, is_existing),
+                            2 => self.render_tab_io(ui),
+                            3 => self.render_tab_rotation(ui),
+                            4 => self.render_tab_exit_stop(ui),
+                            5 => self.render_tab_hooks(ui),
+                            _ => self.render_tab_compat(ui, busy, is_existing, selected.as_ref(), emitted),
+                        });
+
+                        // Two-step confirmation banner (always bound to current pending operation).
+                        if self.pending_approval_key.is_some() {
+                            self.render_confirmation_banner(ui, busy, selected.as_ref(), emitted);
+                        }
+
+                        ui.row().w_fill().h(1).bg(t.border);
+                        self.render_editor_footer(ui, busy, is_existing, selected.as_ref(), emitted);
+                    }
+                });
+        }
+    }
+
+    fn render_native_service_detail(&self, ui: &mut Ui<'_>, svc: &NssmServiceSnapshot) {
+        let t = ui.theme();
+        let display = if svc.display_name.is_empty() {
+            svc.name.as_str()
+        } else {
+            svc.display_name.as_str()
+        };
+        let pid_label = if svc.process_id > 0 {
+            format!("PID {}", svc.process_id)
+        } else {
+            "当前未运行".to_string()
+        };
+        let image_label = if svc.image_path.is_empty() {
+            "未提供路径信息"
+        } else {
+            svc.image_path.as_str()
+        };
+
         ui.column()
             .fill()
             .p(12)
-            .gap(8)
+            .gap(10)
             .bg_surface()
             .bordered()
             .rounded_lg()
-            .disabled(!can_edit)
             .children(|ui| {
-                if self.loaded.is_none() {
-                    ui.empty("未选择配置")
-                        .icon(IconName::Settings)
-                        .description("从左侧选择一个兼容服务以加载配置，或点击「新建服务」。");
-                } else {
-                    ui.tabs(&mut self.selected_tab, TABS).line();
-                    ui.row().w_fill().h(1).bg(t.border);
-
-                    ui.scroll().w_fill().h_fill().gap(8).children(|ui| match self.selected_tab {
-                        0 => self.render_tab_app(ui),
-                        1 => self.render_tab_service(ui, is_existing),
-                        2 => self.render_tab_io(ui),
-                        3 => self.render_tab_rotation(ui),
-                        4 => self.render_tab_exit_stop(ui),
-                        5 => self.render_tab_hooks(ui),
-                        _ => self.render_tab_compat(ui, busy, is_existing, selected.as_ref(), emitted),
+                ui.row().w_fill().justify_between().items_center().children(|ui| {
+                    ui.text("服务基本信息").font_semibold();
+                    ui.badge("只读视图").tone(Tone::Neutral);
+                });
+                ui.row().w_fill().h(1).bg(t.border);
+                ui.column()
+                    .w_fill()
+                    .p(10)
+                    .gap(8)
+                    .bg_muted()
+                    .border(1, t.border)
+                    .rounded_md()
+                    .children(|ui| {
+                        ui.grid_cols(2).gap(10).children(|ui| {
+                            ui.column().gap(2).children(|ui| {
+                                ui.text("服务名称").text_sm().muted();
+                                ui.text(svc.name.as_str()).mono().truncate();
+                            });
+                            ui.column().gap(2).children(|ui| {
+                                ui.text("显示名称").text_sm().muted();
+                                ui.text(display).truncate();
+                            });
+                            ui.column().gap(2).children(|ui| {
+                                ui.text("当前状态").text_sm().muted();
+                                ui.badge(svc.state.label_zh()).tone(state_tone(svc.state));
+                            });
+                            ui.column().gap(2).children(|ui| {
+                                ui.text("进程信息").text_sm().muted();
+                                ui.text(pid_label).mono();
+                            });
+                        });
+                        ui.column().gap(2).children(|ui| {
+                            ui.text("可执行路径").text_sm().muted();
+                            ui.text(image_label).text_sm().mono();
+                        });
                     });
-
-                    // Two-step confirmation banner (always bound to current pending operation).
-                    if self.pending_approval_key.is_some() {
-                        self.render_confirmation_banner(ui, busy, selected.as_ref(), emitted);
-                    }
-
-                    ui.row().w_fill().h(1).bg(t.border);
-                    self.render_editor_footer(ui, busy, is_existing, selected.as_ref(), emitted);
-                }
+                ui.text("这是 Windows 原生服务，当前页面可直接查看状态并按状态筛选；如需托管自定义程序并配置日志轮转或退出重启，可点击上方「新建服务」。")
+                    .text_sm()
+                    .muted();
             });
     }
 
@@ -1103,7 +1350,7 @@ impl Page {
                 .trim()
                 .eq_ignore_ascii_case("LocalSystem");
         ui.field("登录账户")
-            .description("密码不进入明文 JSON、预览或日志；更换账户密码仅支持受保护的 Broker 管道。")
+            .description("密码不会写入明文配置、预览或日志；当前界面不直接保存明文密码。")
             .children(|ui| {
                 ui.text_input(&mut self.draft.service_account)
                     .placeholder(r"LocalSystem 或 DOMAIN\User")
@@ -1414,7 +1661,7 @@ impl Page {
                 .outline()
                 .small()
                 .disabled(!can_migrate)
-                .tooltip("首次点击仅生成影响预览；勾选确认后经 Broker 审批迁移并保留快照。")
+                .tooltip("首次点击仅生成影响预览；勾选确认后执行迁移并保留回滚快照。")
                 .clicked()
             {
                 self.arm_approval("migrate", None, selected);
@@ -1425,7 +1672,7 @@ impl Page {
                 .outline()
                 .small()
                 .disabled(!can_rollback)
-                .tooltip("首次点击仅生成回滚预览；勾选确认后经 Broker 审批恢复快照。")
+                .tooltip("首次点击仅生成回滚预览；勾选确认后恢复迁移前快照。")
                 .clicked()
             {
                 self.arm_approval("rollback", None, selected);
@@ -1525,9 +1772,9 @@ impl Page {
         emitted: &mut Option<(String, Value)>,
     ) {
         let save_label = if self.is_new {
-            "安装并申请审批"
+            "创建服务"
         } else {
-            "应用并申请审批"
+            "应用更改"
         };
         ui.row()
             .w_fill()
@@ -1535,7 +1782,7 @@ impl Page {
             .items_center()
             .gap(8)
             .children(|ui| {
-                ui.text("所有写入操作均经 Elevated Broker 审批执行。")
+                ui.text(FOOTER_GUIDANCE_NOTE)
                     .text_sm()
                     .muted()
                     .truncate()
@@ -1575,7 +1822,7 @@ impl Page {
         self.compatibility_note = "新服务将由 nssm-manager.exe 托管。".to_string();
         self.clear_impact();
         self.selected_tab = 1;
-        self.status_message = "填写服务名与应用路径后点击「安装并申请审批」。".to_string();
+        self.status_message = "填写服务名与应用路径后点击「创建服务」，提交前可查看影响预览。".to_string();
     }
 
     fn on_save_clicked(
@@ -1927,6 +2174,37 @@ impl Page {
             .map(|c| c.name.clone())
             .filter(|n| !n.is_empty())
             .or_else(|| self.selected_service_name.clone())
+    }
+
+    fn emit_list(&mut self, emitted: &mut Option<(String, Value)>) {
+        if emitted.is_none() {
+            self.requested_include_native = true;
+            emit(
+                emitted,
+                "nssm-manager.list",
+                json!({ "includeNative": true }),
+            );
+        }
+    }
+
+    fn has_active_filters(&self) -> bool {
+        self.state_filter != ServiceStateFilter::All || !self.search_text.trim().is_empty()
+    }
+
+    fn filtered_services(&self) -> Vec<NssmServiceSnapshot> {
+        let needle = self.search_text.trim().to_ascii_lowercase();
+        self.services
+            .iter()
+            .filter(|svc| self.state_filter.matches(svc.state))
+            .filter(|svc| {
+                needle.is_empty()
+                    || svc.name.to_ascii_lowercase().contains(&needle)
+                    || svc.display_name.to_ascii_lowercase().contains(&needle)
+                    || svc.application.to_ascii_lowercase().contains(&needle)
+                    || svc.image_path.to_ascii_lowercase().contains(&needle)
+            })
+            .cloned()
+            .collect()
     }
 
     fn selected_snapshot(&self) -> Option<&NssmServiceSnapshot> {
@@ -2441,5 +2719,258 @@ mod tests {
         narrow_ctx.frame(&mut narrow, &mut app);
         assert_eq!(narrow.snapshot().width, 560);
         assert!(distinct_colors(&narrow.snapshot().pixels) > 2);
+    }
+
+    #[test]
+    fn service_list_guides_standard_user() {
+        let native_snapshot = |name: &str, display: &str, state: NssmServiceState, pid: u32, image: &str| {
+            NssmServiceSnapshot {
+                name: name.to_string(),
+                display_name: display.to_string(),
+                description: String::new(),
+                application: String::new(),
+                image_path: image.to_string(),
+                state,
+                startup_type: NssmStartupType::Manual,
+                process_id: pid,
+                is_nssm_compatible: false,
+                is_managed_by_c_sharp: false,
+            }
+        };
+
+        // 1. Default copy avoids admin/Broker/prerequisite wording while retaining preview guidance.
+        let forbidden = ["Broker", "管理员", "审批", "提权", "未安装", "缺失"];
+        for copy in [
+            DEFAULT_STATUS_MESSAGE,
+            DEFAULT_COMPAT_NOTE,
+            NATIVE_SERVICE_NOTE,
+            LIST_GUIDANCE_NOTE,
+            FOOTER_GUIDANCE_NOTE,
+            EMPTY_LIST_TITLE,
+            EMPTY_LIST_DESC,
+        ] {
+            for word in forbidden {
+                assert!(
+                    !copy.contains(word),
+                    "unexpected user-facing wording '{word}' in '{copy}'"
+                );
+            }
+        }
+        assert!(DEFAULT_STATUS_MESSAGE.contains("刷新"));
+        assert!(EMPTY_LIST_DESC.contains("刷新"));
+        assert!(LIST_GUIDANCE_NOTE.contains("预览"));
+        assert!(FOOTER_GUIDANCE_NOTE.contains("预览"));
+
+        // 2. Explicit refresh emits read-only includeNative=true list request and never loops on empty.
+        let mut page = Page::default();
+        let empty_list = json!({
+            "_command": "nssm-manager.list",
+            "_busy": false,
+            "payload": []
+        });
+        page.ingest_snapshot(&empty_list, false, None);
+        assert!(page.pending_native_fallback);
+        let mut emitted = None;
+        page.emit_list(&mut emitted);
+        assert_eq!(
+            emitted,
+            Some((
+                "nssm-manager.list".to_string(),
+                json!({ "includeNative": true })
+            ))
+        );
+        assert!(page.requested_include_native);
+        page.pending_native_fallback = false;
+        let second_empty = json!({
+            "_command": "nssm-manager.list",
+            "_busy": false,
+            "payload": [],
+            "_route": "refresh"
+        });
+        page.ingest_snapshot(&second_empty, false, None);
+        assert!(!page.pending_native_fallback);
+        assert!(page.status_message.contains("刷新"));
+
+        // 3. Machine without custom NSSM services shows ordinary native services directly.
+        let spooler = native_snapshot(
+            "Spooler",
+            "Print Spooler",
+            NssmServiceState::Running,
+            1200,
+            r"C:\Windows\System32\spoolsv.exe",
+        );
+        let wuauserv = native_snapshot(
+            "wuauserv",
+            "Windows Update",
+            NssmServiceState::Stopped,
+            0,
+            r"C:\Windows\system32\svchost.exe -k netsvcs",
+        );
+        let paused_svc = native_snapshot(
+            "BitsPaused",
+            "Background Transfer",
+            NssmServiceState::Paused,
+            2400,
+            r"C:\Windows\system32\svchost.exe -k netsvcs",
+        );
+        let pending_svc = native_snapshot(
+            "UpdatingSvc",
+            "Updater",
+            NssmServiceState::StartPending,
+            3100,
+            r"C:\Windows\system32\updater.exe",
+        );
+        let unknown_svc = native_snapshot(
+            "UnknownSvc",
+            "Legacy Probe",
+            NssmServiceState::Unknown,
+            0,
+            "",
+        );
+        page.pending_get_after_refresh = Some("Spooler".to_string());
+        page.ingest_snapshot(
+            &json!({
+                "_command": "nssm-manager.list",
+                "_busy": false,
+                "payload": [spooler.clone(), wuauserv.clone(), paused_svc, pending_svc, unknown_svc]
+            }),
+            false,
+            None,
+        );
+        assert_eq!(page.services.len(), 5);
+        assert_eq!(page.selected_service_name.as_deref(), Some("Spooler"));
+        assert!(page.loaded.is_none());
+        assert!(page.pending_get_after_refresh.is_none());
+        assert!(page.status_message.contains("系统原生服务"));
+        assert_eq!(page.compatibility_note, NATIVE_SERVICE_NOTE);
+        for word in forbidden {
+            assert!(!page.status_message.contains(word));
+        }
+
+        // 4. Status filters cover every state and combine cleanly with search text (including image_path).
+        let names = |p: &Page| -> Vec<String> {
+            p.filtered_services().into_iter().map(|s| s.name).collect()
+        };
+        assert_eq!(names(&page).len(), 5);
+        page.state_filter = ServiceStateFilter::Running;
+        assert_eq!(names(&page), vec!["Spooler"]);
+        page.state_filter = ServiceStateFilter::Stopped;
+        assert_eq!(names(&page), vec!["wuauserv"]);
+        page.state_filter = ServiceStateFilter::Paused;
+        assert_eq!(names(&page), vec!["BitsPaused"]);
+        page.state_filter = ServiceStateFilter::Pending;
+        assert_eq!(names(&page), vec!["UpdatingSvc"]);
+        page.state_filter = ServiceStateFilter::Unknown;
+        assert_eq!(names(&page), vec!["UnknownSvc"]);
+        page.state_filter = ServiceStateFilter::All;
+        assert!(ServiceStateFilter::Pending.matches(NssmServiceState::StopPending));
+        assert!(ServiceStateFilter::Pending.matches(NssmServiceState::ContinuePending));
+        assert!(ServiceStateFilter::Pending.matches(NssmServiceState::PausePending));
+
+        page.search_text = "svchost".to_string();
+        assert_eq!(names(&page), vec!["wuauserv", "BitsPaused"]);
+        page.state_filter = ServiceStateFilter::Stopped;
+        assert_eq!(names(&page), vec!["wuauserv"]);
+        page.search_text.clear();
+        page.state_filter = ServiceStateFilter::All;
+
+        // 5. Mixed list sorts NSSM-compatible services ahead of native services while keeping both.
+        let compat = sample_snapshot("CustomApp", NssmServiceState::Running, true);
+        page.ingest_snapshot(
+            &json!({
+                "_command": "nssm-manager.list",
+                "_busy": false,
+                "payload": [wuauserv, compat]
+            }),
+            false,
+            None,
+        );
+        assert_eq!(names(&page), vec!["CustomApp", "wuauserv"]);
+        assert!(page.status_message.contains("1 个 NSSM 兼容"));
+        assert!(page.status_message.contains("1 个系统原生"));
+
+        // 6. Health message stays plain Chinese without asking for elevation.
+        page.ingest_snapshot(
+            &json!({
+                "_command": "nssm-manager.health",
+                "_busy": false,
+                "payload": {
+                    "platform": "windows",
+                    "elevated": false,
+                    "supported": true,
+                    "migrationSnapshots": []
+                }
+            }),
+            false,
+            None,
+        );
+        for word in forbidden {
+            assert!(!page.status_message.contains(word));
+        }
+
+        // 7. Offscreen first render emits list(includeNative=true) once, is idle-stable,
+        //    and renders empty, native-only, and filtered states cleanly when fonts exist.
+        if let Ok(mut target) = Offscreen::new(1024.0, 720.0, 1.0) {
+            let mut ctx = Context::new(Theme::light());
+            let mut app = Harness {
+                page: Page::default(),
+                snapshot: json!({}),
+                emitted: Vec::new(),
+            };
+            ctx.frame(&mut target, &mut app);
+            assert_eq!(
+                app.emitted,
+                vec![(
+                    "nssm-manager.list".to_string(),
+                    json!({ "includeNative": true })
+                )]
+            );
+            let initial_pixels = target.snapshot().pixels.clone();
+
+            let idle_out = ctx.frame(&mut target, &mut app);
+            assert_eq!(idle_out.damaged, 0.0);
+            assert_eq!(app.emitted.len(), 1);
+
+            app.snapshot = json!({
+                "_command": "nssm-manager.list",
+                "_busy": false,
+                "payload": [spooler]
+            });
+            ctx.frame(&mut target, &mut app);
+            assert_eq!(app.emitted.len(), 1);
+            assert!(app.page.loaded.is_none());
+            let native_pixels = target.snapshot().pixels.clone();
+            assert_ne!(native_pixels, initial_pixels);
+
+            app.page.state_filter = ServiceStateFilter::Stopped;
+            ctx.frame(&mut target, &mut app);
+            let filtered_pixels = target.snapshot().pixels.clone();
+            assert_ne!(filtered_pixels, native_pixels);
+            assert!(distinct_colors(&filtered_pixels) > 2);
+        }
+
+        // 8. Pre-loaded empty list on first render triggers a single read-only fallback query.
+        if let Ok(mut target) = Offscreen::new(960.0, 640.0, 1.0) {
+            let mut ctx = Context::new(Theme::light());
+            let mut app = Harness {
+                page: Page::default(),
+                snapshot: json!({
+                    "_command": "nssm-manager.list",
+                    "_busy": false,
+                    "payload": []
+                }),
+                emitted: Vec::new(),
+            };
+            ctx.frame(&mut target, &mut app);
+            assert_eq!(
+                app.emitted,
+                vec![(
+                    "nssm-manager.list".to_string(),
+                    json!({ "includeNative": true })
+                )]
+            );
+            ctx.frame(&mut target, &mut app);
+            assert_eq!(app.emitted.len(), 1);
+        }
     }
 }

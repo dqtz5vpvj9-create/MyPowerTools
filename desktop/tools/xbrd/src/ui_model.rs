@@ -218,6 +218,8 @@ impl PageState {
         // Publisher health
         let health = snapshot.get("health").unwrap_or(&Value::Null);
         let health_ok = health.get("ok").and_then(Value::as_bool).unwrap_or(false);
+        let configured_url = configured_publisher_url(snapshot);
+        let has_units = has_local_unit_entries(snapshot);
         root_children.push(PageNode::Text {
             content: if health_ok {
                 format!(
@@ -239,11 +241,24 @@ impl PageState {
                 let err = health
                     .get("error")
                     .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
                     .unwrap_or("尚未探测");
                 format!("发布器：不可达（{}）", redact_ui_text(err))
             },
             muted: false,
         });
+        if !health_ok && (configured_url.is_some() || has_units) {
+            let hint = if configured_url.is_some() {
+                "暂未连上发布器，下方本机服务状态仍可查看与操作；可点击「刷新快照」重试，或点击「打开面板」访问已配置地址。"
+            } else {
+                "暂未连上发布器，下方本机服务状态仍可查看与操作；可点击「刷新快照」重试。"
+            };
+            root_children.push(PageNode::Text {
+                content: hint.to_string(),
+                muted: true,
+            });
+        }
 
         root_children.push(PageNode::Separator);
 
@@ -268,8 +283,28 @@ impl PageState {
 
         root_children.push(PageNode::Heading("来源管理".to_string()));
         if sources.is_empty() {
+            let sources_failed = sources_root.get("ok").and_then(Value::as_bool) == Some(false);
+            let empty_text = if sources_failed {
+                let err = sources_root
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                match err {
+                    Some(msg) => format!(
+                        "远端来源清单暂不可用（{}），可先操作下方本机服务，或点击「刷新快照」/「重读来源清单」重试。",
+                        redact_ui_text(msg)
+                    ),
+                    None => {
+                        "远端来源清单暂不可用，可先操作下方本机服务，或点击「刷新快照」/「重读来源清单」重试。"
+                            .to_string()
+                    }
+                }
+            } else {
+                "暂无来源数据。".to_string()
+            };
             root_children.push(PageNode::Text {
-                content: "暂无来源数据。".to_string(),
+                content: empty_text,
                 muted: true,
             });
         } else {
@@ -412,7 +447,9 @@ impl PageState {
                 let err = panel
                     .get("error")
                     .and_then(Value::as_str)
-                    .unwrap_or("unknown");
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("暂无法获取面板预览，可点击「刷新快照」重试");
                 root_children.push(PageNode::Text {
                     content: format!("面板预览不可用：{}", redact_ui_text(err)),
                     muted: false,
@@ -427,6 +464,8 @@ impl PageState {
             let pub_url = settings
                 .get("publisherUrl")
                 .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .unwrap_or("—");
             root_children.push(PageNode::Text {
                 content: format!(
@@ -771,6 +810,33 @@ fn build_local_quota_section(snapshot: &Value, loading: bool) -> PageNode {
         bordered: true,
         children,
     }
+}
+
+fn configured_publisher_url(snapshot: &Value) -> Option<&str> {
+    let settings = snapshot.get("settings")?.as_object()?;
+    let has_error = settings
+        .get("publisherUrlError")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    if has_error {
+        return None;
+    }
+    settings
+        .get("publisherUrl")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn has_local_unit_entries(snapshot: &Value) -> bool {
+    snapshot
+        .get("units")
+        .and_then(Value::as_object)
+        .is_some_and(|units| {
+            units.get(MEM_UNIT_ID).is_some_and(Value::is_object)
+                || units.get(CODEX_UNIT_ID).is_some_and(Value::is_object)
+        })
 }
 
 fn emit_btn(id: &str, label: &str, command: &str, args: Value) -> PageNode {
@@ -1222,4 +1288,207 @@ fn wrapped_text_height(text: &str, max_width: f32, font_px: f32, line_height: f3
         lines += wrapped.max(1);
     }
     lines as f32 * line_height
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn find_button<'a>(report: &'a LayoutReport, id: &str) -> &'a ButtonLayout {
+        report
+            .buttons
+            .iter()
+            .find(|btn| btn.id == id)
+            .unwrap_or_else(|| panic!("missing button '{id}'"))
+    }
+
+    #[test]
+    fn partial_snapshot_keeps_local_controls() {
+        let snapshot = json!({
+            "ok": false,
+            "health": {
+                "ok": false,
+                "endpoint": "http://panel.example.test:8080/health",
+                "error": "发布器响应超时，请检查连接后重试。Bearer secret-partial-tok"
+            },
+            "sources": {
+                "ok": false,
+                "endpoint": "http://panel.example.test:8080/api/v1/sources",
+                "sources": [],
+                "error": "无法连接发布器：http://alice:pw-partial@router.invalid:8080/api/v1/sources"
+            },
+            "panel": {
+                "ok": false,
+                "endpoint": "http://panel.example.test:8080/panel.json",
+                "error": "   "
+            },
+            "units": {
+                MEM_UNIT_ID: {
+                    "unit": MEM_UNIT_ID,
+                    "sourceId": MEM_SOURCE_ID,
+                    "installedHeartbeat": true,
+                    "status": "ok",
+                    "control": "http",
+                    "intervalSeconds": 300,
+                    "revision": "mem-12.0-24.0-40.0-OK",
+                    "stale": false,
+                    "triggerPending": false,
+                    "consecutiveFailures": 0,
+                    "backoffSeconds": 0,
+                    "error": ""
+                },
+                CODEX_UNIT_ID: {
+                    "unit": CODEX_UNIT_ID,
+                    "sourceId": CODEX_SOURCE_ID,
+                    "installedHeartbeat": true,
+                    "status": "ok",
+                    "control": "trigger-file",
+                    "intervalSeconds": 300,
+                    "revision": "cdx-80-60",
+                    "stale": false,
+                    "triggerPending": true,
+                    "consecutiveFailures": 0,
+                    "backoffSeconds": 0,
+                    "error": ""
+                }
+            },
+            "settings": {
+                "publisherUrl": "http://panel.example.test:8080",
+                "panelUrl": "http://panel.example.test:8080/panel.json",
+                "connectionTimeoutMs": 5000,
+                "enableMemSource": true,
+                "memIntervalSeconds": 300,
+                "enableCodexSource": true,
+                "codexIntervalSeconds": 300,
+                "settingsValid": true,
+                "publisherUrlError": null,
+                "panelUrlError": null,
+                "declaredSecrets": ["routerToken"]
+            }
+        });
+
+        let mut state = PageState::default();
+        let tree = state.build(&snapshot);
+        assert_eq!(state, PageState::default());
+
+        let wide = layout_tree(&tree, 960.0);
+        let narrow = layout_tree(&tree, 360.0);
+        assert!(wide.total_height > 0.0);
+        assert!(wide.overlaps.is_empty(), "wide overlaps: {:?}", wide.overlaps);
+        assert!(wide.overflows.is_empty(), "wide overflows: {:?}", wide.overflows);
+        assert!(narrow.overlaps.is_empty(), "narrow overlaps: {:?}", narrow.overlaps);
+        assert!(narrow.overflows.is_empty(), "narrow overflows: {:?}", narrow.overflows);
+
+        let text = wide.texts.join("\n");
+        assert!(text.contains("XBRD 来源与配额"));
+        assert!(text.contains("暂未连上发布器"));
+        assert!(text.contains("访问已配置地址"));
+        assert!(text.contains("远端来源清单暂不可用"));
+        assert!(text.contains("XBRD 内存来源服务"));
+        assert!(text.contains("mem-12.0-24.0-40.0-OK"));
+        assert!(text.contains("XBRD Codex 配额服务"));
+        assert!(text.contains("cdx-80-60"));
+        assert!(text.contains("触发待处理"));
+        assert!(text.contains("尚未读取（无后台轮询）。"));
+        assert!(text.contains("面板预览不可用：暂无法获取面板预览"));
+        assert!(!text.contains("面板预览不可用：unknown"));
+        assert!(!text.contains("secret-partial-tok"));
+        assert!(!text.contains("pw-partial"));
+        assert!(!text.contains("缺失"));
+        assert!(!text.contains("未安装"));
+        assert!(!text.contains("管理员"));
+        assert!(!text.contains("UAC"));
+
+        // Opt-in quota button stays idle until clicked.
+        assert_eq!(find_button(&wide, "toolbar.read_quota").action, PageAction::ReadLocalQuota);
+        assert!(!state.quota_loading);
+
+        // Toolbar and local unit actions remain actionable.
+        assert_eq!(
+            state.handle_button(find_button(&wide, "toolbar.snapshot").action.clone()),
+            Some(("xbrd.snapshot".to_string(), json!({})))
+        );
+        assert_eq!(
+            state.handle_button(find_button(&wide, "toolbar.health").action.clone()),
+            Some(("xbrd.health".to_string(), json!({})))
+        );
+        assert_eq!(
+            state.handle_button(find_button(&wide, "toolbar.reload").action.clone()),
+            Some(("xbrd.sources.reload".to_string(), json!({})))
+        );
+        assert_eq!(
+            state.handle_button(find_button(&wide, "toolbar.open_panel").action.clone()),
+            Some(("xbrd.open.panel".to_string(), json!({})))
+        );
+        assert_eq!(
+            state.handle_button(find_button(&wide, &format!("unit.{MEM_UNIT_ID}.publish")).action.clone()),
+            Some((
+                "xbrd.unit.publish-now".to_string(),
+                json!({ "sourceId": MEM_SOURCE_ID })
+            ))
+        );
+        assert_eq!(
+            state.handle_button(find_button(&wide, &format!("unit.{MEM_UNIT_ID}.state")).action.clone()),
+            Some(("xbrd.unit.state".to_string(), json!({ "unit": MEM_UNIT_ID })))
+        );
+        assert_eq!(
+            state.handle_button(
+                find_button(&wide, &format!("unit.{CODEX_UNIT_ID}.publish"))
+                    .action
+                    .clone()
+            ),
+            Some((
+                "xbrd.unit.publish-now".to_string(),
+                json!({ "sourceId": CODEX_SOURCE_ID })
+            ))
+        );
+        assert_eq!(
+            state.handle_button(
+                find_button(&wide, &format!("unit.{CODEX_UNIT_ID}.state"))
+                    .action
+                    .clone()
+            ),
+            Some((
+                "xbrd.unit.state".to_string(),
+                json!({ "unit": CODEX_UNIT_ID })
+            ))
+        );
+
+        // Invalid publisherUrlError suppresses the configured-URL hint while preserving local controls.
+        let mut invalid_url_snapshot = snapshot.clone();
+        invalid_url_snapshot["settings"]["publisherUrl"] = json!("ftp://bad.example.test");
+        invalid_url_snapshot["settings"]["publisherUrlError"] =
+            json!("publisherUrl invalid: unsupported scheme 'ftp'");
+        invalid_url_snapshot["health"]["error"] = json!("   ");
+        let invalid_report = layout_tree(&state.build(&invalid_url_snapshot), 960.0);
+        assert!(invalid_report.overlaps.is_empty());
+        assert!(invalid_report.overflows.is_empty());
+        let invalid_text = invalid_report.texts.join("\n");
+        assert!(invalid_text.contains("发布器：不可达（尚未探测）"));
+        assert!(!invalid_text.contains("不可达（）"));
+        assert!(!invalid_text.contains("访问已配置地址"));
+        assert!(invalid_text.contains("配置警告：publisherUrl invalid"));
+        assert!(invalid_report.buttons.iter().any(|b| b.id == "toolbar.snapshot"));
+        assert!(
+            invalid_report
+                .buttons
+                .iter()
+                .any(|b| b.id == format!("unit.{MEM_UNIT_ID}.publish"))
+        );
+        assert!(
+            invalid_report
+                .buttons
+                .iter()
+                .any(|b| b.id == format!("unit.{CODEX_UNIT_ID}.publish"))
+        );
+
+        // Healthy empty sources list keeps the plain empty-list wording instead of fetch-error text.
+        let mut empty_ok_sources = snapshot;
+        empty_ok_sources["sources"] = json!({ "ok": true, "sources": [] });
+        let empty_text = layout_tree(&state.build(&empty_ok_sources), 960.0)
+            .texts
+            .join("\n");
+        assert!(empty_text.contains("暂无来源数据。"));
+        assert!(!empty_text.contains("远端来源清单暂不可用"));
+    }
 }

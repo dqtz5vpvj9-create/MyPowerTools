@@ -2455,6 +2455,7 @@ dependencies = [
  "mpt-input-monitor",
  "mpt-macos",
  "mpt-protocol",
+ "mpt-remap",
  "mpt-remote-notifications",
  "mpt-remote-tool-gateway",
  "mpt-storage",
@@ -2510,6 +2511,7 @@ dependencies = [
  "mpt-ime-manager",
  "mpt-input-monitor",
  "mpt-local-lag-cleaner",
+ "mpt-maintenance",
  "mpt-nssm-manager",
  "mpt-palette",
  "mpt-paste-image",
@@ -2628,6 +2630,20 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "mpt-maintenance"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "ed25519-dalek",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2921,6 +2937,7 @@ dependencies = [
  "cpui",
  "ed25519-dalek",
  "hex",
+ "mpt-maintenance",
  "serde",
  "serde_json",
  "sha2",

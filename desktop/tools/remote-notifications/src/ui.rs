@@ -28,6 +28,92 @@ enum ViewTab {
     Settings,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingPageNav {
+    Next { from: usize, target: usize },
+    Prev { target: usize, popped_from: usize },
+    Reset,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct PagingInfo {
+    is_paged: bool,
+    invalid_offset: bool,
+    invalid_next_cursor: bool,
+    offset: usize,
+    next_offset: Option<usize>,
+    raw_total: Option<usize>,
+    inbox_total: Option<usize>,
+}
+
+impl PagingInfo {
+    fn from_snapshot(snapshot: &Value, page_len: usize) -> Self {
+        let raw_total = parse_usize_field(snapshot.get("messageTotal"));
+        let inbox_total = snapshot
+            .get("inboxSummary")
+            .and_then(|s| parse_usize_field(s.get("messageCount")));
+        let (offset, mut invalid_offset) = match snapshot.get("messageOffset") {
+            None => (0, false),
+            Some(v) => match v.as_u64().and_then(|n| usize::try_from(n).ok()) {
+                Some(n) => (n, false),
+                None => (0, true),
+            },
+        };
+        if !invalid_offset && offset > 0 && raw_total.is_some_and(|t| offset >= t) {
+            invalid_offset = true;
+        }
+        let (next_offset, invalid_next_cursor) = if invalid_offset {
+            (None, false)
+        } else {
+            match snapshot.get("nextMessageOffset") {
+                None | Some(Value::Null) => (None, false),
+                Some(v) => match v.as_u64().and_then(|n| usize::try_from(n).ok()) {
+                    Some(next) if next > offset && raw_total.is_none_or(|t| next < t) => {
+                        (Some(next), false)
+                    }
+                    _ => (None, true),
+                },
+            }
+        };
+        let is_paged = invalid_offset
+            || offset > 0
+            || next_offset.is_some()
+            || raw_total.is_some_and(|t| t > page_len);
+        Self {
+            is_paged,
+            invalid_offset,
+            invalid_next_cursor,
+            offset,
+            next_offset,
+            raw_total,
+            inbox_total,
+        }
+    }
+}
+
+fn parse_usize_field(value: Option<&Value>) -> Option<usize> {
+    value
+        .and_then(Value::as_u64)
+        .and_then(|n| usize::try_from(n).ok())
+}
+
+fn total_inbox_count(paging: PagingInfo, page_inbox_count: usize) -> usize {
+    paging
+        .inbox_total
+        .or_else(|| {
+            if paging.is_paged {
+                paging.raw_total.map(|t| t.max(page_inbox_count))
+            } else {
+                None
+            }
+        })
+        .unwrap_or(page_inbox_count)
+}
+
+fn clear_confirmation_description(total_inbox: usize) -> String {
+    format!("确定删除全部 {total_inbox} 条已保存通知吗？此操作无法撤销。")
+}
+
 #[derive(Debug, Clone)]
 struct MessageItem {
     id: String,
@@ -225,6 +311,12 @@ pub struct Page {
     last_event_seq: Option<u64>,
     pending_inbox_refresh: bool,
     pending_claude_refresh: bool,
+    pending_reset_refresh: bool,
+    current_message_offset: usize,
+    page_cursor_history: Vec<usize>,
+    pending_page_nav: Option<PendingPageNav>,
+    pending_page_saw_busy: bool,
+    last_paging_info: PagingInfo,
 }
 
 impl Page {
@@ -263,6 +355,7 @@ impl Page {
             self.initial_query_sent = true;
             self.pending_inbox_refresh = false;
             self.pending_claude_refresh = false;
+            self.pending_reset_refresh = false;
             return Some(("remote-notifications.state".to_owned(), json!({})));
         }
         if has_data {
@@ -304,6 +397,8 @@ impl Page {
             .and_then(Value::as_array)
             .map(|arr| arr.iter().filter_map(MessageItem::from_json).collect())
             .unwrap_or_default();
+
+        let paging = self.sync_paging_from_snapshot(snapshot, messages.len(), busy, host_error);
 
         let chip_labels: Vec<String> = snapshot
             .get("chipLabels")
@@ -352,7 +447,8 @@ impl Page {
             .and_then(Value::as_bool)
             .unwrap_or(self.keep_banners_draft);
 
-        let total_inbox_count = messages.iter().filter(|m| !m.is_system_health).count();
+        let page_inbox_count = messages.iter().filter(|m| !m.is_system_health).count();
+        let total_inbox = total_inbox_count(paging, page_inbox_count);
         let visible_messages = self.filter_visible(&messages, filter_label.as_deref());
         let now_ms = current_epoch_ms();
 
@@ -364,9 +460,10 @@ impl Page {
                 snapshot,
                 busy,
                 keep_banners,
-                total_inbox_count,
+                total_inbox,
                 visible_messages.len(),
                 filter_label.is_some(),
+                paging,
                 &visible_messages,
                 &mut emitted,
             );
@@ -435,11 +532,14 @@ impl Page {
                             if wide {
                                 ui.row().fill().gap(10).items_stretch().children(|ui| {
                                     ui.column().w(Sizing::Percent(0.44)).h_fill().children(|ui| {
-                                        self.render_message_list(
+                                        self.render_message_pane(
                                             ui,
                                             &visible_messages,
                                             now_ms,
                                             filter_label.as_deref(),
+                                            paging,
+                                            total_inbox,
+                                            busy,
                                             &mut emitted,
                                         );
                                     });
@@ -467,20 +567,26 @@ impl Page {
                             if snapshot.get("messages").and_then(Value::as_array).is_some() {
                                 self.selected_detail_id = None;
                             }
-                            self.render_message_list(
+                            self.render_message_pane(
                                 ui,
                                 &visible_messages,
                                 now_ms,
                                 filter_label.as_deref(),
+                                paging,
+                                total_inbox,
+                                busy,
                                 &mut emitted,
                             );
                         }
                     } else {
-                        self.render_message_list(
+                        self.render_message_pane(
                             ui,
                             &visible_messages,
                             now_ms,
                             filter_label.as_deref(),
+                            paging,
+                            total_inbox,
+                            busy,
                             &mut emitted,
                         );
                     }
@@ -491,15 +597,17 @@ impl Page {
         // Clear confirmation AlertDialog (always declared at root scope).
         let clear_confirmed = ui
             .alert_dialog(CLEAR_DIALOG_KEY, "清空通知记录")
-            .description(format!(
-                "确定删除全部 {total_inbox_count} 条已保存通知吗？此操作无法撤销。"
-            ))
+            .description(clear_confirmation_description(total_inbox))
             .cancel("取消")
             .confirm("清空全部")
             .danger()
             .confirmed();
         if clear_confirmed {
             self.selected_detail_id = None;
+            self.page_cursor_history.clear();
+            self.current_message_offset = 0;
+            self.pending_page_nav = Some(PendingPageNav::Reset);
+            self.pending_page_saw_busy = false;
             emitted = Some((
                 "remote-notifications.messages.clear".to_owned(),
                 json!({ "confirm": true }),
@@ -606,6 +714,7 @@ impl Page {
         total_count: usize,
         visible_count: usize,
         is_filtered: bool,
+        paging: PagingInfo,
         visible_messages: &[&MessageItem],
         emitted: &mut Option<(String, Value)>,
     ) {
@@ -623,7 +732,20 @@ impl Page {
             _ => ("启动中", "neutral"),
         };
 
-        let count_text = if is_filtered || !self.search_query.trim().is_empty() {
+        let count_text = if paging.is_paged {
+            if paging.invalid_offset {
+                format!("分页过期 · 共 {total_count} 条")
+            } else if paging.offset > 0 {
+                if self.page_cursor_history.first() == Some(&0) {
+                    let page_num = self.page_cursor_history.len() + 1;
+                    format!("第 {page_num} 页 · 本页 {visible_count} / 共 {total_count} 条")
+                } else {
+                    format!("较早通知 · 本页 {visible_count} / 共 {total_count} 条")
+                }
+            } else {
+                format!("本页 {visible_count} / 共 {total_count} 条")
+            }
+        } else if is_filtered || !self.search_query.trim().is_empty() {
             format!("{visible_count}/{total_count} 条")
         } else {
             format!("{visible_count} 条")
@@ -687,7 +809,7 @@ impl Page {
                 .disabled(busy)
                 .clicked()
             {
-                *emitted = Some(("remote-notifications.state".to_owned(), json!({})));
+                self.request_refresh(emitted);
             }
             if ui
                 .button("立即同步")
@@ -698,10 +820,7 @@ impl Page {
                 .tooltip("立即执行一次签名拉取")
                 .clicked()
             {
-                *emitted = Some((
-                    "android-tools.notifications.sync-now".to_owned(),
-                    json!({}),
-                ));
+                self.request_sync_now(emitted);
             }
 
             if self.view_tab != ViewTab::Settings {
@@ -902,10 +1021,7 @@ impl Page {
                     .disabled(busy)
                     .clicked()
                 {
-                    *emitted = Some((
-                        "android-tools.notifications.sync-now".to_owned(),
-                        json!({}),
-                    ));
+                    self.request_sync_now(emitted);
                 }
             });
             if self.error_details_expanded {
@@ -956,7 +1072,13 @@ impl Page {
                 ui.row().w_fill().gap(10).items_center().children(|ui| {
                     ui.checkbox(&mut self.search_all, "搜索全部标签与 Claude 任务");
                     let scope = if self.search_all && !self.search_query.trim().is_empty() {
-                        "范围：全部标签与 Claude 任务"
+                        if self.last_paging_info.is_paged {
+                            "范围：全部标签与 Claude 任务（仅当前页）"
+                        } else {
+                            "范围：全部标签与 Claude 任务"
+                        }
+                    } else if self.last_paging_info.is_paged {
+                        "范围：当前视图（仅当前页）"
                     } else {
                         "范围：当前视图"
                     };
@@ -988,6 +1110,8 @@ impl Page {
                     all_btn.outline().clicked()
                 };
                 if all_clicked && !all_selected {
+                    self.pending_page_nav = Some(PendingPageNav::Reset);
+                    self.pending_page_saw_busy = false;
                     *emitted = Some((
                         "remote-notifications.filter.set".to_owned(),
                         json!({ "label": null }),
@@ -1011,6 +1135,8 @@ impl Page {
                         btn.outline().clicked()
                     };
                     if clicked && !selected {
+                        self.pending_page_nav = Some(PendingPageNav::Reset);
+                        self.pending_page_saw_busy = false;
                         *emitted = Some((
                             "remote-notifications.filter.set".to_owned(),
                             json!({ "label": label }),
@@ -1020,41 +1146,185 @@ impl Page {
             });
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn render_message_pane(
+        &mut self,
+        ui: &mut Ui<'_>,
+        visible: &[&MessageItem],
+        now_ms: i64,
+        filter_label: Option<&str>,
+        paging: PagingInfo,
+        total_inbox: usize,
+        busy: bool,
+        emitted: &mut Option<(String, Value)>,
+    ) {
+        if !paging.is_paged {
+            self.render_message_list(ui, visible, now_ms, filter_label, paging, emitted);
+            return;
+        }
+        ui.column().fill().gap(6).children(|ui| {
+            self.render_message_list(ui, visible, now_ms, filter_label, paging, emitted);
+            self.render_paging_bar(ui, paging, total_inbox, busy, emitted);
+        });
+    }
+
+    fn render_paging_bar(
+        &mut self,
+        ui: &mut Ui<'_>,
+        paging: PagingInfo,
+        total_inbox: usize,
+        busy: bool,
+        emitted: &mut Option<(String, Value)>,
+    ) {
+        let can_prev = !paging.invalid_offset
+            && self
+                .page_cursor_history
+                .last()
+                .is_some_and(|&c| c < paging.offset && paging.raw_total.is_none_or(|t| c < t));
+        let can_next = !paging.invalid_offset && paging.next_offset.is_some();
+        let can_newest = paging.offset > 0 || paging.invalid_offset;
+        let has_newer = can_newest && (self.pending_inbox_refresh || self.pending_claude_refresh);
+        let status = self.format_page_status(paging, total_inbox);
+
+        ui.column()
+            .w_fill()
+            .p(8)
+            .gap(4)
+            .bg_muted()
+            .bordered()
+            .rounded_md()
+            .children(|ui| {
+                ui.flow().w_fill().gap(8).items_center().children(|ui| {
+                    ui.text(status).text_sm().muted();
+                    if paging.invalid_offset {
+                        ui.badge("分页异常").warning();
+                    } else if paging.invalid_next_cursor {
+                        ui.badge("游标异常").warning();
+                    }
+                    if has_newer {
+                        ui.badge("有新通知").primary();
+                    }
+                    ui.spacer();
+                    if ui
+                        .button("返回最新")
+                        .icon(IconName::History)
+                        .ghost()
+                        .small()
+                        .tooltip("回到最新一页通知")
+                        .disabled(!can_newest || busy)
+                        .clicked()
+                    {
+                        self.request_newest_page(emitted);
+                    }
+                    if ui
+                        .button("上一页")
+                        .icon(IconName::ChevronLeft)
+                        .outline()
+                        .small()
+                        .tooltip("返回上一个已访问页")
+                        .disabled(!can_prev || busy)
+                        .clicked()
+                    {
+                        self.request_prev_page(paging, emitted);
+                    }
+                    if ui
+                        .button("下一页")
+                        .icon_end(IconName::ChevronRight)
+                        .outline()
+                        .small()
+                        .tooltip("查看更早的通知")
+                        .disabled(!can_next || busy)
+                        .clicked()
+                    {
+                        self.request_next_page(paging, emitted);
+                    }
+                });
+            });
+    }
+
     fn render_message_list(
         &mut self,
         ui: &mut Ui<'_>,
         visible: &[&MessageItem],
         now_ms: i64,
         filter_label: Option<&str>,
+        paging: PagingInfo,
         emitted: &mut Option<(String, Value)>,
     ) {
         if visible.is_empty() {
-            let desc = if !self.search_query.trim().is_empty() {
-                format!("没有包含“{}”的通知。", self.search_query.trim())
-            } else if let Some(lbl) = filter_label {
-                format!("标签“{lbl}”下暂无通知。")
-            } else if self.view_tab == ViewTab::ClaudeTask {
-                "暂无 Claude 自动任务通知。".to_owned()
+            let scoped_note = if paging.is_paged {
+                "（仅筛选当前页）"
             } else {
-                "点击“立即同步”拉取远程签名通知，或等待后台服务自动同步。".to_owned()
+                ""
             };
-            ui.empty("暂无通知")
+            let (empty_title, desc, show_return_newest) = if paging.invalid_offset {
+                (
+                    "当前页已无通知",
+                    "分页位置已过期或无效，请返回最新通知重新查看。".to_owned(),
+                    true,
+                )
+            } else if !self.search_query.trim().is_empty() {
+                (
+                    "暂无通知",
+                    format!("没有包含“{}”的通知。{scoped_note}", self.search_query.trim()),
+                    false,
+                )
+            } else if let Some(lbl) = filter_label {
+                (
+                    "暂无通知",
+                    format!("标签“{lbl}”下暂无通知。{scoped_note}"),
+                    false,
+                )
+            } else if self.view_tab == ViewTab::ClaudeTask {
+                (
+                    "暂无通知",
+                    format!("暂无 Claude 自动任务通知。{scoped_note}"),
+                    false,
+                )
+            } else if paging.offset > 0 {
+                (
+                    "本页暂无可显示通知",
+                    "当前页可能仅包含系统状态或其它标签记录，可切换页码或返回最新。".to_owned(),
+                    true,
+                )
+            } else {
+                (
+                    "暂无通知",
+                    "点击“立即同步”拉取远程签名通知，或等待后台服务自动同步。".to_owned(),
+                    false,
+                )
+            };
+            let mut empty_sync = false;
+            let mut empty_newest = false;
+            ui.empty(empty_title)
                 .icon(IconName::Bell)
                 .description(desc)
                 .children(|ui| {
-                    if ui
+                    if show_return_newest {
+                        if ui
+                            .button("返回最新")
+                            .icon(IconName::History)
+                            .primary()
+                            .small()
+                            .clicked()
+                        {
+                            empty_newest = true;
+                        }
+                    } else if ui
                         .button("立即同步")
                         .icon(IconName::Refresh)
                         .primary()
                         .small()
                         .clicked()
                     {
-                        *emitted = Some((
-                            "android-tools.notifications.sync-now".to_owned(),
-                            json!({}),
-                        ));
+                        empty_sync = true;
                     }
                 });
+            if empty_newest {
+                self.request_newest_page(emitted);
+            } else if empty_sync {
+                self.request_sync_now(emitted);
+            }
             return;
         }
 
@@ -1185,6 +1455,8 @@ impl Page {
             ui.copy_text(&text);
             self.copied_notice = Some(notice);
         } else if let Some(lbl) = filter_req {
+            self.pending_page_nav = Some(PendingPageNav::Reset);
+            self.pending_page_saw_busy = false;
             *emitted = Some((
                 "remote-notifications.filter.set".to_owned(),
                 json!({ "label": lbl }),
@@ -1642,6 +1914,200 @@ impl Page {
         }
     }
 
+    fn sync_paging_from_snapshot(
+        &mut self,
+        snapshot: &Value,
+        page_len: usize,
+        busy: bool,
+        host_error: &str,
+    ) -> PagingInfo {
+        let has_messages = snapshot.get("messages").and_then(Value::as_array).is_some();
+        if !has_messages {
+            if busy {
+                self.pending_page_saw_busy = true;
+            } else if !host_error.trim().is_empty() {
+                self.pending_page_nav = None;
+                self.pending_page_saw_busy = false;
+            }
+            return self.last_paging_info;
+        }
+
+        let info = PagingInfo::from_snapshot(snapshot, page_len);
+        if busy {
+            self.pending_page_saw_busy = true;
+            self.last_paging_info = info;
+            return info;
+        }
+        if !host_error.trim().is_empty() {
+            self.pending_page_nav = None;
+            self.pending_page_saw_busy = false;
+            self.last_paging_info = info;
+            return info;
+        }
+
+        if info.invalid_offset {
+            self.page_cursor_history.clear();
+            self.current_message_offset = info.offset;
+            self.pending_page_nav = None;
+            self.pending_page_saw_busy = false;
+            self.last_paging_info = info;
+            return info;
+        }
+
+        match self.pending_page_nav {
+            Some(PendingPageNav::Next { from, target }) => {
+                if info.offset == target && target > from {
+                    if self.page_cursor_history.last().copied() != Some(from) {
+                        self.page_cursor_history.push(from);
+                    }
+                    self.current_message_offset = info.offset;
+                    self.pending_page_nav = None;
+                    self.pending_page_saw_busy = false;
+                } else if info.offset != from || self.pending_page_saw_busy {
+                    self.pending_page_nav = None;
+                    self.pending_page_saw_busy = false;
+                    self.reconcile_offset_without_transition(info.offset, info.raw_total);
+                }
+            }
+            Some(PendingPageNav::Prev {
+                target,
+                popped_from,
+            }) => {
+                if info.offset == target {
+                    while self
+                        .page_cursor_history
+                        .last()
+                        .is_some_and(|&c| c >= info.offset)
+                    {
+                        self.page_cursor_history.pop();
+                    }
+                    self.current_message_offset = info.offset;
+                    self.pending_page_nav = None;
+                    self.pending_page_saw_busy = false;
+                } else if info.offset != popped_from || self.pending_page_saw_busy {
+                    self.pending_page_nav = None;
+                    self.pending_page_saw_busy = false;
+                    self.reconcile_offset_without_transition(info.offset, info.raw_total);
+                }
+            }
+            Some(PendingPageNav::Reset) => {
+                if info.offset == 0 {
+                    self.page_cursor_history.clear();
+                    self.current_message_offset = 0;
+                    self.pending_page_nav = None;
+                    self.pending_page_saw_busy = false;
+                } else if self.pending_page_saw_busy {
+                    self.pending_page_nav = None;
+                    self.pending_page_saw_busy = false;
+                    self.reconcile_offset_without_transition(info.offset, info.raw_total);
+                }
+            }
+            None => {
+                self.reconcile_offset_without_transition(info.offset, info.raw_total);
+            }
+        }
+
+        self.last_paging_info = info;
+        info
+    }
+
+    fn reconcile_offset_without_transition(&mut self, offset: usize, raw_total: Option<usize>) {
+        if offset == 0 {
+            self.page_cursor_history.clear();
+        } else {
+            self.page_cursor_history
+                .retain(|&cursor| cursor < offset && raw_total.is_none_or(|t| cursor < t));
+        }
+        self.current_message_offset = offset;
+    }
+
+    fn format_page_status(&self, paging: PagingInfo, total_inbox: usize) -> String {
+        if paging.invalid_offset {
+            return format!("分页位置已过期 · 共 {total_inbox} 条");
+        }
+        let suffix = if paging.invalid_next_cursor {
+            " · 下一页游标异常"
+        } else {
+            ""
+        };
+        if paging.offset == 0 {
+            format!("第 1 页 · 共 {total_inbox} 条{suffix}")
+        } else if self.page_cursor_history.first() == Some(&0) {
+            let page_num = self.page_cursor_history.len() + 1;
+            format!("第 {page_num} 页 · 较早通知 · 共 {total_inbox} 条{suffix}")
+        } else {
+            format!("较早通知 · 共 {total_inbox} 条{suffix}")
+        }
+    }
+
+    fn request_next_page(&mut self, paging: PagingInfo, emitted: &mut Option<(String, Value)>) {
+        if paging.invalid_offset {
+            return;
+        }
+        let Some(target) = paging.next_offset else {
+            return;
+        };
+        if target <= paging.offset || paging.raw_total.is_some_and(|t| target >= t) {
+            return;
+        }
+        self.pending_page_nav = Some(PendingPageNav::Next {
+            from: paging.offset,
+            target,
+        });
+        self.pending_page_saw_busy = false;
+        *emitted = Some((
+            "remote-notifications.state".to_owned(),
+            json!({ "messageOffset": target }),
+        ));
+    }
+
+    fn request_prev_page(&mut self, paging: PagingInfo, emitted: &mut Option<(String, Value)>) {
+        if paging.invalid_offset {
+            return;
+        }
+        let Some(&target) = self.page_cursor_history.last() else {
+            return;
+        };
+        if target >= paging.offset || paging.raw_total.is_some_and(|t| target >= t) {
+            self.page_cursor_history
+                .retain(|&c| c < paging.offset && paging.raw_total.is_none_or(|t| c < t));
+            return;
+        }
+        self.pending_page_nav = Some(PendingPageNav::Prev {
+            target,
+            popped_from: paging.offset,
+        });
+        self.pending_page_saw_busy = false;
+        *emitted = Some((
+            "remote-notifications.state".to_owned(),
+            json!({ "messageOffset": target }),
+        ));
+    }
+
+    fn request_newest_page(&mut self, emitted: &mut Option<(String, Value)>) {
+        self.pending_page_nav = Some(PendingPageNav::Reset);
+        self.pending_page_saw_busy = false;
+        *emitted = Some((
+            "remote-notifications.state".to_owned(),
+            json!({ "messageOffset": 0 }),
+        ));
+    }
+
+    fn request_refresh(&mut self, emitted: &mut Option<(String, Value)>) {
+        self.pending_page_nav = Some(PendingPageNav::Reset);
+        self.pending_page_saw_busy = false;
+        *emitted = Some(("remote-notifications.state".to_owned(), json!({})));
+    }
+
+    fn request_sync_now(&mut self, emitted: &mut Option<(String, Value)>) {
+        self.pending_page_nav = Some(PendingPageNav::Reset);
+        self.pending_page_saw_busy = false;
+        *emitted = Some((
+            "android-tools.notifications.sync-now".to_owned(),
+            json!({}),
+        ));
+    }
+
     fn observe_host_event(&mut self, snapshot: &Value) {
         let Some(event) = snapshot.get("_event").and_then(Value::as_object) else {
             return;
@@ -1661,6 +2127,7 @@ impl Page {
             "backfill.completed" | "inbox.cleared" => {
                 self.pending_inbox_refresh = true;
                 self.pending_claude_refresh = true;
+                self.pending_reset_refresh = true;
             }
             "message.received" if !is_hidden_event_payload(payload) => {
                 let is_claude = payload
@@ -1678,26 +2145,44 @@ impl Page {
     }
 
     fn apply_pending_event_refresh(&mut self, busy: bool, emitted: &mut Option<(String, Value)>) {
-        if let Some((cmd, _)) = emitted.as_ref() {
+        if let Some((cmd, args)) = emitted.as_ref() {
             if cmd == "remote-notifications.state" {
-                self.pending_inbox_refresh = false;
-                self.pending_claude_refresh = false;
+                let targets_newest = match args.get("messageOffset") {
+                    None => true,
+                    Some(v) => v.as_u64() == Some(0),
+                };
+                if targets_newest {
+                    self.pending_inbox_refresh = false;
+                    self.pending_claude_refresh = false;
+                    self.pending_reset_refresh = false;
+                }
             }
             return;
         }
+        let viewing_older =
+            self.current_message_offset > 0 || self.last_paging_info.invalid_offset;
         let global_search = self.search_all && !self.search_query.trim().is_empty();
         let relevant = match self.view_tab {
             ViewTab::Inbox => {
-                self.pending_inbox_refresh || (global_search && self.pending_claude_refresh)
+                self.pending_reset_refresh
+                    || (!viewing_older
+                        && (self.pending_inbox_refresh
+                            || (global_search && self.pending_claude_refresh)))
             }
             ViewTab::ClaudeTask => {
-                self.pending_claude_refresh || (global_search && self.pending_inbox_refresh)
+                self.pending_reset_refresh
+                    || (!viewing_older
+                        && (self.pending_claude_refresh
+                            || (global_search && self.pending_inbox_refresh)))
             }
             ViewTab::Settings => false,
         };
         if !busy && relevant {
             self.pending_inbox_refresh = false;
             self.pending_claude_refresh = false;
+            self.pending_reset_refresh = false;
+            self.pending_page_nav = Some(PendingPageNav::Reset);
+            self.pending_page_saw_busy = false;
             *emitted = Some(("remote-notifications.state".to_owned(), json!({})));
         }
     }
@@ -2065,5 +2550,309 @@ mod tests {
         assert_eq!(p.selected_detail_id.as_deref(), Some("m1"));
         assert_eq!(p.search_query, "keep");
         assert!(p.copied_notice.is_none());
+    }
+
+    #[test]
+    fn inbox_navigation_uses_server_cursors() {
+        let mut p = Page::default();
+
+        // 1. Small / legacy unpaged payloads hide paging actions and preserve counts.
+        let legacy = json!({
+            "messages": [
+                { "id": "m1", "message": "[Codex] one", "isSystemHealth": false },
+                { "id": "h1", "message": "[CHRS 健康] ok", "isSystemHealth": true }
+            ]
+        });
+        let legacy_paging = p.sync_paging_from_snapshot(&legacy, 2, false, "");
+        assert!(!legacy_paging.is_paged);
+        assert_eq!(total_inbox_count(legacy_paging, 1), 1);
+        let mut emitted = None;
+        p.request_next_page(legacy_paging, &mut emitted);
+        p.request_prev_page(legacy_paging, &mut emitted);
+        assert!(emitted.is_none());
+
+        let single_page = json!({
+            "messages": [
+                { "id": "m1", "message": "[Codex] one", "isSystemHealth": false },
+                { "id": "h1", "message": "[CHRS 健康] ok", "isSystemHealth": true }
+            ],
+            "messageOffset": 0,
+            "nextMessageOffset": null,
+            "messageTotal": 2,
+            "inboxSummary": { "messageCount": 1 }
+        });
+        let single_paging = p.sync_paging_from_snapshot(&single_page, 2, false, "");
+        assert!(!single_paging.is_paged);
+        assert_eq!(
+            clear_confirmation_description(total_inbox_count(single_paging, 1)),
+            "确定删除全部 1 条已保存通知吗？此操作无法撤销。"
+        );
+
+        // 2. Variable-size newest-first pages: 0 -> 3 -> 5, with 1 health record out of 8 total.
+        let page0 = json!({
+            "messages": [
+                { "id": "m7", "message": "[Codex] 7" },
+                { "id": "m6", "message": "[Codex] 6" },
+                { "id": "h1", "message": "[CHRS 健康] ok", "isSystemHealth": true }
+            ],
+            "messageOffset": 0,
+            "nextMessageOffset": 3,
+            "messageTotal": 8,
+            "inboxSummary": { "messageCount": 7 }
+        });
+        let p0 = p.sync_paging_from_snapshot(&page0, 3, false, "");
+        assert!(p0.is_paged);
+        assert_eq!(p0.offset, 0);
+        assert_eq!(p0.next_offset, Some(3));
+        assert_eq!(total_inbox_count(p0, 2), 7);
+        assert_eq!(
+            clear_confirmation_description(total_inbox_count(p0, 2)),
+            "确定删除全部 7 条已保存通知吗？此操作无法撤销。"
+        );
+
+        // Next page from 0 -> 3; stale busy frame must not corrupt history.
+        p.request_next_page(p0, &mut emitted);
+        assert_eq!(
+            emitted.take(),
+            Some((
+                "remote-notifications.state".to_owned(),
+                json!({ "messageOffset": 3 })
+            ))
+        );
+        let stale_busy = p.sync_paging_from_snapshot(&page0, 3, true, "");
+        assert_eq!(stale_busy.offset, 0);
+        assert!(p.page_cursor_history.is_empty());
+
+        let page1 = json!({
+            "messages": [
+                { "id": "m5", "message": "[Codex] 5" },
+                { "id": "m4", "message": "[Codex] 4" }
+            ],
+            "messageOffset": 3,
+            "nextMessageOffset": 5,
+            "messageTotal": 8,
+            "inboxSummary": { "messageCount": 7 }
+        });
+        let p1 = p.sync_paging_from_snapshot(&page1, 2, false, "");
+        assert_eq!(p1.offset, 3);
+        assert_eq!(p1.next_offset, Some(5));
+        assert_eq!(p.page_cursor_history, vec![0]);
+        assert!(p.format_page_status(p1, total_inbox_count(p1, 2)).contains("第 2 页"));
+        assert!(p.format_page_status(p1, total_inbox_count(p1, 2)).contains("7"));
+
+        // Live message event while viewing older page defers auto-refresh and survives Next.
+        p.observe_host_event(&json!({
+            "_event": { "seq": 10, "type": "message.received", "payload": { "message": "[Codex] new" } }
+        }));
+        p.apply_pending_event_refresh(false, &mut emitted);
+        assert!(emitted.is_none());
+        assert!(p.pending_inbox_refresh);
+
+        // Next page from 3 -> 5 (page size changed from 3 to 2).
+        p.request_next_page(p1, &mut emitted);
+        assert_eq!(
+            emitted.as_ref(),
+            Some(&(
+                "remote-notifications.state".to_owned(),
+                json!({ "messageOffset": 5 })
+            ))
+        );
+        p.apply_pending_event_refresh(false, &mut emitted);
+        assert!(p.pending_inbox_refresh);
+        emitted = None;
+
+        let page2 = json!({
+            "messages": [
+                { "id": "h0", "message": "[CHRS 健康] old", "isSystemHealth": true },
+                { "id": "m2", "message": "[Codex] 2" },
+                { "id": "m1", "message": "[Codex] 1" }
+            ],
+            "messageOffset": 5,
+            "nextMessageOffset": null,
+            "messageTotal": 8,
+            "inboxSummary": { "messageCount": 7 }
+        });
+        let p2 = p.sync_paging_from_snapshot(&page2, 3, false, "");
+        assert!(p2.is_paged);
+        assert_eq!(p2.offset, 5);
+        assert_eq!(p2.next_offset, None);
+        assert_eq!(p.page_cursor_history, vec![0, 3]);
+        assert!(p.format_page_status(p2, total_inbox_count(p2, 2)).contains("第 3 页"));
+        assert_eq!(
+            clear_confirmation_description(total_inbox_count(p2, 0)),
+            "确定删除全部 7 条已保存通知吗？此操作无法撤销。"
+        );
+        p.request_next_page(p2, &mut emitted);
+        assert!(emitted.is_none());
+
+        // Previous page uses actual cursor history (3, NOT 5 - page_len = 2).
+        p.request_prev_page(p2, &mut emitted);
+        assert_eq!(
+            emitted.take(),
+            Some((
+                "remote-notifications.state".to_owned(),
+                json!({ "messageOffset": 3 })
+            ))
+        );
+        let p1_again = p.sync_paging_from_snapshot(&page1, 2, false, "");
+        assert_eq!(p.page_cursor_history, vec![0]);
+
+        p.request_prev_page(p1_again, &mut emitted);
+        assert_eq!(
+            emitted.take(),
+            Some((
+                "remote-notifications.state".to_owned(),
+                json!({ "messageOffset": 0 })
+            ))
+        );
+        let p0_again = p.sync_paging_from_snapshot(&page0, 3, false, "");
+        assert!(p.page_cursor_history.is_empty());
+
+        // 3. Return to newest clears pending live refresh and cursor history.
+        p.request_next_page(p0_again, &mut emitted);
+        emitted = None;
+        let p1_third = p.sync_paging_from_snapshot(&page1, 2, false, "");
+        assert_eq!(p1_third.offset, 3);
+        assert_eq!(p.page_cursor_history, vec![0]);
+        assert!(p.pending_inbox_refresh);
+        p.request_newest_page(&mut emitted);
+        assert_eq!(
+            emitted.as_ref(),
+            Some(&(
+                "remote-notifications.state".to_owned(),
+                json!({ "messageOffset": 0 })
+            ))
+        );
+        p.apply_pending_event_refresh(false, &mut emitted);
+        assert!(!p.pending_inbox_refresh);
+        emitted = None;
+        p.sync_paging_from_snapshot(&page0, 3, false, "");
+        assert!(p.page_cursor_history.is_empty());
+        assert_eq!(p.current_message_offset, 0);
+
+        // 4. Refresh resets paging on success and preserves history on transient error.
+        p.request_next_page(p0, &mut emitted);
+        emitted = None;
+        p.sync_paging_from_snapshot(&page1, 2, false, "");
+        assert_eq!(p.page_cursor_history, vec![0]);
+
+        p.request_refresh(&mut emitted);
+        assert_eq!(
+            emitted.take(),
+            Some(("remote-notifications.state".to_owned(), json!({})))
+        );
+        p.sync_paging_from_snapshot(&page1, 2, false, "timeout");
+        assert_eq!(p.page_cursor_history, vec![0]);
+
+        p.request_refresh(&mut emitted);
+        emitted = None;
+        p.sync_paging_from_snapshot(&page0, 3, false, "");
+        assert!(p.page_cursor_history.is_empty());
+        assert_eq!(p.current_message_offset, 0);
+
+        // inbox.cleared forces reset refresh even while viewing an older page.
+        p.request_next_page(p0, &mut emitted);
+        emitted = None;
+        p.sync_paging_from_snapshot(&page1, 2, false, "");
+        p.observe_host_event(&json!({
+            "_event": { "seq": 11, "type": "inbox.cleared", "payload": {} }
+        }));
+        p.apply_pending_event_refresh(false, &mut emitted);
+        assert_eq!(
+            emitted.take(),
+            Some(("remote-notifications.state".to_owned(), json!({})))
+        );
+        let cleared = json!({
+            "messages": [],
+            "messageOffset": 0,
+            "nextMessageOffset": null,
+            "messageTotal": 0,
+            "inboxSummary": { "messageCount": 0 }
+        });
+        let cleared_paging = p.sync_paging_from_snapshot(&cleared, 0, false, "");
+        assert!(!cleared_paging.is_paged);
+        assert!(p.page_cursor_history.is_empty());
+        assert_eq!(p.current_message_offset, 0);
+
+        // 5. Invalid nextMessageOffset cursors are blocked (loop, backwards, past-end, wrong type).
+        for bad_next in [json!(-1), json!("4"), json!(3), json!(1), json!(8), json!(99)] {
+            let bad = json!({
+                "messages": [{ "id": "m5", "message": "[Codex] 5" }],
+                "messageOffset": 3,
+                "nextMessageOffset": bad_next,
+                "messageTotal": 8,
+                "inboxSummary": { "messageCount": 7 }
+            });
+            let info = p.sync_paging_from_snapshot(&bad, 1, false, "");
+            assert!(info.invalid_next_cursor);
+            assert_eq!(info.next_offset, None);
+            p.request_next_page(info, &mut emitted);
+            assert!(emitted.is_none());
+        }
+
+        // 6. Invalid / out-of-range messageOffset clears history and keeps return-to-newest working.
+        for bad_offset in [json!(-2), json!("bad"), json!(8)] {
+            let mut invalid_page = Page {
+                page_cursor_history: vec![0, 3],
+                ..Page::default()
+            };
+            let bad = json!({
+                "messages": [],
+                "messageOffset": bad_offset,
+                "nextMessageOffset": 10,
+                "messageTotal": 8,
+                "inboxSummary": { "messageCount": 7 }
+            });
+            let info = invalid_page.sync_paging_from_snapshot(&bad, 0, false, "");
+            assert!(info.is_paged);
+            assert!(info.invalid_offset);
+            assert_eq!(info.next_offset, None);
+            assert!(invalid_page.page_cursor_history.is_empty());
+            invalid_page.request_prev_page(info, &mut emitted);
+            invalid_page.request_next_page(info, &mut emitted);
+            assert!(emitted.is_none());
+            invalid_page.request_newest_page(&mut emitted);
+            assert_eq!(
+                emitted.take(),
+                Some((
+                    "remote-notifications.state".to_owned(),
+                    json!({ "messageOffset": 0 })
+                ))
+            );
+        }
+
+        // 7. Fallback to messageTotal when paged and inboxSummary.messageCount is absent.
+        let no_summary = json!({
+            "messages": [{ "id": "m5", "message": "[Codex] 5" }],
+            "messageOffset": 3,
+            "nextMessageOffset": 4,
+            "messageTotal": 9
+        });
+        let ns = PagingInfo::from_snapshot(&no_summary, 1);
+        assert_eq!(total_inbox_count(ns, 1), 9);
+
+        // 8. Direct jump to older offset without cursor history disables Prev and avoids fake page number.
+        let mut jumped = Page::default();
+        let jump_snap = json!({
+            "messages": [{ "id": "m3", "message": "[Codex] 3" }],
+            "messageOffset": 4,
+            "nextMessageOffset": 6,
+            "messageTotal": 8,
+            "inboxSummary": { "messageCount": 7 }
+        });
+        let jp = jumped.sync_paging_from_snapshot(&jump_snap, 1, false, "");
+        assert!(jp.is_paged);
+        assert!(jumped.page_cursor_history.is_empty());
+        assert!(!jumped.format_page_status(jp, 7).contains("第 "));
+        jumped.request_prev_page(jp, &mut emitted);
+        assert!(emitted.is_none());
+        jumped.request_next_page(jp, &mut emitted);
+        assert_eq!(
+            emitted.take(),
+            Some((
+                "remote-notifications.state".to_owned(),
+                json!({ "messageOffset": 6 })
+            ))
+        );
     }
 }

@@ -24,6 +24,7 @@ param(
     [switch]$ReplaceCurrent,
     [switch]$RollbackRust,
     [switch]$RepairRustComponents,
+    [switch]$PrepareRustUpdate,
     [string]$RustTargetDir,
     [ValidatePattern('^[0-9a-f]{40}$')][string]$RustLocalCommit,
     [switch]$NoRestore,
@@ -39,7 +40,7 @@ try {
     # Deployment rule (AGENTS.md "部署铁律"): only build and deploy from a checkout that exactly
     # matches the shared repository. This runs before the desktop-session hand-off as well.
     if ($RustLocalCommit) {
-        if (-not $Rust -or -not ($ReplaceCurrent -or $RollbackRust -or $RepairRustComponents) -or $Scope -ne 'Core' -or $ToolId.Count) {
+        if (-not $Rust -or -not ($ReplaceCurrent -or $RollbackRust -or $RepairRustComponents -or $PrepareRustUpdate) -or $Scope -ne 'Core' -or $ToolId.Count) {
             throw 'A local commit is supported only for native installation and recovery.'
         }
         $syncedSource = & (Join-Path $PSScriptRoot '../desktop/packaging/windows/assert-local-checkout.ps1') -Commit $RustLocalCommit
@@ -84,13 +85,13 @@ public static class MptDesktopNameProbe {
     $repositoryRoot = [IO.Path]::GetFullPath((Split-Path -Parent $PSScriptRoot))
     $installRoot = [IO.Path]::GetFullPath(
         (Join-Path $env:LOCALAPPDATA 'Programs\MyPowerTools'))
-    if (($ReplaceCurrent -or $RollbackRust -or $RepairRustComponents -or $RustTargetDir) -and -not $Rust) {
+    if (($ReplaceCurrent -or $RollbackRust -or $RepairRustComponents -or $RustTargetDir -or $PrepareRustUpdate) -and -not $Rust) {
         throw 'The native deployment options require -Rust.'
     }
-    if (@($ReplaceCurrent,$RollbackRust,$RepairRustComponents | Where-Object { $_ }).Count -gt 1) { throw 'Select only one deployment action.' }
+    if (@($ReplaceCurrent,$RollbackRust,$RepairRustComponents,$PrepareRustUpdate | Where-Object { $_ }).Count -gt 1) { throw 'Select only one deployment action.' }
     if ($Rust) {
         $nativeDev = Join-Path $repositoryRoot 'desktop/packaging/windows/start-windows-dev-rust.ps1'
-        & $nativeDev -SyncedSource $syncedSource -Configuration $Configuration -NoRestore:$NoRestore -NoOpenShell:$NoOpenShell -ReplaceCurrent:$ReplaceCurrent -RollbackRust:$RollbackRust -RepairRustComponents:$RepairRustComponents -RustTargetDir $RustTargetDir
+        & $nativeDev -SyncedSource $syncedSource -Configuration $Configuration -NoRestore:$NoRestore -NoOpenShell:$NoOpenShell -ReplaceCurrent:$ReplaceCurrent -RollbackRust:$RollbackRust -RepairRustComponents:$RepairRustComponents -PrepareRustUpdate:$PrepareRustUpdate -RustTargetDir $RustTargetDir
         return
     }
     $updateScript = Join-Path $repositoryRoot 'scripts\update-windows-dev.ps1'

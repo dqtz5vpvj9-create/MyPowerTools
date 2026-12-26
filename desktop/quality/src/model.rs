@@ -7,7 +7,7 @@ use std::fmt;
 /// Byte count in one mebibyte (MiB = 1,048,576 bytes).
 pub const MIB: u64 = 1024 * 1024;
 
-/// Official Rust desktop binaries tracked by the quality gate (including `mpt-capture`).
+/// Official Rust desktop binaries tracked by the quality gate (including `mpt-capture` and `mpt-maintenance`).
 pub const OFFICIAL_BINARIES: &[&str] = &[
     "MyPowerTools",
     "mpt-core",
@@ -17,6 +17,7 @@ pub const OFFICIAL_BINARIES: &[&str] = &[
     "mpt-broker",
     "mpt-remap",
     "mpt-capture",
+    "mpt-maintenance",
     "mpt-updater",
 ];
 
@@ -29,6 +30,8 @@ pub const WINDOWS_REQUIRED_BINARIES: &[&str] = &[
     "mpt-remap",
     "mpt-transfer-mcp",
     "mpt-web",
+    "mpt-capture",
+    "mpt-maintenance",
     "mpt-updater",
 ];
 
@@ -45,7 +48,7 @@ pub const MACOS_REQUIRED_BINARIES: &[&str] = &[
 /// Required binaries for macOS `MyPowerTools Installer.app` bundles (matches `desktop/packaging/macos/build-installer-bundle.sh`).
 pub const MACOS_INSTALLER_REQUIRED_BINARIES: &[&str] = &["mpt-installer-mac", "mpt-updater"];
 
-/// Optional Rust sidecar binaries allowed in desktop release packages and still strictly audited as non-.NET native executables.
+/// Optional Rust sidecar binaries allowed in non-Windows desktop release packages (required on Windows) and still strictly audited as non-.NET native executables.
 pub const ALLOWLISTED_RUST_SIDECARS: &[&str] = &["mpt-capture"];
 
 /// Required core binaries for the standard desktop scenario.
@@ -173,7 +176,7 @@ impl fmt::Display for Scenario {
 pub enum ProcessCategory {
     /// `MyPowerTools` UI shell process (60 MiB / 0.1% single-core CPU budget).
     Shell,
-    /// `mpt-core`, `mpt`, `mpt-transfer-mcp`, `mpt-broker`, `mpt-remap`, `mpt-capture`, `mpt-updater` (100 MiB budget).
+    /// `mpt-core`, `mpt`, `mpt-transfer-mcp`, `mpt-broker`, `mpt-remap`, `mpt-capture`, `mpt-maintenance`, `mpt-updater` (100 MiB budget).
     Background,
     /// `mpt-web` and OS WebView child processes (WebView2, WebKit, etc.).
     WebView,

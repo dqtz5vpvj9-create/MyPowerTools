@@ -128,6 +128,20 @@ pub struct SourceRuntimeView {
     pub service_log_path: String,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct RuntimeView {
+    pub known: bool,
+    pub ready: bool,
+    pub smart_bird_ready: bool,
+    pub python_ready: bool,
+    pub scripts_ready: bool,
+    pub adb_bundled: bool,
+    pub adb_path: String,
+    pub smart_bird_path: String,
+    pub python_path: String,
+    pub summary: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct FacadeDraft {
     pub base_url: String,
@@ -270,6 +284,7 @@ pub struct PageState {
     pub remove_smtp_password: bool,
 
     pub host_stale: bool,
+    pub has_snapshot: bool,
     pub has_status: bool,
     pub status_state: String,
     pub status_summary: String,
@@ -277,6 +292,7 @@ pub struct PageState {
     pub telemetry: TelemetryView,
     pub checks: Vec<CheckItem>,
     pub source_runtime: SourceRuntimeView,
+    pub runtime: RuntimeView,
     pub history: Vec<SamplePoint>,
 
     pub show_surface: bool,
@@ -340,6 +356,7 @@ impl Default for PageState {
             smtp_password_input: String::new(),
             remove_smtp_password: false,
             host_stale: false,
+            has_snapshot: false,
             has_status: false,
             status_state: String::new(),
             status_summary: String::new(),
@@ -347,6 +364,7 @@ impl Default for PageState {
             telemetry: TelemetryView::default(),
             checks: Vec::new(),
             source_runtime: SourceRuntimeView::default(),
+            runtime: RuntimeView::default(),
             history: Vec::new(),
             show_surface: true,
             show_dew_point: true,
@@ -442,6 +460,14 @@ impl PageState {
         self.last_snapshot_hash = hash;
         self.last_command = command.clone();
 
+        if obj.get("localConfig").is_some()
+            || obj.get("settings").is_some()
+            || obj.get("runtime").is_some()
+            || obj.get("status").is_some()
+        {
+            self.has_snapshot = true;
+        }
+
         if let Some(url) = obj.get("dashboardUrl").and_then(Value::as_str)
             && !url.is_empty()
         {
@@ -466,6 +492,9 @@ impl PageState {
         }
         if let Some(src) = obj.get("sourceRuntime") {
             self.source_runtime = parse_source_runtime(src);
+        }
+        if let Some(rt) = obj.get("runtime").filter(|v| v.is_object()) {
+            self.runtime = parse_runtime_view(rt);
         }
 
         if let Some(local) = obj.get("localConfig").or_else(|| obj.get("config"))
@@ -1029,6 +1058,90 @@ fn parse_source_runtime(v: &Value) -> SourceRuntimeView {
         scheduled_task_name: get_str(v, "scheduledTaskName"),
         service_log_path: get_str(v, "serviceLogPath"),
     }
+}
+
+fn parse_runtime_view(v: &Value) -> RuntimeView {
+    RuntimeView {
+        known: true,
+        ready: v.get("ready").and_then(Value::as_bool).unwrap_or(false),
+        smart_bird_ready: v
+            .get("smartBirdReady")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        python_ready: v
+            .get("pythonReady")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        scripts_ready: v
+            .get("scriptsReady")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        adb_bundled: v
+            .get("adbBundled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        adb_path: get_str(v, "adbPath"),
+        smart_bird_path: get_str(v, "smartBirdPath"),
+        python_path: get_str(v, "pythonPath"),
+        summary: get_str(v, "summary"),
+    }
+}
+
+fn looks_like_missing_dependency(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "not found",
+        "was not found",
+        "not installed",
+        "missing",
+        "enoent",
+        "on path",
+        "未安装",
+        "未找到",
+        "找不到",
+        "缺失",
+        "不存在",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn looks_like_raw_status_issue(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    looks_like_missing_dependency(text)
+        || lower.contains("error sending request")
+        || lower.contains("connection refused")
+        || lower.contains("connect smartbird")
+}
+
+/// Converts raw missing-dependency host errors into calm, actionable Chinese guidance
+/// while preserving non-dependency error messages verbatim.
+pub fn present_host_error(raw: &str) -> (String, bool) {
+    if looks_like_missing_dependency(raw) {
+        (
+            "部分本机运行组件暂未就绪，您仍可查看和保存温控计划与环境设置，准备完成后点击“重试连接”。"
+                .to_string(),
+            true,
+        )
+    } else {
+        (raw.to_string(), false)
+    }
+}
+
+/// Formats offline/degraded status banners in plain concise Chinese without dumping
+/// raw missing-dependency or low-level network error strings on the first view.
+pub fn present_status_banner(summary: &str, next_action: &str) -> String {
+    let head = if summary.trim().is_empty() || looks_like_raw_status_issue(summary) {
+        "当前尚未连接到本机 SmartBird 实时服务，已保留您的温控计划与环境设置。"
+    } else {
+        summary.trim()
+    };
+    let tail = if next_action.trim().is_empty() || looks_like_raw_status_issue(next_action) {
+        "请确认本机服务与设备已就绪，或前往“环境与配置”检查设置后点击“重试连接”。"
+    } else {
+        next_action.trim()
+    };
+    format!("{head}\n{tail}")
 }
 
 fn parse_facade_draft(v: &Value) -> FacadeDraft {

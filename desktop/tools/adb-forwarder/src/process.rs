@@ -1073,30 +1073,369 @@ impl ProcessRunner for SystemProcessRunner {
     }
 }
 
-/// Resolves the ADB executable path, handling minimal launchd PATH on macOS.
+/// Resolves the ADB executable path, discovering bundled/SDK installs on Windows
+/// and handling minimal launchd PATH on macOS.
 pub fn resolve_adb_path(configured: &str, is_macos: bool) -> String {
     let trimmed = configured.trim();
-    if trimmed.is_empty() {
-        return resolve_adb_path("adb", is_macos);
-    }
-    if !is_macos || trimmed != "adb" {
+    if is_macos {
+        if trimmed.is_empty() {
+            return resolve_adb_path("adb", true);
+        }
+        if trimmed != "adb" {
+            return trimmed.to_string();
+        }
+        if let Ok(path_var) = std::env::var("PATH") {
+            for dir in std::env::split_paths(&path_var) {
+                let candidate = dir.join("adb");
+                if candidate.is_file() {
+                    return candidate.to_string_lossy().to_string();
+                }
+            }
+        }
+        for fixed in ["/opt/homebrew/bin/adb", "/usr/local/bin/adb"] {
+            let p = Path::new(fixed);
+            if p.is_file() {
+                return fixed.to_string();
+            }
+        }
         return trimmed.to_string();
     }
-    if let Ok(path_var) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            let candidate = dir.join("adb");
-            if candidate.is_file() {
-                return candidate.to_string_lossy().to_string();
+
+    #[cfg(windows)]
+    {
+        if !is_default_windows_adb_name(trimmed) {
+            return trimmed.to_string();
+        }
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf));
+        let android_sdk_root = std::env::var_os("ANDROID_SDK_ROOT");
+        let android_home = std::env::var_os("ANDROID_HOME");
+        let local_app_data = std::env::var_os("LOCALAPPDATA");
+        let path_var = std::env::var_os("PATH");
+        return resolve_windows_adb_or_fallback(
+            configured,
+            exe_dir.as_deref(),
+            android_sdk_root.as_deref(),
+            android_home.as_deref(),
+            local_app_data.as_deref(),
+            path_var.as_deref(),
+        );
+    }
+
+    #[cfg(not(windows))]
+    {
+        if trimmed.is_empty() {
+            "adb".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+fn is_default_windows_adb_name(trimmed: &str) -> bool {
+    trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("adb")
+        || trimmed.eq_ignore_ascii_case("adb.exe")
+}
+
+#[cfg(any(windows, test))]
+fn resolve_windows_adb_or_fallback(
+    configured: &str,
+    exe_dir: Option<&Path>,
+    android_sdk_root: Option<&std::ffi::OsStr>,
+    android_home: Option<&std::ffi::OsStr>,
+    local_app_data: Option<&std::ffi::OsStr>,
+    path_var: Option<&std::ffi::OsStr>,
+) -> String {
+    let trimmed = configured.trim();
+    let fallback = if trimmed.is_empty() { "adb" } else { trimmed };
+    if !is_default_windows_adb_name(trimmed) {
+        return fallback.to_string();
+    }
+    resolve_windows_adb_path_from(
+        exe_dir,
+        android_sdk_root,
+        android_home,
+        local_app_data,
+        path_var,
+    )
+    .unwrap_or_else(|| fallback.to_string())
+}
+
+#[cfg(any(windows, test))]
+fn resolve_windows_adb_path_from(
+    exe_dir: Option<&Path>,
+    android_sdk_root: Option<&std::ffi::OsStr>,
+    android_home: Option<&std::ffi::OsStr>,
+    local_app_data: Option<&std::ffi::OsStr>,
+    path_var: Option<&std::ffi::OsStr>,
+) -> Option<String> {
+    if let Some(dir) = exe_dir {
+        if let Some(found) = probe_adb_candidate(dir, &["Tools", "AndroidPlatformTools", "adb.exe"])
+        {
+            return Some(found);
+        }
+    }
+
+    for sdk_root in [android_sdk_root, android_home].into_iter().flatten() {
+        if let Some(dir) = trim_os_str(sdk_root) {
+            if let Some(found) = probe_adb_candidate(&dir, &["platform-tools", "adb.exe"]) {
+                return Some(found);
             }
         }
     }
-    for fixed in ["/opt/homebrew/bin/adb", "/usr/local/bin/adb"] {
-        let p = Path::new(fixed);
-        if p.is_file() {
-            return fixed.to_string();
+
+    if let Some(local_data) = local_app_data {
+        if let Some(dir) = trim_os_str(local_data) {
+            if let Some(found) =
+                probe_adb_candidate(&dir, &["Android", "Sdk", "platform-tools", "adb.exe"])
+            {
+                return Some(found);
+            }
         }
     }
-    trimmed.to_string()
+
+    if let Some(path_entries) = path_var {
+        for raw_dir in std::env::split_paths(path_entries) {
+            if let Some(dir) = trim_os_str(raw_dir.as_os_str()) {
+                if let Some(norm_dir) = validate_absolute_local_anchor(&dir) {
+                    let is_platform_tools = norm_dir
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.eq_ignore_ascii_case("platform-tools"));
+                    if is_platform_tools {
+                        let candidate = norm_dir.join("adb.exe");
+                        if is_real_adb_file_without_reparse(&norm_dir, &candidate) {
+                            return Some(candidate.to_string_lossy().to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
+#[cfg(any(windows, test))]
+fn trim_os_str(value: &std::ffi::OsStr) -> Option<PathBuf> {
+    if let Some(text) = value.to_str() {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(trimmed))
+        }
+    } else if value.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(value))
+    }
+}
+
+#[cfg(any(windows, test))]
+fn probe_adb_candidate(anchor: &Path, relative_parts: &[&str]) -> Option<String> {
+    let norm_anchor = validate_absolute_local_anchor(anchor)?;
+    let mut candidate = norm_anchor.clone();
+    for part in relative_parts {
+        candidate.push(part);
+    }
+    if is_real_adb_file_without_reparse(&norm_anchor, &candidate) {
+        Some(candidate.to_string_lossy().to_string())
+    } else {
+        None
+    }
+}
+
+#[cfg(any(windows, test))]
+fn is_disallowed_network_or_device_path(raw: &str) -> bool {
+    if raw.contains('\0') {
+        return true;
+    }
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 2 && matches!(bytes[0], b'\\' | b'/') && matches!(bytes[1], b'\\' | b'/') {
+        if let Some(rest) = raw.strip_prefix("\\\\?\\") {
+            let rb = rest.as_bytes();
+            let is_verbatim_disk = rb.len() >= 3
+                && rb[0].is_ascii_alphabetic()
+                && rb[1] == b':'
+                && rb[2] == b'\\';
+            return !is_verbatim_disk;
+        }
+        return true;
+    }
+    false
+}
+
+#[cfg(windows)]
+fn is_local_non_remote_drive(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+
+    let drive_letter = match path.components().next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => letter,
+            _ => return false,
+        },
+        _ => return false,
+    };
+    if !drive_letter.is_ascii_alphabetic() {
+        return false;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetDriveTypeW(root_path_name: *const u16) -> u32;
+    }
+    const DRIVE_NO_ROOT_DIR: u32 = 1;
+    const DRIVE_REMOTE: u32 = 4;
+    let root_utf16: [u16; 4] = [u16::from(drive_letter), b':' as u16, b'\\' as u16, 0];
+    let drive_type = unsafe { GetDriveTypeW(root_utf16.as_ptr()) };
+    !matches!(drive_type, DRIVE_NO_ROOT_DIR | DRIVE_REMOTE)
+}
+
+#[cfg(any(windows, test))]
+fn normalize_candidate_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+#[cfg(any(windows, test))]
+fn validate_absolute_local_anchor(anchor: &Path) -> Option<PathBuf> {
+    let raw = anchor.to_string_lossy();
+    if raw.is_empty() || is_disallowed_network_or_device_path(&raw) || !anchor.is_absolute() {
+        return None;
+    }
+    if anchor
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        if !is_local_non_remote_drive(anchor) {
+            return None;
+        }
+    }
+    Some(normalize_candidate_path(anchor))
+}
+
+#[cfg(any(windows, test))]
+fn is_reparse_metadata(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(any(windows, test))]
+fn is_real_adb_file_without_reparse(anchor: &Path, candidate: &Path) -> bool {
+    use std::path::Component;
+
+    #[cfg(windows)]
+    {
+        let _ = anchor;
+        let mut current = PathBuf::new();
+        let mut parts = Vec::new();
+        for comp in candidate.components() {
+            match comp {
+                Component::Prefix(_) | Component::RootDir => {
+                    if !parts.is_empty() {
+                        return false;
+                    }
+                    current.push(comp.as_os_str());
+                }
+                Component::Normal(part) => parts.push(part),
+                Component::CurDir | Component::ParentDir => return false,
+            }
+        }
+        if parts.is_empty() {
+            return false;
+        }
+        for (idx, part) in parts.iter().enumerate() {
+            current.push(part);
+            let Ok(meta) = std::fs::symlink_metadata(&current) else {
+                return false;
+            };
+            if is_reparse_metadata(&meta) {
+                return false;
+            }
+            let is_last = idx + 1 == parts.len();
+            if is_last {
+                if !meta.is_file() {
+                    return false;
+                }
+            } else if !meta.is_dir() {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[cfg(not(windows))]
+    {
+        let Ok(anchor_meta) = std::fs::symlink_metadata(anchor) else {
+            return false;
+        };
+        if is_reparse_metadata(&anchor_meta) || !anchor_meta.is_dir() {
+            return false;
+        }
+        let Ok(rel) = candidate.strip_prefix(anchor) else {
+            return false;
+        };
+        let mut parts = Vec::new();
+        for comp in rel.components() {
+            match comp {
+                Component::Normal(part) => parts.push(part),
+                _ => return false,
+            }
+        }
+        if parts.is_empty() {
+            return false;
+        }
+        let mut current = anchor.to_path_buf();
+        for (idx, part) in parts.iter().enumerate() {
+            current.push(part);
+            let Ok(meta) = std::fs::symlink_metadata(&current) else {
+                return false;
+            };
+            if is_reparse_metadata(&meta) {
+                return false;
+            }
+            let is_last = idx + 1 == parts.len();
+            if is_last {
+                if !meta.is_file() {
+                    return false;
+                }
+            } else if !meta.is_dir() {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 /// Resolves trusted System32 `netsh.exe` on Windows (rejecting reparse points).
@@ -1177,4 +1516,310 @@ pub fn resolve_ssh_path(configured: &str, is_windows: bool) -> String {
         return "ssh".to_string();
     }
     trimmed.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::{OsStr, OsString};
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn new(tag: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let id = SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "mpt_adb_proc_test_{tag}_{}_{id}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write_fake_adb(path: &Path) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, b"MZ-fake-adb").unwrap();
+    }
+
+    fn norm_string(path: &Path) -> String {
+        normalize_candidate_path(path).to_string_lossy().to_string()
+    }
+
+    #[test]
+    fn adb_windows_finds_bundled_or_sdk_without_manual_setup() {
+        let tmp = TempDirGuard::new("bundled_sdk");
+        let base = &tmp.0;
+
+        let exe_dir = base.join("app");
+        let bundled_adb = exe_dir
+            .join("Tools")
+            .join("AndroidPlatformTools")
+            .join("adb.exe");
+        let sdk_root_dir = base.join("sdk-root");
+        let sdk_root_adb = sdk_root_dir.join("platform-tools").join("adb.exe");
+        let android_home_dir = base.join("android-home");
+        let android_home_adb = android_home_dir.join("platform-tools").join("adb.exe");
+        let local_app_data_dir = base.join("local-app-data");
+        let local_sdk_adb = local_app_data_dir
+            .join("Android")
+            .join("Sdk")
+            .join("platform-tools")
+            .join("adb.exe");
+        let path_pt_dir = base.join("path-sdk").join("platform-tools");
+        let path_pt_adb = path_pt_dir.join("adb.exe");
+        let path_mixed_dir = base.join("path-mixed").join("Platform-Tools");
+        let path_mixed_adb = path_mixed_dir.join("adb.exe");
+        let path_other_dir = base.join("other-bin");
+        let path_other_adb = path_other_dir.join("adb.exe");
+
+        write_fake_adb(&bundled_adb);
+        write_fake_adb(&sdk_root_adb);
+        write_fake_adb(&android_home_adb);
+        write_fake_adb(&local_sdk_adb);
+        write_fake_adb(&path_pt_adb);
+        write_fake_adb(&path_mixed_adb);
+        write_fake_adb(&path_other_adb);
+
+        let path_var = std::env::join_paths([
+            Path::new(""),
+            Path::new("."),
+            Path::new("platform-tools"),
+            path_other_dir.as_path(),
+            path_pt_dir.as_path(),
+        ])
+        .unwrap();
+        let padded_local = OsString::from(format!("  {}  ", local_app_data_dir.display()));
+
+        // 1. Exact priority: sibling bundled > ANDROID_SDK_ROOT > ANDROID_HOME > LOCALAPPDATA > PATH.
+        assert_eq!(
+            resolve_windows_adb_path_from(
+                Some(&exe_dir),
+                Some(sdk_root_dir.as_os_str()),
+                Some(android_home_dir.as_os_str()),
+                Some(padded_local.as_os_str()),
+                Some(path_var.as_os_str()),
+            ),
+            Some(norm_string(&bundled_adb))
+        );
+        assert_eq!(
+            resolve_windows_adb_path_from(
+                None,
+                Some(sdk_root_dir.as_os_str()),
+                Some(android_home_dir.as_os_str()),
+                Some(padded_local.as_os_str()),
+                Some(path_var.as_os_str()),
+            ),
+            Some(norm_string(&sdk_root_adb))
+        );
+        assert_eq!(
+            resolve_windows_adb_path_from(
+                None,
+                Some(OsStr::new("   ")),
+                Some(android_home_dir.as_os_str()),
+                Some(padded_local.as_os_str()),
+                Some(path_var.as_os_str()),
+            ),
+            Some(norm_string(&android_home_adb))
+        );
+        assert_eq!(
+            resolve_windows_adb_path_from(
+                None,
+                None,
+                None,
+                Some(padded_local.as_os_str()),
+                Some(path_var.as_os_str()),
+            ),
+            Some(norm_string(&local_sdk_adb))
+        );
+        assert_eq!(
+            resolve_windows_adb_path_from(None, None, None, None, Some(path_var.as_os_str())),
+            Some(norm_string(&path_pt_adb))
+        );
+
+        // 2. PATH accepts case-insensitive Platform-Tools and normalizes CurDir, ignores non-SDK dir.
+        let non_sdk_path = std::env::join_paths([path_other_dir.as_path()]).unwrap();
+        assert_eq!(
+            resolve_windows_adb_path_from(None, None, None, None, Some(non_sdk_path.as_os_str())),
+            None
+        );
+        let mixed_dot = path_mixed_dir.join(".");
+        let mixed_path = std::env::join_paths([mixed_dot.as_path()]).unwrap();
+        assert_eq!(
+            resolve_windows_adb_path_from(None, None, None, None, Some(mixed_path.as_os_str())),
+            Some(norm_string(&path_mixed_adb))
+        );
+
+        // 3. Configured defaults, explicit overrides, fallback strings, and macOS preservation.
+        for default_name in ["", "   ", "adb", "ADB", "adb.exe", "ADB.EXE"] {
+            assert_eq!(
+                resolve_windows_adb_or_fallback(
+                    default_name,
+                    Some(&exe_dir),
+                    None,
+                    None,
+                    None,
+                    None,
+                ),
+                norm_string(&bundled_adb)
+            );
+        }
+        assert_eq!(
+            resolve_windows_adb_or_fallback("", None, None, None, None, None),
+            "adb"
+        );
+        assert_eq!(
+            resolve_windows_adb_or_fallback("   ", None, None, None, None, None),
+            "adb"
+        );
+        assert_eq!(
+            resolve_windows_adb_or_fallback("adb", None, None, None, None, None),
+            "adb"
+        );
+        assert_eq!(
+            resolve_windows_adb_or_fallback("adb.exe", None, None, None, None, None),
+            "adb.exe"
+        );
+        assert_eq!(
+            resolve_windows_adb_or_fallback("ADB.EXE", None, None, None, None, None),
+            "ADB.EXE"
+        );
+        for explicit in [r"C:\custom\adb.exe", r".\adb.exe", r"tools\adb.exe"] {
+            assert_eq!(
+                resolve_windows_adb_or_fallback(explicit, Some(&exe_dir), None, None, None, None),
+                explicit
+            );
+            assert_eq!(resolve_adb_path(explicit, false), explicit);
+        }
+        assert_eq!(resolve_adb_path("/custom/adb", true), "/custom/adb");
+        assert_eq!(resolve_adb_path("adb.exe", true), "adb.exe");
+
+        // 4. Reject directory named adb.exe and fall through to next valid candidate.
+        let fake_dir_exe = base.join("dir-as-exe");
+        fs::create_dir_all(
+            fake_dir_exe
+                .join("Tools")
+                .join("AndroidPlatformTools")
+                .join("adb.exe"),
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_windows_adb_path_from(
+                Some(&fake_dir_exe),
+                Some(sdk_root_dir.as_os_str()),
+                None,
+                None,
+                None,
+            ),
+            Some(norm_string(&sdk_root_adb))
+        );
+
+        // 5. Reject relative, CWD, parent-dir traversal, and network/device paths.
+        let traversal_root = sdk_root_dir.join("sub").join("..");
+        fs::create_dir_all(sdk_root_dir.join("sub")).unwrap();
+        assert_eq!(
+            resolve_windows_adb_path_from(
+                Some(Path::new("relative/app")),
+                Some(traversal_root.as_os_str()),
+                Some(android_home_dir.as_os_str()),
+                None,
+                None,
+            ),
+            Some(norm_string(&android_home_adb))
+        );
+        for bad in [
+            "",
+            ".",
+            "./sdk",
+            "sdk/platform-tools",
+            r"\\server\share\Sdk",
+            "//server/share/Sdk",
+            r"\/server/share/Sdk",
+            r"/\server/share/Sdk",
+            r"\\?\UNC\server\share\Sdk",
+            r"\\.\C:\Sdk",
+            r"\\?\GLOBALROOT\Device\HarddiskVolume1\Sdk",
+            r"\\?\C:/Sdk",
+            "C:\\Sdk\0\\evil",
+        ] {
+            assert_eq!(
+                validate_absolute_local_anchor(Path::new(bad)),
+                None,
+                "expected rejection for {bad:?}"
+            );
+        }
+        assert!(!is_disallowed_network_or_device_path(r"\\?\C:\Android\Sdk"));
+        #[cfg(windows)]
+        {
+            for rel in [r"C:Android\Sdk", r"\Android\Sdk", r".\platform-tools"] {
+                assert_eq!(
+                    validate_absolute_local_anchor(Path::new(rel)),
+                    None,
+                    "expected relative Windows path rejection for {rel:?}"
+                );
+            }
+        }
+
+        // 6. Reject symlinked candidate dirs and files, falling through to real SDK.
+        let real_pt_target = base.join("real-target-pt");
+        let real_adb_target = real_pt_target.join("adb.exe");
+        write_fake_adb(&real_adb_target);
+
+        let link_exe_dir = base.join("link-exe-dir");
+        let link_pt_sdk = base.join("link-pt-sdk");
+        fs::create_dir_all(&link_pt_sdk).unwrap();
+        let link_pt_dir = link_pt_sdk.join("platform-tools");
+        let link_file_sdk = base.join("link-file-sdk");
+        fs::create_dir_all(link_file_sdk.join("platform-tools")).unwrap();
+        let link_file_adb = link_file_sdk.join("platform-tools").join("adb.exe");
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&exe_dir, &link_exe_dir).unwrap();
+            std::os::unix::fs::symlink(&real_pt_target, &link_pt_dir).unwrap();
+            std::os::unix::fs::symlink(&real_adb_target, &link_file_adb).unwrap();
+            assert_eq!(
+                resolve_windows_adb_path_from(
+                    Some(&link_exe_dir),
+                    Some(link_pt_sdk.as_os_str()),
+                    Some(link_file_sdk.as_os_str()),
+                    Some(local_app_data_dir.as_os_str()),
+                    None,
+                ),
+                Some(norm_string(&local_sdk_adb))
+            );
+        }
+        #[cfg(windows)]
+        {
+            let dir_link_exe = std::os::windows::fs::symlink_dir(&exe_dir, &link_exe_dir).is_ok();
+            let dir_link_pt =
+                std::os::windows::fs::symlink_dir(&real_pt_target, &link_pt_dir).is_ok();
+            let file_link_adb =
+                std::os::windows::fs::symlink_file(&real_adb_target, &link_file_adb).is_ok();
+            if dir_link_exe || dir_link_pt || file_link_adb {
+                assert_eq!(
+                    resolve_windows_adb_path_from(
+                        dir_link_exe.then_some(link_exe_dir.as_path()),
+                        dir_link_pt.then_some(link_pt_sdk.as_os_str()),
+                        file_link_adb.then_some(link_file_sdk.as_os_str()),
+                        Some(local_app_data_dir.as_os_str()),
+                        None,
+                    ),
+                    Some(norm_string(&local_sdk_adb))
+                );
+            }
+        }
+    }
 }

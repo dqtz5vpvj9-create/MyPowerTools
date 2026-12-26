@@ -18,6 +18,15 @@ pub const RUST_REMAP_FILE_NAME: &str = "mpt-remap.exe";
 pub const RUST_BROKER_FILE_NAME: &str = "mpt-broker.exe";
 /// Retired .NET elevated broker binary name (detected for migration warnings, never launched).
 pub const LEGACY_BROKER_FILE_NAME: &str = "MyPowerTools.ElevatedBroker.exe";
+/// Core-managed maintenance directory under `Program Files\MyPowerTools`.
+pub const MAINTENANCE_DIR_NAME: &str = "Maintenance";
+/// Core-managed enrollment marker filename (`{"schema":1,"enrolled":true}`).
+pub const MAINTENANCE_ENROLLED_FILE_NAME: &str = "enrolled.json";
+/// Protected core maintenance executable expected alongside `enrolled.json`.
+pub const MAINTENANCE_EXECUTABLE_FILE_NAME: &str = "mpt-maintenance.exe";
+/// Reason code reported when core manages normal-user `mpt-remap.exe` without elevation.
+pub const MANAGED_BY_CORE_CODE: &str = "managed-by-core";
+pub const MAX_ENROLLMENT_FILE_BYTES: u64 = 16 * 1024;
 
 pub const CONFIG_REL_PATH: &str = "state/tools/ime-manager/win-space-shift.json";
 pub const TASK_STATE_REL_PATH: &str = "state/tools/ime-manager/win-space-shift-task.json";
@@ -274,6 +283,166 @@ pub fn read_task_status(root: &Path) -> WinSpaceTaskStatus {
     }
 }
 
+pub fn is_managed_by_core(status: &RemapActionStatus) -> bool {
+    status.install_action.reason_code.as_deref() == Some(MANAGED_BY_CORE_CODE)
+        && status.migrate_action.reason_code.as_deref() == Some(MANAGED_BY_CORE_CODE)
+        && status.uninstall_action.reason_code.as_deref() == Some(MANAGED_BY_CORE_CODE)
+}
+
+pub fn read_task_status_with_action_status(
+    root: &Path,
+    status: &RemapActionStatus,
+) -> WinSpaceTaskStatus {
+    if is_managed_by_core(status) {
+        let state = store::read_task_state(root);
+        return WinSpaceTaskStatus {
+            task_name: state
+                .as_ref()
+                .map(|s| s.task_name.clone())
+                .unwrap_or_else(|| status.task_name.clone()),
+            installed: status.installed,
+            state_present: state.is_some(),
+            protected_host_path: status.protected_host_path.clone(),
+            installed_at: state.map(|s| s.installed_at),
+        };
+    }
+    read_task_status(root)
+}
+
+/// Strictly parses `ProgramFiles/MyPowerTools/Maintenance/enrolled.json`.
+pub fn parse_enrolled_marker_json(raw: &str) -> bool {
+    let trimmed = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    match serde_json::from_str::<serde_json::Value>(trimmed) {
+        Ok(serde_json::Value::Object(map)) => {
+            map.get("schema").and_then(serde_json::Value::as_u64) == Some(1)
+                && map.get("enrolled").and_then(serde_json::Value::as_bool) == Some(true)
+        }
+        _ => false,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CoreEnrollment {
+    NotEnrolled,
+    Enrolled { maintenance_executable: PathBuf },
+    Untrusted(String),
+}
+
+fn maintenance_dir_for_protected_host(protected_host: &Path) -> Option<PathBuf> {
+    if !protected_host.is_absolute() {
+        return None;
+    }
+    let norm = normalize_lexical(protected_host);
+    let parent = norm.parent()?;
+    if file_name_eq_ci(parent, "InputRemap") {
+        Some(parent.parent()?.join(MAINTENANCE_DIR_NAME))
+    } else if file_name_eq_ci(parent, "MyPowerTools") {
+        Some(parent.join(MAINTENANCE_DIR_NAME))
+    } else if file_name_eq_ci(parent, MAINTENANCE_DIR_NAME) {
+        Some(parent.to_path_buf())
+    } else {
+        None
+    }
+}
+
+fn read_enrolled_marker(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_ENROLLMENT_FILE_BYTES {
+        return false;
+    }
+    let Ok(file) = open_shared_read(path) else {
+        return false;
+    };
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    if file
+        .take(MAX_ENROLLMENT_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return false;
+    }
+    if bytes.is_empty() || bytes.len() as u64 > MAX_ENROLLMENT_FILE_BYTES {
+        return false;
+    }
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return false;
+    };
+    parse_enrolled_marker_json(text)
+}
+
+fn detect_core_enrollment(
+    hosts: &ActionHostLayout,
+    state_protected_path: Option<&Path>,
+    policy: &ActionPolicy,
+) -> CoreEnrollment {
+    let Some(protected_host) = hosts.protected_host_path.as_deref().or(state_protected_path)
+    else {
+        return CoreEnrollment::NotEnrolled;
+    };
+    let Some(maint_dir) = maintenance_dir_for_protected_host(protected_host) else {
+        return CoreEnrollment::NotEnrolled;
+    };
+    if !maint_dir.exists() && !is_reparse_point(&maint_dir) {
+        return CoreEnrollment::NotEnrolled;
+    }
+    if reject_device_or_ads_path(&maint_dir).is_err() {
+        return CoreEnrollment::Untrusted("受保护 Maintenance 目录路径无效。".to_owned());
+    }
+    if has_reparse(&maint_dir, policy.reparse_stop_root.as_deref()) {
+        return CoreEnrollment::Untrusted(
+            "受保护 Maintenance 目录包含符号链接或重解析点。".to_owned(),
+        );
+    }
+
+    let enrolled_marker = maint_dir.join(MAINTENANCE_ENROLLED_FILE_NAME);
+    let maintenance_executable = maint_dir.join(MAINTENANCE_EXECUTABLE_FILE_NAME);
+    if !enrolled_marker.exists() && !is_reparse_point(&enrolled_marker) {
+        return CoreEnrollment::NotEnrolled;
+    }
+    if let Err(err) = reject_device_or_ads_path(&enrolled_marker) {
+        return CoreEnrollment::Untrusted(err.to_string());
+    }
+    if has_reparse(&enrolled_marker, policy.reparse_stop_root.as_deref()) {
+        return CoreEnrollment::Untrusted(
+            "受保护 enrolled.json 路径包含符号链接或重解析点。".to_owned(),
+        );
+    }
+    if !read_enrolled_marker(&enrolled_marker) {
+        return CoreEnrollment::NotEnrolled;
+    }
+
+    if !maintenance_executable.exists() && !is_reparse_point(&maintenance_executable) {
+        return CoreEnrollment::NotEnrolled;
+    }
+    if let Err(err) = reject_device_or_ads_path(&maintenance_executable) {
+        return CoreEnrollment::Untrusted(err.to_string());
+    }
+    if has_reparse(&maintenance_executable, policy.reparse_stop_root.as_deref()) {
+        return CoreEnrollment::Untrusted(
+            "受保护 mpt-maintenance.exe 路径包含符号链接或重解析点。".to_owned(),
+        );
+    }
+    let Ok(meta) = fs::symlink_metadata(&maintenance_executable) else {
+        return CoreEnrollment::NotEnrolled;
+    };
+    if !meta.is_file() {
+        return CoreEnrollment::NotEnrolled;
+    }
+
+    if policy.require_trusted_location
+        && let Err(err) =
+            verify_protected_maintenance_location(&enrolled_marker, &maintenance_executable)
+    {
+        return CoreEnrollment::Untrusted(err.to_string());
+    }
+
+    CoreEnrollment::Enrolled {
+        maintenance_executable,
+    }
+}
+
 /// Evaluates typed host availability, migration state, and enabled/disabled action states
 /// without modifying the OS or invoking any elevated host.
 pub fn evaluate_action_status(
@@ -382,6 +551,116 @@ pub fn evaluate_action_status(
             )),
         ),
     };
+
+    match detect_core_enrollment(
+        hosts,
+        state
+            .as_ref()
+            .map(|s| Path::new(s.protected_host_path.as_str())),
+        policy,
+    ) {
+        CoreEnrollment::Enrolled {
+            maintenance_executable,
+        } => {
+            let install_action = ActionAvailability::disabled(
+                MANAGED_BY_CORE_CODE,
+                format!("Win+Space 辅助按键由核心程序维护（{MANAGED_BY_CORE_CODE}），无需提权注册任务。"),
+            );
+            let migrate_action = ActionAvailability::disabled(
+                MANAGED_BY_CORE_CODE,
+                format!("Win+Space 辅助按键由核心程序维护（{MANAGED_BY_CORE_CODE}），无需提权迁移任务。"),
+            );
+            let uninstall_action = ActionAvailability::disabled(
+                MANAGED_BY_CORE_CODE,
+                format!("Win+Space 辅助按键由核心程序维护（{MANAGED_BY_CORE_CODE}），无需提权卸载任务。"),
+            );
+            let (install_state, installed, toggle_action, summary) = if remap_available {
+                (
+                    RemapInstallState::InstalledRust,
+                    true,
+                    ActionAvailability::enabled(),
+                    format!(
+                        "Win+Space 辅助按键由核心程序维护（{MANAGED_BY_CORE_CODE}），已检测到受保护维护标记与 Rust {RUST_REMAP_FILE_NAME}。"
+                    ),
+                )
+            } else {
+                let (code, msg) = remap_issue.as_ref().map_or(
+                    (
+                        "remap-missing",
+                        format!("未检测到已安装的 Rust 重映射程序 {RUST_REMAP_FILE_NAME}。"),
+                    ),
+                    |(c, m)| (*c, m.clone()),
+                );
+                let next_state = match code {
+                    "remap-untrusted" => RemapInstallState::UntrustedHost,
+                    "legacy-remap-only" => RemapInstallState::LegacyRemapOnly,
+                    _ => RemapInstallState::RemapMissing,
+                };
+                (
+                    next_state,
+                    false,
+                    ActionAvailability::disabled(code, msg.clone()),
+                    format!("已检测到核心程序维护标记（{MANAGED_BY_CORE_CODE}），但 {msg}"),
+                )
+            };
+            return RemapActionStatus {
+                state: install_state,
+                task_name,
+                installed,
+                migration_required: false,
+                state_present: state.is_some(),
+                remap_available,
+                broker_available,
+                legacy_remap_detected,
+                legacy_broker_detected,
+                remap_executable: hosts.remap_executable.as_ref().map(|p| p.display().to_string()),
+                broker_executable: hosts
+                    .broker_executable
+                    .as_ref()
+                    .map(|p| p.display().to_string()),
+                protected_host_path: Some(maintenance_executable.display().to_string()),
+                installed_source_sha256: host_meta.as_ref().map(|m| m.source_sha256.clone()),
+                current_remap_sha256: remap_sha,
+                installed_at,
+                install_action,
+                migrate_action,
+                uninstall_action,
+                toggle_action,
+                verify_action: ActionAvailability::enabled(),
+                summary,
+            };
+        }
+        CoreEnrollment::Untrusted(reason) => {
+            let disabled = ActionAvailability::disabled("untrusted-host", reason.clone());
+            return RemapActionStatus {
+                state: RemapInstallState::UntrustedHost,
+                task_name,
+                installed: false,
+                migration_required: false,
+                state_present: state.is_some(),
+                remap_available,
+                broker_available,
+                legacy_remap_detected,
+                legacy_broker_detected,
+                remap_executable: hosts.remap_executable.as_ref().map(|p| p.display().to_string()),
+                broker_executable: hosts
+                    .broker_executable
+                    .as_ref()
+                    .map(|p| p.display().to_string()),
+                protected_host_path,
+                installed_source_sha256: host_meta.as_ref().map(|m| m.source_sha256.clone()),
+                current_remap_sha256: remap_sha,
+                installed_at,
+                install_action: disabled.clone(),
+                migrate_action: disabled.clone(),
+                uninstall_action: disabled.clone(),
+                toggle_action: disabled,
+                verify_action: ActionAvailability::enabled(),
+                summary: reason,
+            };
+        }
+        CoreEnrollment::NotEnrolled => {}
+    }
 
     let protected_exists = protected_path_buf
         .as_deref()
@@ -620,6 +899,30 @@ pub fn execute_remap_action(
         .map_err(|e| RuntimeError::new("validation.failed", e.to_string()))?;
     if !data_root.is_absolute() {
         return Err(RuntimeError::new("validation.failed", "数据目录必须为绝对路径。").into());
+    }
+
+    let state_protected =
+        store::read_task_state(data_root).map(|s| PathBuf::from(s.protected_host_path));
+    match detect_core_enrollment(hosts, state_protected.as_deref(), policy) {
+        CoreEnrollment::Enrolled { .. } => {
+            let msg = format!(
+                "Win+Space 辅助按键由核心程序维护（{MANAGED_BY_CORE_CODE}），已拒绝通过 Broker 或提权任务执行注册、迁移或卸载。"
+            );
+            store::append_action_audit(
+                data_root,
+                &audit_entry(action_name, "", "", "rejected", &msg),
+            );
+            return Err(RuntimeError::new("plan.rejected", msg).into());
+        }
+        CoreEnrollment::Untrusted(reason) => {
+            let msg = format!("受保护维护标记校验失败：{reason}");
+            store::append_action_audit(
+                data_root,
+                &audit_entry(action_name, "", "", "rejected", &msg),
+            );
+            return Err(RuntimeError::new("permission.required", msg).into());
+        }
+        CoreEnrollment::NotEnrolled => {}
     }
 
     let broker_path = hosts.broker_executable.as_deref().ok_or_else(|| {
@@ -1563,6 +1866,21 @@ fn verify_trusted_broker_location(path: &Path) -> anyhow::Result<()> {
     }
 }
 
+fn verify_protected_maintenance_location(
+    enrolled_marker: &Path,
+    maintenance_executable: &Path,
+) -> anyhow::Result<()> {
+    #[cfg(windows)]
+    {
+        windows::verify_protected_maintenance_location(enrolled_marker, maintenance_executable)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (enrolled_marker, maintenance_executable);
+        anyhow::bail!("受保护 Maintenance 校验仅支持 Windows。")
+    }
+}
+
 fn local_app_data_dir() -> Option<PathBuf> {
     #[cfg(windows)]
     {
@@ -1732,8 +2050,10 @@ impl Sha256 {
     }
 }
 
-/// Production broker launcher calling `ShellExecuteExW` (`runas`, `SW_HIDE`) strictly
-/// against a verified GUI `mpt-broker.exe` binary. No non-elevated fallback exists.
+/// Disabled production broker launcher stub.
+///
+/// Normal-user Win+Space remapping is managed by the core runtime without `ShellExecuteExW`
+/// (`runas`). Test fixtures inject fake [`BrokerLauncher`] implementations explicitly.
 #[derive(Debug, Default)]
 pub struct WindowsShellExecuteBrokerLauncher;
 
@@ -1743,23 +2063,11 @@ impl BrokerLauncher for WindowsShellExecuteBrokerLauncher {
         spec: &BrokerLaunchSpec,
         cancel: Option<&AtomicBool>,
     ) -> Result<i32, BrokerLaunchError> {
-        #[cfg(windows)]
-        {
-            windows::shell_execute_runas_wait(
-                &spec.executable,
-                &spec.args,
-                Some(&spec.working_dir),
-                spec.timeout,
-                cancel,
-            )
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = (spec, cancel);
-            Err(BrokerLaunchError::Failed(
-                "ShellExecuteExW 提权仅支持 Windows。".to_owned(),
-            ))
-        }
+        let _ = (spec, cancel);
+        Err(BrokerLaunchError::Failed(
+            "已停用 ShellExecute runas 提权；Win+Space 辅助按键由核心程序在当前用户会话维护。"
+                .to_owned(),
+        ))
     }
 }
 
@@ -1796,11 +2104,7 @@ pub mod windows {
     use super::*;
     use std::ffi::{OsString, c_void};
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
-    use std::os::windows::process::CommandExt;
-    use std::process::{Command, Stdio};
-    use std::time::Instant;
 
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const TOKEN_QUERY: u32 = 0x0008;
     const TOKEN_USER_CLASS: u32 = 1;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
@@ -1816,17 +2120,8 @@ pub mod windows {
     const FILE_ATTRIBUTE_TEMPORARY: u32 = 0x0000_0100;
     const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
     const ERROR_ACCESS_DENIED: u32 = 5;
-    const ERROR_CANCELLED: u32 = 1223;
-    const SEE_MASK_NOCLOSEPROCESS: u32 = 0x0000_0040;
-    const SEE_MASK_NOASYNC: u32 = 0x0000_0100;
-    const SEE_MASK_FLAG_NO_UI: u32 = 0x0000_0400;
-    const SW_HIDE: i32 = 0;
-    const WAIT_OBJECT_0: u32 = 0;
-    const WAIT_TIMEOUT: u32 = 258;
-    const STILL_ACTIVE: u32 = 259;
     const SE_FILE_OBJECT: u32 = 1;
     const OWNER_SECURITY_INFORMATION: u32 = 0x0000_0001;
-    const MAX_SHELL_EXECUTE_PARAMS_UTF16: usize = 4096;
     const INVALID_HANDLE_VALUE: *mut c_void = (-1isize) as *mut c_void;
 
     #[repr(C)]
@@ -1867,32 +2162,12 @@ pub mod windows {
         user: SidAndAttributes,
     }
 
-    #[repr(C)]
-    struct ShellExecuteInfoW {
-        cb_size: u32,
-        f_mask: u32,
-        hwnd: *mut c_void,
-        lp_verb: *const u16,
-        lp_file: *const u16,
-        lp_parameters: *const u16,
-        lp_directory: *const u16,
-        n_show: i32,
-        h_inst_app: *mut c_void,
-        lp_id_list: *mut c_void,
-        lp_class: *const u16,
-        hkey_class: *mut c_void,
-        dw_hot_key: u32,
-        h_icon_or_monitor: *mut c_void,
-        h_process: *mut c_void,
-    }
-
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetCurrentProcess() -> *mut c_void;
         fn CloseHandle(handle: *mut c_void) -> i32;
         fn LocalFree(mem: *mut c_void) -> *mut c_void;
         fn GetLastError() -> u32;
-        fn GetSystemDirectoryW(lp_buffer: *mut u16, u_size: u32) -> u32;
         fn GetFileAttributesW(lp_file_name: *const u16) -> u32;
         fn MoveFileExW(
             lp_existing_file_name: *const u16,
@@ -1908,9 +2183,6 @@ pub mod windows {
             dw_flags_and_attributes: u32,
             h_template_file: *mut c_void,
         ) -> *mut c_void;
-        fn WaitForSingleObject(handle: *mut c_void, milliseconds: u32) -> u32;
-        fn GetExitCodeProcess(h_process: *mut c_void, lp_exit_code: *mut u32) -> i32;
-        fn TerminateProcess(h_process: *mut c_void, u_exit_code: u32) -> i32;
     }
 
     #[link(name = "advapi32")]
@@ -1950,7 +2222,6 @@ pub mod windows {
             h_token: *mut c_void,
             ppsz_path: *mut *mut u16,
         ) -> i32;
-        fn ShellExecuteExW(p_exec_info: *mut ShellExecuteInfoW) -> i32;
     }
 
     #[link(name = "ole32")]
@@ -2057,15 +2328,6 @@ pub mod windows {
         }
     }
 
-    fn system_directory() -> anyhow::Result<PathBuf> {
-        let mut buf = vec![0u16; 32_768];
-        let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) };
-        if len == 0 || (len as usize) >= buf.len() {
-            anyhow::bail!("无法定位 Windows System32 目录。");
-        }
-        Ok(PathBuf::from(OsString::from_wide(&buf[..len as usize])))
-    }
-
     fn is_user_install_broker(path: &Path) -> bool {
         let Some(local) = known_local_app_data() else {
             return false;
@@ -2146,20 +2408,15 @@ pub mod windows {
         }
     }
 
-    pub(super) fn verify_trusted_broker_location(path: &Path) -> anyhow::Result<()> {
-        if is_user_install_broker(path) {
-            return Ok(());
-        }
+    fn verify_protected_program_files_path(path: &Path, label: &str) -> anyhow::Result<()> {
         let full = normalize_lexical(path);
         let roots = protected_program_files_roots();
         let root = roots
             .into_iter()
             .find(|r| is_inside(r, &full))
-            .ok_or_else(|| {
-                anyhow::anyhow!("mpt-broker.exe 不在受信任的 Program Files 或标准安装目录中。")
-            })?;
+            .ok_or_else(|| anyhow::anyhow!("{label} 不在受信任的 Program Files 目录中。"))?;
         if contains_reparse_point(&full) {
-            anyhow::bail!("mpt-broker.exe 路径包含符号链接或重解析点。");
+            anyhow::bail!("{label} 路径包含符号链接或重解析点。");
         }
         verify_file_not_writable(&full)?;
         let mut dir = full.parent();
@@ -2170,7 +2427,25 @@ pub mod windows {
             }
             dir = current.parent();
         }
-        anyhow::bail!("Broker ACL 校验未能抵达 Program Files 根目录。")
+        anyhow::bail!("{label} ACL 校验未能抵达 Program Files 根目录。")
+    }
+
+    pub(super) fn verify_trusted_broker_location(path: &Path) -> anyhow::Result<()> {
+        if is_user_install_broker(path) {
+            return Ok(());
+        }
+        verify_protected_program_files_path(path, "mpt-broker.exe")
+    }
+
+    pub(super) fn verify_protected_maintenance_location(
+        enrolled_marker: &Path,
+        maintenance_executable: &Path,
+    ) -> anyhow::Result<()> {
+        verify_protected_program_files_path(enrolled_marker, MAINTENANCE_ENROLLED_FILE_NAME)?;
+        verify_protected_program_files_path(
+            maintenance_executable,
+            MAINTENANCE_EXECUTABLE_FILE_NAME,
+        )
     }
 
     pub fn current_user_sid() -> anyhow::Result<String> {
@@ -2270,256 +2545,41 @@ pub mod windows {
         Ok(())
     }
 
-    pub(super) fn shell_execute_runas_wait(
-        executable: &Path,
-        args: &[String],
-        working_dir: Option<&Path>,
-        timeout: Duration,
-        cancel: Option<&AtomicBool>,
-    ) -> Result<i32, BrokerLaunchError> {
-        reject_device_or_ads_path(executable).map_err(|e| BrokerLaunchError::Failed(e.to_string()))?;
-        if !executable.is_absolute() || !executable.is_file() || !is_rust_broker(executable) {
-            return Err(BrokerLaunchError::Failed(
-                "仅允许通过受信任的 Rust mpt-broker.exe 执行提权操作。".to_owned(),
-            ));
-        }
-        if contains_reparse_point(executable) {
-            return Err(BrokerLaunchError::Failed(
-                "mpt-broker.exe 路径包含符号链接或重解析点。".to_owned(),
-            ));
-        }
-        if !is_gui_pe_executable(executable).map_err(|e| BrokerLaunchError::Failed(e.to_string()))? {
-            return Err(BrokerLaunchError::Failed(
-                "mpt-broker.exe 必须为 Windows GUI 子系统程序。".to_owned(),
-            ));
-        }
-        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-            return Err(BrokerLaunchError::Cancelled);
-        }
-
-        let verb = to_wide("runas");
-        let file = path_to_wide(executable);
-        let params_joined = args
-            .iter()
-            .map(|a| quote_arg(a))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let params = to_wide(&params_joined);
-        if params.len() > MAX_SHELL_EXECUTE_PARAMS_UTF16 {
-            return Err(BrokerLaunchError::Failed(
-                "Broker 启动参数超过安全长度上限。".to_owned(),
-            ));
-        }
-        let dir_wide = working_dir.or_else(|| executable.parent()).map(path_to_wide);
-
-        let mut sei = ShellExecuteInfoW {
-            cb_size: std::mem::size_of::<ShellExecuteInfoW>() as u32,
-            f_mask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
-            hwnd: std::ptr::null_mut(),
-            lp_verb: verb.as_ptr(),
-            lp_file: file.as_ptr(),
-            lp_parameters: params.as_ptr(),
-            lp_directory: dir_wide.as_ref().map_or(std::ptr::null(), |d| d.as_ptr()),
-            n_show: SW_HIDE,
-            h_inst_app: std::ptr::null_mut(),
-            lp_id_list: std::ptr::null_mut(),
-            lp_class: std::ptr::null(),
-            hkey_class: std::ptr::null_mut(),
-            dw_hot_key: 0,
-            h_icon_or_monitor: std::ptr::null_mut(),
-            h_process: std::ptr::null_mut(),
-        };
-
-        let ok = unsafe { ShellExecuteExW(&mut sei) };
-        if ok == 0 {
-            let err = unsafe { GetLastError() };
-            if err == ERROR_CANCELLED {
-                return Err(BrokerLaunchError::UacCancelled);
-            }
-            return Err(BrokerLaunchError::Failed(format!(
-                "ShellExecuteExW 启动 mpt-broker.exe 失败 (Win32 错误 {err})。"
-            )));
-        }
-        if sei.h_process.is_null() {
-            return Err(BrokerLaunchError::Failed(
-                "无法获取 mpt-broker.exe 进程句柄。".to_owned(),
-            ));
-        }
-        let process = HandleGuard(sei.h_process);
-        let deadline = Instant::now() + timeout;
-        loop {
-            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-                unsafe {
-                    let _ = TerminateProcess(process.0, 1);
-                }
-                return Err(BrokerLaunchError::Cancelled);
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                unsafe {
-                    let _ = TerminateProcess(process.0, 1);
-                }
-                return Err(BrokerLaunchError::TimedOut);
-            }
-            let slice = (deadline - now).min(Duration::from_millis(100));
-            let wait_ms = slice.as_millis().max(1).min(u32::MAX as u128) as u32;
-            let waited = unsafe { WaitForSingleObject(process.0, wait_ms) };
-            if waited == WAIT_OBJECT_0 {
-                break;
-            }
-            if waited != WAIT_TIMEOUT {
-                unsafe {
-                    let _ = TerminateProcess(process.0, 1);
-                }
-                return Err(BrokerLaunchError::Failed(format!(
-                    "等待 mpt-broker.exe 退出失败 ({waited})。"
-                )));
-            }
-        }
-        let mut exit_code = STILL_ACTIVE;
-        if unsafe { GetExitCodeProcess(process.0, &mut exit_code) } == 0 {
-            return Err(BrokerLaunchError::Failed(
-                "无法读取 mpt-broker.exe 退出码。".to_owned(),
-            ));
-        }
-        Ok(exit_code as i32)
-    }
-
-    /// Executes only non-privileged task-state transitions (`/Change`, `/End`, `/Run`) via
-    /// trusted `System32\schtasks.exe`. Rejects `/Create` and `/Delete` so registration and
-    /// removal can never bypass `mpt-broker.exe`.
-    pub fn run_schtasks(args: &[&str]) -> anyhow::Result<()> {
-        if args
-            .iter()
-            .any(|arg| arg.eq_ignore_ascii_case("/Create") || arg.eq_ignore_ascii_case("/Delete"))
-        {
-            anyhow::bail!("受保护任务的注册与删除必须通过 mpt-broker.exe 执行。");
-        }
-        let exe = system_directory()?.join("schtasks.exe");
-        if !exe.is_file() || is_reparse_point(&exe) {
-            anyhow::bail!("受信任的 System32\\schtasks.exe 不可用。");
-        }
-        let mut child = Command::new(exe)
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()?;
-        let mut stdout_pipe = child.stdout.take();
-        let mut stderr_pipe = child.stderr.take();
-        let stdout_thread = std::thread::spawn(move || -> Vec<u8> {
-            let mut buf = Vec::new();
-            if let Some(ref mut out) = stdout_pipe {
-                let mut chunk = [0u8; 4096];
-                while let Ok(n) = out.read(&mut chunk) {
-                    if n == 0 {
-                        break;
-                    }
-                    let room = (64 * 1024usize).saturating_sub(buf.len());
-                    if room > 0 {
-                        buf.extend_from_slice(&chunk[..n.min(room)]);
-                    }
-                }
-            }
-            buf
-        });
-        let stderr_thread = std::thread::spawn(move || -> Vec<u8> {
-            let mut buf = Vec::new();
-            if let Some(ref mut err) = stderr_pipe {
-                let mut chunk = [0u8; 4096];
-                while let Ok(n) = err.read(&mut chunk) {
-                    if n == 0 {
-                        break;
-                    }
-                    let room = (64 * 1024usize).saturating_sub(buf.len());
-                    if room > 0 {
-                        buf.extend_from_slice(&chunk[..n.min(room)]);
-                    }
-                }
-            }
-            buf
-        });
-        let deadline = Instant::now() + Duration::from_secs(15);
-        let status = loop {
-            match child.try_wait()? {
-                Some(status) => break status,
-                None if Instant::now() >= deadline => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = stdout_thread.join();
-                    let _ = stderr_thread.join();
-                    anyhow::bail!("schtasks.exe 执行超时。");
-                }
-                None => std::thread::sleep(Duration::from_millis(25)),
-            }
-        };
-        let stdout_bytes = stdout_thread.join().unwrap_or_default();
-        let stderr_bytes = stderr_thread.join().unwrap_or_default();
-        if !status.success() {
-            let stderr = String::from_utf8_lossy(&stderr_bytes);
-            let stdout = String::from_utf8_lossy(&stdout_bytes);
-            anyhow::bail!(
-                "schtasks.exe 执行失败 ({status}): {} {}",
-                stderr.trim(),
-                stdout.trim()
-            );
-        }
-        Ok(())
+    /// Legacy task-scheduler entrypoint disabled in production.
+    pub fn run_schtasks(_args: &[&str]) -> anyhow::Result<()> {
+        anyhow::bail!("已停用系统计划任务操作；Win+Space 辅助按键由核心程序在当前用户会话维护。")
     }
 
     pub fn enable_task() -> anyhow::Result<()> {
-        run_schtasks(&["/Change", "/TN", TASK_NAME, "/ENABLE"])
+        anyhow::bail!("已停用系统计划任务操作；请使用当前用户 winSpaceMapsToShift 设置开关。")
     }
 
     pub fn disable_task() -> anyhow::Result<()> {
-        let _ = run_schtasks(&["/End", "/TN", TASK_NAME]);
-        run_schtasks(&["/Change", "/TN", TASK_NAME, "/DISABLE"])
+        anyhow::bail!("已停用系统计划任务操作；请使用当前用户 winSpaceMapsToShift 设置开关。")
     }
 
     pub fn run_task() -> anyhow::Result<()> {
-        run_schtasks(&["/Run", "/TN", TASK_NAME])
+        anyhow::bail!("已停用系统计划任务操作；请使用当前用户 winSpaceMapsToShift 设置开关。")
     }
 
-    /// Installs or migrates the protected Win+Space task strictly via `mpt-broker.exe`
-    /// (`ShellExecuteExW` `runas`). Never writes to `Program Files` directly.
-    pub fn install_task(root: &Path, source_path: &Path) -> anyhow::Result<WinSpaceTaskStatus> {
-        let mut hosts = discover_installed_action_hosts();
-        hosts.remap_executable = Some(normalize_lexical(source_path));
-        let request = RemapActionRequest::Install {
-            data_root: root.to_path_buf(),
-            source_path: source_path.to_path_buf(),
-            reason: "register Win+Space remap task via mpt-broker.exe".to_owned(),
-        };
-        let _ = execute_remap_action(
-            &request,
-            &hosts,
-            &ActionPolicy::default(),
-            &WindowsShellExecuteBrokerLauncher,
-            &WindowsUserIdentityProvider,
-            true,
-            None,
-        )?;
-        Ok(read_task_status(root))
+    /// Legacy protected-task installer disabled in production; normal-user Win+Space
+    /// remapping is managed by the core runtime without `ShellExecuteExW` (`runas`).
+    pub fn install_task(_root: &Path, _source_path: &Path) -> anyhow::Result<WinSpaceTaskStatus> {
+        Err(RuntimeError::new(
+            "plan.rejected",
+            "已停用系统计划任务安装与 runas 提权；请使用当前用户 winSpaceMapsToShift 设置开关。",
+        )
+        .into())
     }
 
-    /// Removes the protected Win+Space task strictly via `mpt-broker.exe` (`ShellExecuteExW` `runas`).
-    pub fn uninstall_task(root: &Path) -> anyhow::Result<()> {
-        let hosts = discover_installed_action_hosts();
-        let request = RemapActionRequest::Uninstall {
-            data_root: root.to_path_buf(),
-            reason: "uninstall Win+Space remap task via mpt-broker.exe".to_owned(),
-        };
-        let _ = execute_remap_action(
-            &request,
-            &hosts,
-            &ActionPolicy::default(),
-            &WindowsShellExecuteBrokerLauncher,
-            &WindowsUserIdentityProvider,
-            true,
-            None,
-        )?;
-        Ok(())
+    /// Legacy protected-task uninstaller disabled in production; normal-user Win+Space
+    /// remapping is managed by the core runtime without `ShellExecuteExW` (`runas`).
+    pub fn uninstall_task(_root: &Path) -> anyhow::Result<()> {
+        Err(RuntimeError::new(
+            "plan.rejected",
+            "已停用系统计划任务卸载与 runas 提权；请使用当前用户 winSpaceMapsToShift 设置开关。",
+        )
+        .into())
     }
 }
 

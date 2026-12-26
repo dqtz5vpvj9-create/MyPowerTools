@@ -16,7 +16,9 @@ use crate::feed::{
     SelectedPackageSummary, parse_and_validate_channel_feed, parse_and_validate_file_manifest,
     parse_feed_source, select_package,
 };
-use crate::hash::{constant_time_eq_ascii_ignore_case, is_public_key_hex, sha256_file, verify_file_integrity};
+use crate::hash::{
+    constant_time_eq_ascii_ignore_case, is_public_key_hex, sha256_file, verify_file_integrity,
+};
 use crate::layout::{
     DistributionMode, PRODUCT_NAME, REPOSITORY, WINDOWS_OPTIONAL_RUST_EXECUTABLES,
     WINDOWS_RUST_EXECUTABLES, current_runtime_identifier, resolve_version_pinned_subdir,
@@ -315,7 +317,14 @@ impl<T: FeedTransport> OtaEngine<T> {
                 .filter(|c| !c.trim().is_empty())
                 .unwrap_or_else(|| "stable".to_owned()),
         };
-        if channel == "local" && options.feed_source.as_deref().unwrap_or("").trim().is_empty() {
+        if channel == "local"
+            && options
+                .feed_source
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .is_empty()
+        {
             return Err(UpdaterError::InvalidArgument(
                 "channel 'local' requires an explicit --feed / --feed-url path".to_owned(),
             ));
@@ -345,7 +354,10 @@ impl<T: FeedTransport> OtaEngine<T> {
                         "resolving '{channel}' channel feed requires an explicit local feed path in offline mode"
                     )));
                 }
-                stable_feed_url(&self.config.runtime_identifier, self.config.distribution_mode)?
+                stable_feed_url(
+                    &self.config.runtime_identifier,
+                    self.config.distribution_mode,
+                )?
             }
         };
         let source = parse_feed_source(&feed_raw)?;
@@ -564,8 +576,26 @@ impl<T: FeedTransport> OtaEngine<T> {
             merged_targets,
             check.existing_install.is_installed(),
         );
+        // Only the standard native installation and publisher channel can
+        // reuse the first setup decision. Custom roots and dev overlays keep
+        // their own explicit consent. Never infer trust from a user JSON file.
+        #[cfg(windows)]
+        let owner_update = {
+            let (install, data, _) = crate::cli::default_roots();
+            self.config.install_root == install
+                && self.config.data_root == data
+                && crate::enrollment::reusable_owner_update(
+                    &install,
+                    &check,
+                    options,
+                    &prompt.targets,
+                    mpt_maintenance::is_enrolled(),
+                )
+        };
+        #[cfg(not(windows))]
+        let owner_update = false;
         resolve_consent(
-            options.explicit_yes,
+            options.explicit_yes || owner_update,
             &prompt,
             options.is_interactive,
             || read_consent_answer(),
@@ -619,13 +649,19 @@ impl<T: FeedTransport> OtaEngine<T> {
                     options.keep_backup,
                     check.has_dev_overlay,
                     &["install.manifest.json"],
-                    |root| build_health_report(root, &check.feed.version, req_exes, None),
+                    |root| verify_swapped_install(root, &check.feed.version, req_exes, None),
                 );
                 match delta_res {
                     Ok(done) => {
                         atomic_write_bytes(&target_manifest_path, &done.source_manifest_bytes)?;
                         let (_, manifest_sha) = sha256_file(&target_manifest_path)?;
-                        Ok(("delta".to_owned(), delta.sha256.clone(), manifest_sha, None, done.health))
+                        Ok((
+                            "delta".to_owned(),
+                            delta.sha256.clone(),
+                            manifest_sha,
+                            None,
+                            done.health,
+                        ))
                     }
                     Err(err)
                         if !options.skip_full_recovery_on_health_failure
@@ -693,10 +729,7 @@ impl<T: FeedTransport> OtaEngine<T> {
                     &self.config.state_root.join("installed-release.json"),
                     &installed_release,
                 )?;
-                atomic_write_json(
-                    &self.config.state_root.join("health-check.json"),
-                    &health,
-                )?;
+                atomic_write_json(&self.config.state_root.join("health-check.json"), &health)?;
 
                 let report = LastUpdateReport {
                     success: true,
@@ -750,7 +783,8 @@ impl<T: FeedTransport> OtaEngine<T> {
                     health: None,
                     completed_at_utc: format_utc_now(),
                 };
-                let _ = atomic_write_json(&self.config.state_root.join("last-update.json"), &failure);
+                let _ =
+                    atomic_write_json(&self.config.state_root.join("last-update.json"), &failure);
                 Err(err)
             }
         }
@@ -813,7 +847,7 @@ impl<T: FeedTransport> OtaEngine<T> {
             &feed.version,
             keep_backup,
             is_legacy_migration,
-            |root| build_health_report(root, &feed.version, req_exes, Some(&manifest)),
+            |root| verify_swapped_install(root, &feed.version, req_exes, Some(&manifest)),
         );
         let _ = fs::remove_dir_all(&extract_dir);
         let swap = outcome?;
@@ -842,9 +876,7 @@ impl<T: FeedTransport> OtaEngine<T> {
         fs::create_dir_all(&downloads)?;
         let dest = resolve_inside_root(&downloads, asset_name)?;
 
-        if dest.is_file()
-            && verify_file_integrity(&dest, expected_sha256, expected_size).is_ok()
-        {
+        if dest.is_file() && verify_file_integrity(&dest, expected_sha256, expected_size).is_ok() {
             let size = fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
             on_progress(ProgressEvent::download(
                 asset_name,
@@ -938,8 +970,12 @@ impl<T: FeedTransport> OtaEngine<T> {
         }
 
         let req_exes = self.required_executables();
-        let pkg_health =
-            build_health_report(&options.package_root, &target_version.to_string(), req_exes, None)?;
+        let pkg_health = build_health_report(
+            &options.package_root,
+            &target_version.to_string(),
+            req_exes,
+            None,
+        )?;
         if !pkg_health.ok {
             let missing: Vec<&str> = pkg_health
                 .checks
@@ -1022,7 +1058,7 @@ impl<T: FeedTransport> OtaEngine<T> {
             &target_version.to_string(),
             options.keep_backup,
             existing.is_legacy_dotnet(),
-            |root| build_health_report(root, &target_version.to_string(), req_exes, None),
+            |root| verify_swapped_install(root, &target_version.to_string(), req_exes, None),
         )?;
 
         let install_manifest = serde_json::json!({
@@ -1167,6 +1203,29 @@ impl<T: FeedTransport> OtaEngine<T> {
             &["mpt-updater"]
         }
     }
+}
+
+/// Run only inside a real swap transaction. A staging-only health report or
+/// a dry run must never invoke the operating system's maintenance service.
+fn verify_swapped_install(
+    root: &Path,
+    version: &str,
+    executables: &[&str],
+    manifest: Option<&FileManifest>,
+) -> Result<HealthCheckReport> {
+    let report = build_health_report(root, version, executables, manifest)?;
+    #[cfg(windows)]
+    if report.ok
+        && root == crate::cli::default_roots().0
+        && root.join(mpt_maintenance::policy::UPDATE).is_file()
+    {
+        // Signature, protected version and user SID are verified again by the
+        // maintenance component. Failures roll back the ordinary installation.
+        mpt_maintenance::update_enrolled(root).map_err(|err| {
+            UpdaterError::HealthCheckFailed(format!("系统组件更新自检失败，保留原版本。{err}"))
+        })?;
+    }
+    Ok(report)
 }
 
 /// Verifies all required executables exist as regular non-symlink files, and if

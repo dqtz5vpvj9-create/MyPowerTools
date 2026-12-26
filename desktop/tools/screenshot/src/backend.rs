@@ -9,7 +9,7 @@ use crate::clipboard::{ClipboardSink, SystemClipboardSink};
 use crate::compress::{ImageCompressionOptions, MAX_INPUT_BYTES, MAX_PIXELS, compress_image};
 use crate::installer::{ScreenshotInstallStatus, ScreenshotSnowShotInstaller};
 use crate::platform::{ScreenshotEnvironment, SystemScreenshotEnvironment};
-use crate::resolver::KUAIKA_WEBSITE;
+use crate::resolver::{KUAIKA_WEBSITE, NATIVE_HOTKEY_NOTE, NATIVE_READY_HINT, resolve_builtin_capture};
 use crate::session::{ScreenshotActionResult, ScreenshotInspection, ScreenshotSession};
 use crate::settings::{
     default_settings_json, merge_json, read_backend_id, read_executable_override,
@@ -130,33 +130,33 @@ impl RootState {
     fn inspect(&self) -> ScreenshotInspection {
         let (_, values) = self.current_settings();
         let backend_id = read_backend_id(&values);
-        if backend_id == "native" {
-            let perms = self.capture.permissions();
-            let bin_path = locate_capture_binary();
-            let summary = if perms.screen_capture {
-                "内置原生截图已就绪，支持区域 / 窗口 / 全屏抓屏与标注。".to_string()
-            } else {
-                perms.hint.clone()
-            };
-            return ScreenshotInspection {
-                installed: perms.screen_capture,
-                backend_id: "native".to_string(),
-                display_name: "内置原生截图".to_string(),
-                executable_path: bin_path.map(|p| p.display().to_string()),
-                running: false,
-                owned_by_module: false,
-                supports_capture_command: true,
-                hotkey_note: "内置原生截图仅在用户操作时抓屏，不会后台常驻或自动截屏。"
-                    .to_string(),
-                install_hint: perms.hint,
-                summary,
-                install_state: "idle".to_string(),
-                install_message: String::new(),
-                can_install: false,
-            };
-        }
         let exe_override = read_executable_override(&values);
         let mut inspection = self.session.inspect(exe_override.as_deref(), &backend_id);
+        if backend_id == "native" || inspection.backend_id == "native" {
+            let perms = self.capture.permissions();
+            inspection.backend_id = "native".to_string();
+            inspection.running = false;
+            inspection.owned_by_module = false;
+            inspection.supports_capture_command = true;
+            inspection.hotkey_note = NATIVE_HOTKEY_NOTE.to_string();
+            inspection.install_state = "idle".to_string();
+            inspection.install_message = String::new();
+            inspection.can_install = false;
+            if perms.screen_capture {
+                inspection.installed = true;
+                if inspection.summary.trim().is_empty()
+                    || inspection.executable_path.is_none()
+                {
+                    inspection.install_hint = perms.hint;
+                    inspection.summary = NATIVE_READY_HINT.to_string();
+                }
+            } else {
+                inspection.installed = false;
+                inspection.install_hint = perms.hint.clone();
+                inspection.summary = perms.hint;
+            }
+            return inspection;
+        }
         if let Some(installer) = &self.installer
             && backend_id != "kuaika"
         {
@@ -202,16 +202,22 @@ impl RootState {
             let (_, values) = state.current_settings();
             let guard = state.state.lock().unwrap_or_else(|e| e.into_inner());
             let backend_id = read_backend_id(&values);
+            let exe_override = read_executable_override(&values);
             if guard.startup_generation != generation
                 || cancel.is_cancelled()
                 || !read_launch_with_mpt(&values)
                 || backend_id == "native"
+                || state
+                    .session
+                    .inspect(exe_override.as_deref(), &backend_id)
+                    .backend_id
+                    == "native"
             {
                 return;
             }
             let res = state
                 .session
-                .ensure_resident(read_executable_override(&values).as_deref(), &backend_id);
+                .ensure_resident(exe_override.as_deref(), &backend_id);
             drop(guard);
             state.publish("screenshot.launch", &res.message);
         });
@@ -298,48 +304,56 @@ pub async fn execute_with_state(
         "screenshot.open" => {
             let (_, values) = state.current_settings();
             let backend_id = read_backend_id(&values);
-            if backend_id == "native" {
+            let exe_override = read_executable_override(&values);
+            if backend_id == "native"
+                || state
+                    .session
+                    .inspect(exe_override.as_deref(), &backend_id)
+                    .backend_id
+                    == "native"
+            {
                 return handle_capture_interactive(state, args);
             }
-            let action = state
-                .session
-                .open(read_executable_override(&values).as_deref(), &backend_id);
+            let action = state.session.open(exe_override.as_deref(), &backend_id);
             finalize_action(state, command, action)
         }
         "screenshot.capture" => {
             let (_, values) = state.current_settings();
             let backend_id = read_backend_id(&values);
+            let exe_override = read_executable_override(&values);
             let explicit_native = args.get("mode").is_some()
                 || args.get("region").is_some()
                 || args.get("windowId").is_some();
-            if backend_id == "native" || explicit_native {
-                return if explicit_native {
-                    handle_capture_native(state, args).await
-                } else {
-                    handle_capture_interactive(state, args)
-                };
+            if explicit_native {
+                return handle_capture_native(state, args).await;
+            }
+            if backend_id == "native"
+                || state
+                    .session
+                    .inspect(exe_override.as_deref(), &backend_id)
+                    .backend_id
+                    == "native"
+            {
+                return handle_capture_interactive(state, args);
             }
             let cancel = CancellationToken::new();
             let action = state
                 .session
-                .capture(
-                    read_executable_override(&values).as_deref(),
-                    &backend_id,
-                    cancel,
-                )
+                .capture(exe_override.as_deref(), &backend_id, cancel)
                 .await;
             finalize_action(state, command, action)
         }
         "screenshot.install" => {
             let (_, values) = state.current_settings();
             let backend_id = read_backend_id(&values);
-            if backend_id == "native" {
+            let current = state.inspect();
+            if backend_id == "native" || current.backend_id == "native" {
                 return Err(anyhow!(
-                    "[MPT_NOT_FOUND] 内置原生截图无需下载安装外部程序。"
+                    "[MPT_NOT_FOUND] 内置原生截图已就绪，无需下载安装外部程序。"
                 ));
             }
             let Some(installer) = state.installer.clone() else {
-                let mut insp = state.inspect();
+                let mut insp = current;
                 insp.install_state = "unsupported".to_string();
                 return Err(anyhow!("[MPT_NOT_FOUND] 当前环境不支持自动安装。"));
             };
@@ -349,7 +363,6 @@ pub async fn execute_with_state(
             if let Err(unsupported) = installer.is_supported() {
                 return Err(anyhow!("[MPT_NOT_FOUND] {unsupported}"));
             }
-            let current = state.inspect();
             if current.installed {
                 let action = ScreenshotActionResult {
                     success: true,
@@ -454,10 +467,18 @@ pub async fn execute_with_state(
                 if let Some(tok) = guard.startup_cancel.take() {
                     tok.cancel();
                 }
-                if new_backend == "native" {
+                let resolved_new_backend = state
+                    .session
+                    .inspect(new_exe.as_deref(), &new_backend)
+                    .backend_id;
+                if new_backend == "native" || resolved_new_backend == "native" {
                     guard.install_launch_generation += 1;
                     state.session.stop_owned();
-                    "已切换到内置原生截图。".to_string()
+                    if new_backend == "native" {
+                        "已切换到内置原生截图。".to_string()
+                    } else {
+                        "已自动改用内置原生截图（无需后台常驻）。".to_string()
+                    }
                 } else if read_launch_with_mpt(&merged) {
                     let started = state.session.ensure_resident(new_exe.as_deref(), &new_backend);
                     started.message
@@ -507,17 +528,6 @@ pub async fn execute_with_state(
         "screenshot.kuaika.website" => Ok(json!({ "url": KUAIKA_WEBSITE })),
         _ => Err(anyhow!("[MPT_NOT_FOUND] Unknown command '{command}'.")),
     }
-}
-
-fn locate_capture_binary() -> Option<PathBuf> {
-    let name = if cfg!(windows) {
-        "mpt-capture.exe"
-    } else {
-        "mpt-capture"
-    };
-    let current = std::env::current_exe().ok()?;
-    let candidate = current.parent()?.join(name);
-    candidate.is_file().then_some(candidate)
 }
 
 fn default_paste_shortcut() -> &'static str {
@@ -707,21 +717,48 @@ fn handle_capture_interactive(state: &Arc<RootState>, args: Value) -> Result<Val
     if !perms.screen_capture {
         return Err(anyhow!("[MPT_PERMISSION_DENIED] {}", perms.hint));
     }
-    let exe = locate_capture_binary().ok_or_else(|| {
+    let exe = resolve_builtin_capture(state.session.env()).ok_or_else(|| {
         anyhow!(
-            "[MPT_NOT_FOUND] 未找到 mpt-capture 交互截图程序（需启用 capture-bin 特性构建）。"
+            "[MPT_NOT_FOUND] 未找到内置截图组件，可直接使用「全屏截图」，或刷新后重试。"
         )
     })?;
     let mut cli = Vec::new();
-    if let Some(mode) = args.get("mode").and_then(Value::as_str) {
+    if let Some(mode) = args
+        .get("mode")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let normalized = mode.to_ascii_lowercase();
+        if !matches!(
+            normalized.as_str(),
+            "region" | "window" | "fullscreen" | "full"
+        ) {
+            return Err(anyhow!(
+                "[MPT_VALIDATION_FAILED] Unsupported capture mode '{mode}'."
+            ));
+        }
         cli.push("--mode".to_string());
-        cli.push(mode.to_string());
+        cli.push(normalized);
+    } else {
+        cli.push("--mode".to_string());
+        cli.push("region".to_string());
     }
-    if let Some(display) = args.get("displayId").and_then(Value::as_str) {
+    if let Some(display) = args
+        .get("displayId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         cli.push("--display".to_string());
         cli.push(display.to_string());
     }
-    if let Some(output) = args.get("savePath").and_then(Value::as_str) {
+    if let Some(output) = args
+        .get("savePath")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         cli.push("--output".to_string());
         cli.push(output.to_string());
     }
@@ -731,12 +768,17 @@ fn handle_capture_interactive(state: &Arc<RootState>, args: Value) -> Result<Val
     if args.get("pasteAfterCapture").and_then(Value::as_bool) == Some(true) {
         cli.push("--paste".to_string());
     }
-    if let Some(shortcut) = args.get("pasteShortcut").and_then(Value::as_str) {
+    if let Some(shortcut) = args
+        .get("pasteShortcut")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         cli.push("--paste-shortcut".to_string());
         cli.push(shortcut.to_string());
     }
     let pid = state.session.env().start_process(&exe, &cli)?;
-    let msg = "已启动内置交互截图选区。".to_string();
+    let msg = "已启动内置截图选区。".to_string();
     state.publish("screenshot.capture.interactive", &msg);
     Ok(json!({
         "success": true,
@@ -1758,5 +1800,285 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(pasted["state"], "sent");
+    }
+
+    struct FlatInstallEnv {
+        builtin_exe: String,
+        starts: Mutex<Vec<(String, Vec<String>)>>,
+        next_pid: AtomicUsize,
+    }
+
+    impl FlatInstallEnv {
+        fn new(builtin_exe: &str) -> Self {
+            Self {
+                builtin_exe: builtin_exe.to_string(),
+                starts: Mutex::new(Vec::new()),
+                next_pid: AtomicUsize::new(500),
+            }
+        }
+
+        fn norm(path: &str) -> String {
+            path.replace('\\', "/").to_ascii_lowercase()
+        }
+    }
+
+    impl ScreenshotEnvironment for FlatInstallEnv {
+        fn platform(&self) -> ScreenshotPlatform {
+            ScreenshotPlatform::Windows
+        }
+        fn program_files(&self) -> Option<String> {
+            None
+        }
+        fn program_files_x86(&self) -> Option<String> {
+            None
+        }
+        fn local_app_data(&self) -> Option<String> {
+            None
+        }
+        fn user_profile(&self) -> Option<String> {
+            None
+        }
+        fn path_env(&self) -> Option<String> {
+            None
+        }
+        fn builtin_capture_binary(&self) -> Option<PathBuf> {
+            Some(PathBuf::from(&self.builtin_exe))
+        }
+        fn file_exists(&self, path: &Path) -> bool {
+            Self::norm(&path.display().to_string()) == Self::norm(&self.builtin_exe)
+        }
+        fn read_all_text(&self, _path: &Path) -> Option<String> {
+            None
+        }
+        fn enumerate_directories(&self, _dir: &Path) -> Vec<PathBuf> {
+            Vec::new()
+        }
+        fn windows_install_locations(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn read_configured_screenshot_hotkey(&self, _exe_path: &Path) -> Option<String> {
+            None
+        }
+        fn try_send_shortcut(
+            &self,
+            _gesture: &str,
+            _cancel: &CancellationToken,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn wait_after_resident_start(&self) {}
+        fn is_process_running(&self, _process_name: &str) -> bool {
+            false
+        }
+        fn try_get_live_process_identity(&self, _pid: u32) -> Option<(String, Option<String>)> {
+            None
+        }
+        fn start_process(&self, exe_path: &Path, args: &[String]) -> Result<u32> {
+            self.starts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((exe_path.display().to_string(), args.to_vec()));
+            Ok(self.next_pid.fetch_add(1, Ordering::SeqCst) as u32)
+        }
+        fn kill_process(&self, _pid: u32) {}
+    }
+
+    #[tokio::test]
+    async fn flat_install_uses_builtin_capture_first() {
+        // 1. Flat install layout resolves sibling mpt-capture.exe before nested Helpers/bin.
+        let layout = tempfile::tempdir().unwrap();
+        let flat_root = layout.path();
+        let core_exe = flat_root.join("mpt-core.exe");
+        let sibling_capture = flat_root.join("mpt-capture.exe");
+        let helpers_capture = flat_root.join("Helpers").join("mpt-capture.exe");
+        let bin_capture = flat_root.join("bin").join("mpt-capture.exe");
+        std::fs::create_dir_all(helpers_capture.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(bin_capture.parent().unwrap()).unwrap();
+        std::fs::write(&core_exe, b"").unwrap();
+        std::fs::write(&sibling_capture, b"").unwrap();
+        std::fs::write(&helpers_capture, b"").unwrap();
+        std::fs::write(&bin_capture, b"").unwrap();
+        assert_eq!(
+            crate::capture::locate_capture_binary_from(&core_exe, true),
+            Some(sibling_capture)
+        );
+
+        // 2. Resolver falls back to sibling mpt-capture.exe when external backends are absent,
+        //    PATH is unset, or saved settings are outdated.
+        let shipped = r"C:\Users\Alice\AppData\Local\Programs\MyPowerTools\mpt-capture.exe";
+        let env = Arc::new(FlatInstallEnv::new(shipped));
+        for (override_path, backend_id) in [
+            (None, "auto"),
+            (Some(r"C:\Old\Snow Shot\snow_shot.exe"), "auto"),
+            (None, "snow-shot"),
+            (None, "flameshot"),
+            (Some(r"C:\Old\kuaika\kuaika.exe"), "kuaika"),
+        ] {
+            let resolved = resolve_backend(env.as_ref(), override_path, backend_id);
+            assert!(resolved.installed);
+            assert_eq!(resolved.backend_id, "native");
+            assert_eq!(resolved.executable_path.as_deref(), Some(shipped));
+            assert_eq!(resolved.capture_arguments, vec!["--mode", "region"]);
+            assert!(!resolved.install_hint.contains("winget"));
+            assert!(!resolved.install_hint.contains("未安装"));
+            assert!(!resolved.install_hint.contains("管理员"));
+            assert!(!resolved.install_hint.contains("UAC"));
+        }
+
+        // 3. Backend service honors fallback with outdated settings.json, never spawns on startup,
+        //    and emits mpt-capture-compatible argv for direct area/fullscreen capture.
+        let data_dir = tempfile::tempdir().unwrap();
+        write_settings_to_disk(
+            data_dir.path(),
+            3,
+            &json!({
+                "backend": "auto",
+                "executablePath": r"C:\Old\Snow Shot\snow_shot.exe",
+                "launchWithMyPowerTools": true
+            }),
+        )
+        .await
+        .unwrap();
+        let cap = Arc::new(FakeCapture {
+            perms: crate::capture::CapturePermissions {
+                screen_capture: true,
+                accessibility: true,
+                platform: "windows".to_string(),
+                hint: "ok".to_string(),
+            },
+            displays: vec![crate::annotate::DisplayInfo {
+                id: "primary".to_string(),
+                name: "Primary".to_string(),
+                bounds: PixelRect::new(0, 0, 80, 60),
+                work_area: PixelRect::new(0, 0, 80, 60),
+                logical_x: 0.0,
+                logical_y: 0.0,
+                logical_width: 80.0,
+                logical_height: 60.0,
+                scale: 1.0,
+                primary: true,
+            }],
+            windows: Vec::new(),
+        });
+        let cb = Arc::new(FakeClipboard {
+            pngs: Mutex::new(Vec::new()),
+            texts: Mutex::new(Vec::new()),
+        });
+        let state = Arc::new(RootState::with_native_services(
+            data_dir.path().to_path_buf(),
+            env.clone(),
+            None,
+            cap,
+            cb.clone(),
+        ));
+
+        let status = execute_with_state(&state, "screenshot.status", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(status["installed"], true);
+        assert_eq!(status["backendId"], "native");
+        assert_eq!(status["executablePath"], shipped);
+        assert_eq!(status["running"], false);
+        assert_eq!(status["ownedByModule"], false);
+        assert_eq!(status["canInstall"], false);
+        assert_eq!(status["supportsCaptureCommand"], true);
+        let summary = status["summary"].as_str().unwrap();
+        assert!(!summary.contains("未安装"));
+        assert!(!summary.contains("winget"));
+        assert!(!summary.contains("capture-bin"));
+
+        // Resident startup and settings save never auto-launch mpt-capture.exe.
+        assert!(
+            state
+                .session
+                .ensure_resident(Some(r"C:\Old\Snow Shot\snow_shot.exe"), "auto")
+                .success
+        );
+        execute_with_state(
+            &state,
+            "screenshot.settings.set",
+            json!({ "values": { "backend": "auto", "executablePath": "", "launchWithMyPowerTools": true } }),
+        )
+        .await
+        .unwrap();
+        assert!(env.starts.lock().unwrap().is_empty());
+
+        // screenshot.install does not attempt an external download when built-in is ready.
+        let install_err = execute_with_state(&state, "screenshot.install", json!({}))
+            .await
+            .unwrap_err();
+        assert!(install_err.to_string().contains("内置原生截图已就绪"));
+
+        // Direct capture / open / interactive argv compatibility with mpt-capture.rs.
+        let capture = execute_with_state(&state, "screenshot.capture", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(capture["success"], true);
+        let open = execute_with_state(&state, "screenshot.open", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(open["success"], true);
+        let interactive = execute_with_state(
+            &state,
+            "screenshot.capture.interactive",
+            json!({
+                "mode": "fullscreen",
+                "displayId": " primary ",
+                "savePath": r"C:\Temp\out.png",
+                "copyToClipboard": false,
+                "pasteAfterCapture": true,
+                "pasteShortcut": "Ctrl+V"
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(interactive["success"], true);
+        let starts = env.starts.lock().unwrap().clone();
+        assert_eq!(
+            starts,
+            vec![
+                (shipped.to_string(), vec!["--mode".to_string(), "region".to_string()]),
+                (shipped.to_string(), vec!["--mode".to_string(), "region".to_string()]),
+                (
+                    shipped.to_string(),
+                    vec![
+                        "--mode".to_string(),
+                        "fullscreen".to_string(),
+                        "--display".to_string(),
+                        "primary".to_string(),
+                        "--output".to_string(),
+                        r"C:\Temp\out.png".to_string(),
+                        "--no-clipboard".to_string(),
+                        "--paste".to_string(),
+                        "--paste-shortcut".to_string(),
+                        "Ctrl+V".to_string(),
+                    ],
+                ),
+            ]
+        );
+
+        // Invalid interactive mode is rejected before spawning.
+        assert!(
+            execute_with_state(
+                &state,
+                "screenshot.capture.interactive",
+                json!({ "mode": "bogus" }),
+            )
+            .await
+            .is_err()
+        );
+
+        // Direct fullscreen capture works end-to-end with FakeCapture + FakeClipboard.
+        let full = execute_with_state(
+            &state,
+            "screenshot.capture.native",
+            json!({ "mode": "fullscreen", "copyToClipboard": true }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(full["success"], true);
+        assert_eq!(full["mode"], "fullscreen");
+        assert_eq!(full["copied"], true);
+        assert_eq!(cb.pngs.lock().unwrap().len(), 1);
     }
 }

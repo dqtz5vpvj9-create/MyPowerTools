@@ -6,8 +6,8 @@ use serde_json::{Value, json};
 
 use crate::confirm::{ConfirmAction, PendingConfirm};
 use crate::model::{
-    OtaSnapshot, PackageEntry, Route, SnapshotData, format_bytes, format_version,
-    ota_status_label, ota_status_tone, state_label, state_tone,
+    ModuleEntry, OtaConsentContext, OtaSnapshot, PackageEntry, Route, SnapshotData, format_bytes,
+    format_version, ota_status_label, ota_status_tone, state_label, state_tone,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -77,7 +77,13 @@ pub(crate) fn show_header(
                     ui.icon(data.route.icon()).size(18).text_color(t.accent);
                     ui.column().gap(1).children(|ui| {
                         ui.heading(data.route.label());
-                        ui.text(data.route.description()).text_sm().muted();
+                        let description =
+                            if data.route == Route::Packages && data.packages.is_empty() {
+                                "检查并应用主程序更新，查看已随主程序内置的工具组件（无需单独安装）。"
+                            } else {
+                                data.route.description()
+                            };
+                        ui.text(description).text_sm().muted();
                     });
                 });
                 if data.busy {
@@ -177,6 +183,7 @@ pub(crate) fn show_system_hub(ui: &mut Ui<'_>, data: &SnapshotData) -> Option<(S
     let mut cmd = None;
 
     let enabled_modules = data.modules.iter().filter(|m| m.enabled).count();
+    let builtin_tool_count = builtin_tools_count(data);
     let active_services = data.services.iter().filter(|s| s.is_healthy()).count();
     let attention_services = data.services.iter().filter(|s| s.needs_attention()).count();
     let attention_packages = data.packages.iter().filter(|p| p.needs_attention()).count();
@@ -196,13 +203,23 @@ pub(crate) fn show_system_hub(ui: &mut Ui<'_>, data: &SnapshotData) -> Option<(S
             IconName::Server,
             attention_services > 0,
         );
-        metric_tile(
-            ui,
-            "已安装包",
-            data.packages.len().to_string(),
-            IconName::Package,
-            attention_packages > 0,
-        );
+        if data.packages.is_empty() {
+            metric_tile(
+                ui,
+                "内置工具",
+                builtin_tool_count.to_string(),
+                IconName::Package,
+                false,
+            );
+        } else {
+            metric_tile(
+                ui,
+                "已安装包",
+                data.packages.len().to_string(),
+                IconName::Package,
+                attention_packages > 0,
+            );
+        }
         metric_tile(
             ui,
             "审计记录",
@@ -253,10 +270,22 @@ pub(crate) fn show_system_hub(ui: &mut Ui<'_>, data: &SnapshotData) -> Option<(S
                 let count_badge = match route {
                     Route::Modules => Some(format!("{} 个组件", data.modules.len())),
                     Route::Services => Some(format!("{} 个服务", data.services.len())),
+                    Route::Packages if data.packages.is_empty() => {
+                        if builtin_tool_count > 0 {
+                            Some(format!("内置 {builtin_tool_count} 项工具"))
+                        } else {
+                            Some("随主程序内置".to_owned())
+                        }
+                    }
                     Route::Packages => Some(format!("{} 个安装包", data.packages.len())),
                     Route::Permissions => Some(format!("{} 条记录", data.audit.len())),
                     Route::Settings => Some(format!("{} 个模块", data.settings_modules.len())),
                     Route::System => None,
+                };
+                let route_description = if route == Route::Packages && data.packages.is_empty() {
+                    "检查主程序更新，查看已内置的工具组件，无需单独安装。"
+                } else {
+                    route.description()
                 };
                 let (btn_clicked, row_resp) = ui.key(route.as_str(), |ui| {
                     ui.row()
@@ -277,7 +306,7 @@ pub(crate) fn show_system_hub(ui: &mut Ui<'_>, data: &SnapshotData) -> Option<(S
                                 });
                             ui.column().w_fill().gap(2).children(|ui| {
                                 ui.text(route.label()).font_semibold();
-                                ui.text(route.description()).text_sm().muted().line_clamp(2);
+                                ui.text(route_description).text_sm().muted().line_clamp(2);
                             });
                             if let Some(badge) = count_badge {
                                 ui.badge(badge);
@@ -349,7 +378,12 @@ pub(crate) fn show_system_hub(ui: &mut Ui<'_>, data: &SnapshotData) -> Option<(S
                 {
                     cmd = Some(("navigate".to_owned(), json!({ "id": "shortcuts" })));
                 }
-                if ui.button("前往安装包").ghost().small().clicked() && cmd.is_none() {
+                let packages_btn_label = if data.packages.is_empty() {
+                    "更新与内置工具"
+                } else {
+                    "前往安装包"
+                };
+                if ui.button(packages_btn_label).ghost().small().clicked() && cmd.is_none() {
                     cmd = Some(("navigate".to_owned(), json!({ "id": "packages" })));
                 }
             });
@@ -388,10 +422,35 @@ pub(crate) fn show_modules(
     });
 
     if data.modules.is_empty() {
-        ui.empty("暂无已注册组件")
+        return ui
+            .empty("暂无已注册组件")
             .icon(IconName::Modules)
-            .description("宿主尚未报告任何工具或组件。");
-        return None;
+            .description(
+                "所有工具均已随主程序内置，无需单独安装；当前尚未加载到组件列表，可先查看服务状态或日志。",
+            )
+            .children(|ui| {
+                let mut inner = None;
+                if ui
+                    .button("查看服务")
+                    .icon(IconName::Server)
+                    .primary()
+                    .small()
+                    .clicked()
+                {
+                    inner = Some(("navigate".to_owned(), json!({ "id": "services" })));
+                }
+                if ui
+                    .button("查看日志")
+                    .icon(IconName::FileText)
+                    .outline()
+                    .small()
+                    .clicked()
+                    && inner.is_none()
+                {
+                    inner = Some(("navigate".to_owned(), json!({ "id": "logs" })));
+                }
+                inner
+            });
     }
 
     let query = search.trim().to_ascii_lowercase();
@@ -403,16 +462,7 @@ pub(crate) fn show_modules(
             ModuleFilter::Enabled => m.enabled,
             ModuleFilter::Disabled => !m.enabled,
         })
-        .filter(|m| {
-            query.is_empty()
-                || m.title.to_ascii_lowercase().contains(&query)
-                || m.id.to_ascii_lowercase().contains(&query)
-                || m.description.to_ascii_lowercase().contains(&query)
-                || m.tools.iter().any(|tool| {
-                    tool.id.to_ascii_lowercase().contains(&query)
-                        || tool.title.to_ascii_lowercase().contains(&query)
-                })
-        })
+        .filter(|m| module_matches_query(m, &query))
         .collect();
 
     if visible.is_empty() {
@@ -939,6 +989,42 @@ pub(crate) fn show_packages(
     let t = ui.theme();
     let mut cmd = show_ota_card(ui, data, pending_confirm);
 
+    if data.packages.is_empty() {
+        let fallback_cmd = if data.modules.is_empty() {
+            ui.empty("暂无已安装包")
+                .icon(IconName::Package)
+                .description(
+                    "所有工具均已随主程序内置，无需单独下载或安装工具包；当前尚未加载到工具列表，可前往组件页查看或检查上方应用更新。",
+                )
+                .children(|ui| {
+                    let mut inner = None;
+                    if ui
+                        .button("前往组件")
+                        .icon(IconName::Modules)
+                        .primary()
+                        .small()
+                        .clicked()
+                    {
+                        inner = Some(("navigate".to_owned(), json!({ "id": "modules" })));
+                    }
+                    if ui
+                        .button("返回总览")
+                        .icon(IconName::Wrench)
+                        .outline()
+                        .small()
+                        .clicked()
+                        && inner.is_none()
+                    {
+                        inner = Some(("navigate".to_owned(), json!({ "id": "system" })));
+                    }
+                    inner
+                })
+        } else {
+            show_builtin_tools_section(ui, data, search, on_open_settings)
+        };
+        return cmd.or(fallback_cmd);
+    }
+
     let query = search.trim().to_ascii_lowercase();
     let visible: Vec<_> = data
         .packages
@@ -985,13 +1071,6 @@ pub(crate) fn show_packages(
             ui.badge(format_args!("显示 {} / {}", visible.len(), data.packages.len()));
         }
     });
-
-    if data.packages.is_empty() {
-        ui.empty("暂无已安装包")
-            .icon(IconName::Package)
-            .description("宿主尚未报告任何已安装工具包。");
-        return cmd;
-    }
 
     if visible.is_empty() {
         ui.empty("没有匹配的安装包")
@@ -1129,6 +1208,206 @@ pub(crate) fn show_packages(
     cmd
 }
 
+fn show_builtin_tools_section(
+    ui: &mut Ui<'_>,
+    data: &SnapshotData,
+    search: &mut String,
+    on_open_settings: &mut Option<String>,
+) -> Option<(String, Value)> {
+    let t = ui.theme();
+    let mut cmd = None;
+    let module_count = data.modules.len();
+    let tool_count = builtin_tools_count(data);
+    let enabled_count = data.modules.iter().filter(|m| m.enabled).count();
+    let summary_badge = if tool_count == module_count {
+        format!("已内置 {tool_count} 项工具")
+    } else {
+        format!("{module_count} 个组件 · {tool_count} 项工具")
+    };
+
+    ui.column()
+        .w_fill()
+        .p(12)
+        .gap(10)
+        .bg_surface()
+        .border(1, t.border)
+        .rounded_lg()
+        .children(|ui| {
+            ui.row()
+                .w_fill()
+                .justify_between()
+                .items_start()
+                .gap(12)
+                .children(|ui| {
+                    ui.row().gap(8).items_start().w_fill().children(|ui| {
+                        ui.icon(IconName::Modules).size(16).text_color(t.accent);
+                        ui.column().w_fill().gap(3).children(|ui| {
+                            ui.flow().gap(6).children(|ui| {
+                                ui.text("内置工具").font_semibold();
+                                ui.badge(&summary_badge).success();
+                                ui.badge(format_args!("已启用 {enabled_count} / {module_count}"))
+                                    .primary();
+                            });
+                            ui.text(
+                                "当前版本已将所有工具内置在主程序中，无需单独下载或安装工具包。可在“组件”页启用、停用或查看详情。",
+                            )
+                            .text_sm()
+                            .muted()
+                            .w_fill();
+                        });
+                    });
+
+                    ui.flow().gap(6).children(|ui| {
+                        if ui
+                            .button("管理组件")
+                            .icon(IconName::Modules)
+                            .primary()
+                            .small()
+                            .clicked()
+                            && cmd.is_none()
+                        {
+                            cmd = Some(("navigate".to_owned(), json!({ "id": "modules" })));
+                        }
+                        if !data.services.is_empty()
+                            && ui
+                                .button("查看服务")
+                                .icon(IconName::Server)
+                                .outline()
+                                .small()
+                                .clicked()
+                                && cmd.is_none()
+                        {
+                            cmd = Some(("navigate".to_owned(), json!({ "id": "services" })));
+                        }
+                    });
+                });
+        });
+
+    let query = search.trim().to_ascii_lowercase();
+    let visible: Vec<_> = data
+        .modules
+        .iter()
+        .filter(|m| module_matches_query(m, &query))
+        .collect();
+
+    ui.row().w_fill().gap(8).items_center().children(|ui| {
+        ui.text_input(search)
+            .placeholder("搜索内置工具名称、ID 或说明")
+            .aria_label("搜索内置工具")
+            .icon(IconName::Search)
+            .clearable()
+            .small()
+            .w_fill();
+        if visible.len() == module_count {
+            ui.badge(format_args!("共 {module_count} 个组件"));
+        } else {
+            ui.badge(format_args!("显示 {} / {module_count}", visible.len()));
+        }
+    });
+
+    if visible.is_empty() {
+        ui.empty("没有匹配的内置工具")
+            .icon(IconName::Search)
+            .description("请调整搜索关键字。");
+        return cmd;
+    }
+
+    ui.column()
+        .w_fill()
+        .bg_surface()
+        .border(1, t.border)
+        .rounded_lg()
+        .children(|ui| {
+            for (idx, module) in visible.iter().enumerate() {
+                if idx > 0 {
+                    ui.container(Style::default().w_fill().h(1).bg(t.border));
+                }
+                let related_services = data.services_for_module(module);
+                ui.key(&module.id, |ui| {
+                    ui.row()
+                        .w_fill()
+                        .px(14)
+                        .py(11)
+                        .justify_between()
+                        .items_start()
+                        .gap(12)
+                        .children(|ui| {
+                            ui.column().w_fill().gap(3).children(|ui| {
+                                ui.flow().gap(6).children(|ui| {
+                                    ui.text(&module.title).font_semibold();
+                                    ui.badge(state_label(&module.state))
+                                        .tone(state_tone(&module.state));
+                                    ui.badge("随主程序内置");
+                                    if module.tools.len() > 1 {
+                                        ui.badge(format_args!("{} 项工具", module.tools.len()));
+                                    }
+                                });
+                                ui.flow().gap(8).children(|ui| {
+                                    ui.text(&module.id).text_sm().mono().muted();
+                                    if !related_services.is_empty() {
+                                        ui.text(format_args!(
+                                            "关联 {} 个服务",
+                                            related_services.len()
+                                        ))
+                                        .text_sm()
+                                        .muted();
+                                    }
+                                });
+                                if !module.description.is_empty() {
+                                    ui.text(&module.description)
+                                        .text_sm()
+                                        .muted()
+                                        .line_clamp(2);
+                                }
+                                if module.tools.len() > 1 {
+                                    let tool_names = module
+                                        .tools
+                                        .iter()
+                                        .map(|tool| tool.title.as_str())
+                                        .collect::<Vec<_>>()
+                                        .join("、");
+                                    ui.text(format_args!("包含：{tool_names}"))
+                                        .text_sm()
+                                        .muted()
+                                        .line_clamp(2);
+                                }
+                            });
+
+                            if ui
+                                .button("设置")
+                                .icon(IconName::Settings)
+                                .outline()
+                                .small()
+                                .aria_label(format!("配置 {}", module.title))
+                                .clicked()
+                                && cmd.is_none()
+                            {
+                                *on_open_settings = Some(module.id.clone());
+                                cmd = Some(("navigate".to_owned(), json!({ "id": "settings" })));
+                            }
+                        });
+                });
+            }
+        });
+
+    cmd
+}
+
+fn builtin_tools_count(data: &SnapshotData) -> usize {
+    data.modules.iter().map(|m| m.tools.len()).sum()
+}
+
+fn module_matches_query(module: &ModuleEntry, query: &str) -> bool {
+    query.is_empty()
+        || module.title.to_ascii_lowercase().contains(query)
+        || module.id.to_ascii_lowercase().contains(query)
+        || module.description.to_ascii_lowercase().contains(query)
+        || module.tools.iter().any(|tool| {
+            tool.id.to_ascii_lowercase().contains(query)
+                || tool.title.to_ascii_lowercase().contains(query)
+        })
+}
+
 fn package_attention_summary(pkg: &PackageEntry) -> String {
     if let Some(first_error) = pkg.trust_issues.iter().find(|i| i.is_error()) {
         return format!("信任校验异常：{}", first_error.message);
@@ -1252,6 +1531,22 @@ fn show_package_metadata(
     cmd
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TrustedOtaFingerprint {
+    channel: String,
+    consent: OtaConsentContext,
+    source: Option<String>,
+    checked_at: Option<String>,
+    package_sha256: Option<String>,
+}
+
+#[derive(Debug, Default)]
+struct TrustedOtaState {
+    armed: Option<TrustedOtaFingerprint>,
+    dispatched: Option<TrustedOtaFingerprint>,
+    saw_busy: bool,
+}
+
 fn show_ota_card(
     ui: &mut Ui<'_>,
     data: &SnapshotData,
@@ -1262,6 +1557,7 @@ fn show_ota_card(
     let ota = data.ota.as_ref();
     let ota_busy = ota.is_some_and(OtaSnapshot::is_busy);
     let actions_locked = data.busy || ota_busy;
+    let has_error = !data.error.is_empty() || ota.is_some_and(|o| o.error.is_some());
     let up_to_date = ota.is_some_and(|o| o.available == Some(false) && o.error.is_none());
     let apply_target = ota.map(OtaSnapshot::validated_apply_target);
     let apply_ready = match &apply_target {
@@ -1274,6 +1570,40 @@ fn show_ota_card(
         }
         _ => None,
     };
+    let direct_fp = (data.maintenance_enrolled && !has_error)
+        .then(|| {
+            ota.and_then(|o| {
+                o.direct_apply_target()
+                    .map(|(channel, consent)| TrustedOtaFingerprint {
+                        channel,
+                        consent,
+                        source: o.source.clone(),
+                        checked_at: o.checked_at.clone(),
+                        package_sha256: o.installer.as_ref().and_then(|i| i.sha256.clone()),
+                    })
+            })
+        })
+        .flatten();
+    let (was_armed_for_current, already_dispatched) = ui.local_mut(
+        "trusted-ota-state",
+        TrustedOtaState::default,
+        |state| {
+            if actions_locked {
+                if state.dispatched.is_some() {
+                    state.saw_busy = true;
+                }
+            } else if state.dispatched.is_some()
+                && (state.saw_busy || has_error || state.dispatched.as_ref() != direct_fp.as_ref())
+            {
+                state.dispatched = None;
+                state.saw_busy = false;
+            }
+            let armed_match = direct_fp.is_some() && state.armed == direct_fp;
+            let dispatched_match = direct_fp.is_some() && state.dispatched == direct_fp;
+            (armed_match, dispatched_match)
+        },
+    );
+    let mut mark_dispatched = false;
 
     ui.column()
         .w_fill()
@@ -1357,14 +1687,31 @@ fn show_ota_card(
                             .icon(IconName::Download)
                             .primary()
                             .small()
-                            .disabled(actions_locked || apply_ready.is_none())
+                            .disabled(actions_locked || apply_ready.is_none() || already_dispatched)
                             .clicked()
+                            && !actions_locked
+                            && pending_confirm.is_none()
+                            && cmd.is_none()
                             && let Some((channel, consent)) = apply_ready
                         {
-                            *pending_confirm = Some(PendingConfirm::ota(
-                                channel.clone(),
-                                consent.clone(),
-                            ));
+                            if was_armed_for_current
+                                && !already_dispatched
+                                && let Some(ref current_fp) = direct_fp
+                            {
+                                mark_dispatched = true;
+                                cmd = Some(
+                                    ConfirmAction::OtaApply {
+                                        channel: Some(current_fp.channel.clone()),
+                                        consent: current_fp.consent.clone(),
+                                    }
+                                    .into_command(),
+                                );
+                            } else {
+                                *pending_confirm = Some(PendingConfirm::ota(
+                                    channel.clone(),
+                                    consent.clone(),
+                                ));
+                            }
                         }
                     });
                 });
@@ -1481,6 +1828,30 @@ fn show_ota_card(
                 }
             }
         });
+
+    let dialog_open = pending_confirm.is_some();
+    let triggered_check = cmd.as_ref().is_some_and(|(name, _)| name == "ota.check");
+    ui.local_mut(
+        "trusted-ota-state",
+        TrustedOtaState::default,
+        |state| {
+            if triggered_check {
+                state.armed = None;
+                state.dispatched = None;
+                state.saw_busy = false;
+            } else {
+                if mark_dispatched {
+                    state.dispatched = direct_fp.clone();
+                    state.saw_busy = false;
+                }
+                if dialog_open || actions_locked || has_error {
+                    state.armed = None;
+                } else if !mark_dispatched {
+                    state.armed = direct_fp;
+                }
+            }
+        },
+    );
 
     cmd
 }
@@ -1790,4 +2161,519 @@ fn inline_metric(ui: &mut Ui<'_>, label: &str, value: String) {
         ui.text(label).text_sm().muted();
         ui.text(value).text_sm().font_medium().mono();
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use cpui::accesskit::{Action, ActionData, ActionRequest, NodeId, Role, TreeId};
+    use cpui::{App, Context, Offscreen, Theme, Ui};
+    use serde_json::{Value, json};
+
+    use crate::Page;
+
+    struct ViewsHarness {
+        page: Page,
+        snapshot: Value,
+        commands: Vec<(String, Value)>,
+    }
+
+    impl ViewsHarness {
+        fn new(snapshot: Value) -> Self {
+            Self {
+                page: Page::default(),
+                snapshot,
+                commands: Vec::new(),
+            }
+        }
+
+        fn take_command(&mut self) -> Option<(String, Value)> {
+            self.commands.drain(..).next()
+        }
+    }
+
+    impl App for ViewsHarness {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            if let Some(cmd) = self.page.show(ui, &self.snapshot) {
+                self.commands.push(cmd);
+            }
+        }
+    }
+
+    fn new_ctx() -> Context {
+        Context::new(Theme {
+            motion: 0.0,
+            ..Theme::light()
+        })
+    }
+
+    fn find_node(ctx: &Context, role: Role, label_contains: &str) -> Option<NodeId> {
+        let tree = ctx.accessibility();
+        tree.nodes.iter().find_map(|(id, node)| {
+            if node.role() != role {
+                return None;
+            }
+            let label = node.label().unwrap_or("");
+            let value = node.value().unwrap_or("");
+            (label.contains(label_contains) || value.contains(label_contains)).then_some(*id)
+        })
+    }
+
+    fn all_texts(ctx: &Context) -> Vec<String> {
+        let tree = ctx.accessibility();
+        let mut out = Vec::new();
+        for (_, node) in &tree.nodes {
+            if let Some(label) = node.label()
+                && !label.is_empty()
+            {
+                out.push(label.to_owned());
+            }
+            if let Some(value) = node.value()
+                && !value.is_empty()
+            {
+                out.push(value.to_owned());
+            }
+        }
+        out
+    }
+
+    fn click_node(
+        ctx: &mut Context,
+        target: &mut Offscreen,
+        app: &mut ViewsHarness,
+        id: NodeId,
+    ) -> bool {
+        let accepted = ctx.accessibility_action(ActionRequest {
+            action: Action::Click,
+            target_tree: TreeId::ROOT,
+            target_node: id,
+            data: None,
+        });
+        if accepted {
+            ctx.frame(target, app);
+        }
+        accepted
+    }
+
+    fn set_value(
+        ctx: &mut Context,
+        target: &mut Offscreen,
+        app: &mut ViewsHarness,
+        id: NodeId,
+        text: &str,
+    ) -> bool {
+        let accepted = ctx.accessibility_action(ActionRequest {
+            action: Action::SetValue,
+            target_tree: TreeId::ROOT,
+            target_node: id,
+            data: Some(ActionData::Value(text.into())),
+        });
+        if accepted {
+            ctx.frame(target, app);
+        }
+        accepted
+    }
+
+    #[test]
+    fn builtin_tools_replace_empty_package_wall() {
+        let base_snapshot = json!({
+            "_route": "packages",
+            "packages": [],
+            "tools": [
+                {
+                    "id": "paste-capture",
+                    "title": "粘贴图片",
+                    "description": "将剪贴板图片保存为文件。",
+                    "state": "ready",
+                    "enabled": true,
+                    "module": "paste-image"
+                },
+                {
+                    "id": "paste-preview",
+                    "title": "图片预览",
+                    "description": "预览已保存的图片。",
+                    "state": "disabled",
+                    "enabled": false,
+                    "module": "paste-image"
+                },
+                {
+                    "id": "ime-manager",
+                    "title": "输入法管理",
+                    "description": "按应用自动切换输入法。",
+                    "state": "disabled",
+                    "enabled": false,
+                    "module": "ime-manager"
+                }
+            ],
+            "services": [
+                {
+                    "id": "svc-notify",
+                    "title": "通知同步服务",
+                    "state": "active",
+                    "executionMode": "managed",
+                    "generation": 1,
+                    "pid": 1234,
+                    "lastError": "",
+                    "uptime": 120,
+                    "restartCount": 0,
+                    "toolId": "paste-image"
+                }
+            ]
+        });
+
+        let mut target = Offscreen::new(1020.0, 820.0, 1.0).unwrap();
+        let mut ctx = new_ctx();
+        let mut app = ViewsHarness::new(base_snapshot.clone());
+        ctx.frame(&mut target, &mut app);
+
+        assert!(app.commands.is_empty(), "passive render must emit no commands");
+        let texts = all_texts(&ctx);
+        for forbidden in [
+            "暂无已安装包",
+            "宿主尚未报告任何已安装工具包",
+            "共 0 个",
+            "未安装",
+            "缺失",
+            "修复",
+            "回滚",
+            "卸载",
+        ] {
+            assert!(
+                !texts.iter().any(|t| t.contains(forbidden)),
+                "unexpected misleading text '{forbidden}' in {texts:?}"
+            );
+        }
+        assert!(find_node(&ctx, Role::RadioButton, "已信任").is_none());
+        assert!(find_node(&ctx, Role::RadioButton, "需注意").is_none());
+
+        for expected in [
+            "内置工具",
+            "2 个组件 · 3 项工具",
+            "已启用 1 / 2",
+            "无需单独下载或安装工具包",
+            "随主程序内置",
+            "粘贴图片",
+            "图片预览",
+            "输入法管理",
+            "关联 1 个服务",
+        ] {
+            assert!(
+                texts.iter().any(|t| t.contains(expected)),
+                "missing built-in info '{expected}' in {texts:?}"
+            );
+        }
+
+        let manage_btn = find_node(&ctx, Role::Button, "管理组件").expect("manage modules button");
+        assert!(click_node(&mut ctx, &mut target, &mut app, manage_btn));
+        assert_eq!(
+            app.take_command(),
+            Some(("navigate".to_owned(), json!({ "id": "modules" })))
+        );
+
+        let services_btn = find_node(&ctx, Role::Button, "查看服务").expect("view services button");
+        assert!(click_node(&mut ctx, &mut target, &mut app, services_btn));
+        assert_eq!(
+            app.take_command(),
+            Some(("navigate".to_owned(), json!({ "id": "services" })))
+        );
+
+        let cfg_ime = find_node(&ctx, Role::Button, "配置 输入法管理").expect("configure ime");
+        assert!(click_node(&mut ctx, &mut target, &mut app, cfg_ime));
+        assert_eq!(
+            app.take_command(),
+            Some(("navigate".to_owned(), json!({ "id": "settings" })))
+        );
+        assert_eq!(
+            app.page.settings.selected_module.as_deref(),
+            Some("ime-manager")
+        );
+
+        // Search filters live built-in modules cleanly.
+        let search_input =
+            find_node(&ctx, Role::TextInput, "搜索内置工具").expect("builtin search input");
+        assert!(set_value(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            search_input,
+            "输入法"
+        ));
+        let filtered = all_texts(&ctx);
+        assert!(filtered.iter().any(|t| t.contains("输入法管理")));
+        assert!(!filtered.iter().any(|t| t.contains("图片预览")));
+        assert!(filtered.iter().any(|t| t.contains("显示 1 / 2")));
+
+        // System hub uses live built-in counts instead of "0 个安装包".
+        app.snapshot = base_snapshot;
+        app.snapshot["_route"] = json!("system");
+        ctx.frame(&mut target, &mut app);
+        let hub_texts = all_texts(&ctx);
+        assert!(!hub_texts.iter().any(|t| t.contains("0 个安装包")));
+        assert!(!hub_texts.iter().any(|t| t.contains("已安装包")));
+        assert!(hub_texts.iter().any(|t| t.contains("内置工具")));
+        assert!(hub_texts.iter().any(|t| t.contains("内置 3 项工具")));
+        let hub_pkg_btn =
+            find_node(&ctx, Role::Button, "更新与内置工具").expect("hub builtin tools button");
+        assert!(click_node(&mut ctx, &mut target, &mut app, hub_pkg_btn));
+        assert_eq!(
+            app.take_command(),
+            Some(("navigate".to_owned(), json!({ "id": "packages" })))
+        );
+
+        // Empty modules route keeps empty heading without dead-end wording.
+        app.snapshot = json!({ "_route": "modules", "tools": [] });
+        ctx.frame(&mut target, &mut app);
+        let empty_mod_texts = all_texts(&ctx);
+        assert!(empty_mod_texts.iter().any(|t| t.contains("暂无已注册组件")));
+        assert!(empty_mod_texts.iter().any(|t| t.contains("无需单独安装")));
+        assert!(!empty_mod_texts.iter().any(|t| t.contains("宿主尚未报告")));
+        let mod_services =
+            find_node(&ctx, Role::Button, "查看服务").expect("empty modules services button");
+        assert!(click_node(&mut ctx, &mut target, &mut app, mod_services));
+        assert_eq!(
+            app.take_command(),
+            Some(("navigate".to_owned(), json!({ "id": "services" })))
+        );
+
+        // Empty packages + empty modules keeps existing contract text with guided navigation.
+        app.snapshot = json!({ "_route": "packages", "packages": [], "tools": [] });
+        ctx.frame(&mut target, &mut app);
+        let empty_pkg_texts = all_texts(&ctx);
+        assert!(empty_pkg_texts.iter().any(|t| t.contains("暂无已安装包")));
+        assert!(
+            empty_pkg_texts
+                .iter()
+                .any(|t| t.contains("无需单独下载或安装工具包"))
+        );
+        assert!(!empty_pkg_texts.iter().any(|t| t.contains("共 0 个")));
+        assert!(!empty_pkg_texts.iter().any(|t| t.contains("宿主尚未报告")));
+        let go_modules =
+            find_node(&ctx, Role::Button, "前往组件").expect("empty packages modules button");
+        assert!(click_node(&mut ctx, &mut target, &mut app, go_modules));
+        assert_eq!(
+            app.take_command(),
+            Some(("navigate".to_owned(), json!({ "id": "modules" })))
+        );
+    }
+
+    fn enrolled_ota_snapshot() -> Value {
+        json!({
+            "_route": "packages",
+            "maintenanceEnrolled": true,
+            "packages": [],
+            "tools": [],
+            "ota": {
+                "checkedAtUtc": "2026-12-26T04:55:00Z",
+                "channel": "stable",
+                "platform": "win-x64",
+                "mode": "installed",
+                "installed": true,
+                "currentVersion": "1.0.0",
+                "latestVersion": "1.2.0",
+                "available": true,
+                "signed": true,
+                "source": "https://github.com/dqtz5vpvj9-create/MyPowerTools",
+                "package": {
+                    "kind": "full",
+                    "asset": "MyPowerTools-win-x64.zip",
+                    "sha256": "abc123",
+                    "size": 2048
+                },
+                "closure": {
+                    "targets": [{ "id": "shell", "displayName": "MyPowerTools" }]
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn enrolled_user_click_applies_signed_update_once() {
+        let mut target = Offscreen::new(1020.0, 820.0, 1.0).unwrap();
+        let mut ctx = new_ctx();
+        let mut app = ViewsHarness::new(enrolled_ota_snapshot());
+
+        // Passive render must never emit ota.apply automatically or open a dialog.
+        ctx.frame(&mut target, &mut app);
+        assert!(app.commands.is_empty(), "passive render must emit no commands");
+        assert!(app.page.pending_confirm.is_none());
+        assert!(find_node(&ctx, Role::Button, "关闭并升级").is_none());
+
+        // A single intentional click emits ota.apply immediately with exact validated consent.
+        let apply_btn = find_node(&ctx, Role::Button, "应用更新").expect("apply button");
+        assert!(click_node(&mut ctx, &mut target, &mut app, apply_btn));
+        assert_eq!(
+            app.commands,
+            vec![(
+                "ota.apply".to_owned(),
+                json!({
+                    "confirmed": true,
+                    "channel": "stable",
+                    "consent": {
+                        "currentVersion": "1.0.0",
+                        "latestVersion": "1.2.0",
+                        "installerName": "MyPowerTools-win-x64.zip",
+                        "closure": {
+                            "targets": [{ "id": "shell", "displayName": "MyPowerTools" }]
+                        }
+                    }
+                })
+            )]
+        );
+        assert!(app.page.pending_confirm.is_none());
+        assert!(find_node(&ctx, Role::Button, "关闭并升级").is_none());
+
+        // Subsequent renders and repeated clicks before host enters busy emit no second command.
+        app.commands.clear();
+        ctx.frame(&mut target, &mut app);
+        assert!(app.commands.is_empty());
+        let apply_btn_again = find_node(&ctx, Role::Button, "应用更新").expect("apply button");
+        let _ = click_node(&mut ctx, &mut target, &mut app, apply_btn_again);
+        assert!(app.commands.is_empty());
+        assert!(app.page.pending_confirm.is_none());
+    }
+
+    #[test]
+    fn untrusted_or_changed_ota_never_bypasses_confirmation() {
+        // Un-enrolled, nested marker, custom/dev installs, missing channel, and installer mismatch
+        // must keep using the second confirmation dialog.
+        let mut nested_marker = enrolled_ota_snapshot();
+        nested_marker.as_object_mut().unwrap().remove("maintenanceEnrolled");
+        nested_marker["ota"]["maintenanceEnrolled"] = json!(true);
+
+        let mut string_marker = enrolled_ota_snapshot();
+        string_marker["maintenanceEnrolled"] = json!("true");
+
+        let mut un_enrolled = enrolled_ota_snapshot();
+        un_enrolled["maintenanceEnrolled"] = json!(false);
+
+        let mut missing_marker = enrolled_ota_snapshot();
+        missing_marker.as_object_mut().unwrap().remove("maintenanceEnrolled");
+
+        let mut dev_overlay = enrolled_ota_snapshot();
+        dev_overlay["ota"]["mode"] = json!("dev-overlay");
+
+        let mut custom_mode = enrolled_ota_snapshot();
+        custom_mode["ota"]["mode"] = json!("custom");
+
+        let mut missing_mode = enrolled_ota_snapshot();
+        missing_mode["ota"].as_object_mut().unwrap().remove("mode");
+
+        let mut not_installed = enrolled_ota_snapshot();
+        not_installed["ota"]["installed"] = json!(false);
+
+        let mut unmanaged = enrolled_ota_snapshot();
+        unmanaged["ota"]["isVelopackManagedInstall"] = json!(false);
+
+        let mut missing_channel = enrolled_ota_snapshot();
+        missing_channel["ota"].as_object_mut().unwrap().remove("channel");
+
+        let mut mismatched_installer_channel = enrolled_ota_snapshot();
+        mismatched_installer_channel["ota"]["installer"] = json!({
+            "kind": "velopack",
+            "channel": "nightly"
+        });
+
+        for (case, snap) in [
+            ("missing_marker", missing_marker),
+            ("un_enrolled", un_enrolled.clone()),
+            ("nested_marker", nested_marker),
+            ("string_marker", string_marker),
+            ("dev_overlay", dev_overlay),
+            ("custom_mode", custom_mode),
+            ("missing_mode", missing_mode),
+            ("not_installed", not_installed),
+            ("unmanaged", unmanaged),
+            ("missing_channel", missing_channel),
+            ("mismatched_installer_channel", mismatched_installer_channel),
+        ] {
+            let mut target = Offscreen::new(1020.0, 820.0, 1.0).unwrap();
+            let mut ctx = new_ctx();
+            let mut app = ViewsHarness::new(snap);
+            ctx.frame(&mut target, &mut app);
+            assert!(app.commands.is_empty(), "{case}: passive render emitted command");
+            let apply_btn = find_node(&ctx, Role::Button, "应用更新").expect("apply button");
+            assert!(click_node(&mut ctx, &mut target, &mut app, apply_btn));
+            assert!(app.commands.is_empty(), "{case}: bypassed confirmation");
+            assert!(app.page.pending_confirm.is_some(), "{case}: missing confirm dialog");
+            assert!(
+                find_node(&ctx, Role::Button, "关闭并升级").is_some(),
+                "{case}: confirm button missing"
+            );
+        }
+
+        // Verify the un-enrolled consent path still emits ota.apply after explicit confirmation.
+        let mut target = Offscreen::new(1020.0, 820.0, 1.0).unwrap();
+        let mut ctx = new_ctx();
+        let mut app = ViewsHarness::new(un_enrolled);
+        ctx.frame(&mut target, &mut app);
+        let apply_btn = find_node(&ctx, Role::Button, "应用更新").expect("apply button");
+        assert!(click_node(&mut ctx, &mut target, &mut app, apply_btn));
+        let confirm_btn = find_node(&ctx, Role::Button, "关闭并升级").expect("confirm button");
+        assert!(click_node(&mut ctx, &mut target, &mut app, confirm_btn));
+        assert_eq!(app.commands.len(), 1);
+        assert_eq!(app.commands[0].0, "ota.apply");
+
+        // Unsigned, downgrade, same-version, and local channel stay blocked completely.
+        let mut unsigned = enrolled_ota_snapshot();
+        unsigned["ota"]["signed"] = json!(false);
+        let mut downgrade = enrolled_ota_snapshot();
+        downgrade["ota"]["currentVersion"] = json!("1.3.0");
+        let mut same_version = enrolled_ota_snapshot();
+        same_version["ota"]["latestVersion"] = json!("1.0.0");
+        let mut local_channel = enrolled_ota_snapshot();
+        local_channel["ota"]["channel"] = json!("local");
+        for (case, snap) in [
+            ("unsigned", unsigned),
+            ("downgrade", downgrade),
+            ("same_version", same_version),
+            ("local_channel", local_channel),
+        ] {
+            let mut target = Offscreen::new(1020.0, 820.0, 1.0).unwrap();
+            let mut ctx = new_ctx();
+            let mut app = ViewsHarness::new(snap);
+            ctx.frame(&mut target, &mut app);
+            let apply_btn = find_node(&ctx, Role::Button, "应用更新").expect("apply button");
+            let _ = click_node(&mut ctx, &mut target, &mut app, apply_btn);
+            assert!(app.commands.is_empty(), "{case}: must not emit ota.apply");
+            assert!(app.page.pending_confirm.is_none(), "{case}: must not open confirm dialog");
+        }
+
+        // Changed channel, changed version, newly appeared closure target, or newly flipped
+        // enrollment marker between render and click must fall back to confirmation.
+        let mutations: [(&str, Box<dyn Fn(&mut Value)>); 4] = [
+            ("changed_channel", Box::new(|v| v["ota"]["channel"] = json!("nightly"))),
+            ("new_version", Box::new(|v| v["ota"]["latestVersion"] = json!("1.3.0"))),
+            (
+                "new_closure_target",
+                Box::new(|v| {
+                    v["ota"]["closure"]["targets"] = json!([
+                        { "id": "shell", "displayName": "MyPowerTools" },
+                        { "id": "runner", "displayName": "MyPowerTools Runner" }
+                    ]);
+                }),
+            ),
+            (
+                "newly_enrolled",
+                Box::new(|v| v["maintenanceEnrolled"] = json!(true)),
+            ),
+        ];
+        for (case, mutate) in mutations {
+            let mut initial = enrolled_ota_snapshot();
+            if case == "newly_enrolled" {
+                initial["maintenanceEnrolled"] = json!(false);
+            }
+            let mut target = Offscreen::new(1020.0, 820.0, 1.0).unwrap();
+            let mut ctx = new_ctx();
+            let mut app = ViewsHarness::new(initial);
+            ctx.frame(&mut target, &mut app);
+            let apply_btn = find_node(&ctx, Role::Button, "应用更新").expect("apply button");
+            mutate(&mut app.snapshot);
+            assert!(click_node(&mut ctx, &mut target, &mut app, apply_btn));
+            assert!(app.commands.is_empty(), "{case}: bypassed confirmation on click change");
+            assert!(app.page.pending_confirm.is_some(), "{case}: missing confirm dialog");
+            assert!(
+                find_node(&ctx, Role::Button, "关闭并升级").is_some(),
+                "{case}: confirm button missing"
+            );
+        }
+    }
 }

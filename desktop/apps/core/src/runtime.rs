@@ -80,6 +80,14 @@ impl Core{
         let mac_keys=self.native.then(||tokio::spawn(crate::mac_hotkeys::sync(self.clone())));
         let token=self.shutdown.clone();
         self.attach_gateway().await?;
+        #[cfg(windows)]
+        let transfer_companion = self.native.then(||tokio::spawn(crate::transfer_companion::supervise(
+            self.root.as_ref().clone(), addresses.host.clone(), token.clone(),
+        )));
+        #[cfg(windows)]
+        let remap_companion = self.native.then(||tokio::spawn(crate::remap_companion::supervise(
+            self.root.as_ref().clone(),token.clone(),
+        )));
         let h=Server::builder().max_concurrent_streams(128).add_service(host)
             .serve_with_incoming_shutdown(hosts,token.clone().cancelled_owned());
         let s=Server::builder().max_concurrent_streams(128).add_service(service)
@@ -120,6 +128,10 @@ impl Core{
             _=token.cancelled()=>tokio::time::timeout(Duration::from_secs(2),&mut servers).await.unwrap_or(Ok(()))
         };
         token.cancel();
+        #[cfg(windows)]
+        if let Some(task) = transfer_companion { let _ = task.await; }
+        #[cfg(windows)]
+        if let Some(task) = remap_companion { let _ = task.await; }
         #[cfg(target_os="macos")]
         if let Some(task)=mac_keys{let _=task.await;}
         background.abort();

@@ -17,13 +17,13 @@ use mpt_updater::error::UpdaterError;
 use mpt_updater::feed::{FILE_MANIFEST_KIND, FileManifest, FileManifestEntry};
 use mpt_updater::hash::sha256_file;
 use mpt_updater::layout::{
-    ACTIVE_VERSION_POINTER_FILE, DistributionMode, PRODUCT_NAME,
-    WINDOWS_OPTIONAL_RUST_EXECUTABLES, WINDOWS_RUST_EXECUTABLES, WINDOWS_X64,
+    ACTIVE_VERSION_POINTER_FILE, DistributionMode, PRODUCT_NAME, WINDOWS_OPTIONAL_RUST_EXECUTABLES,
+    WINDOWS_RUST_EXECUTABLES, WINDOWS_X64,
 };
 use mpt_updater::transaction::{
     DEV_OVERLAY_MARKER, DeltaBackupRecord, ExistingInstall, ROLLBACK_FAILED_MARKER,
-    TransactionJournal, UpdateLock, apply_delta_update, apply_full_install,
-    clear_stale_ota_state, detect_existing_install, recover_pending_transactions,
+    TransactionJournal, UpdateLock, apply_delta_update, apply_full_install, clear_stale_ota_state,
+    detect_existing_install, recover_pending_transactions,
 };
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
@@ -84,7 +84,10 @@ fn build_signed_release_feed(
 }
 
 fn make_win_config(root: &Path) -> EngineConfig {
-    let mut cfg = EngineConfig::new(root.join("MyPowerTools"), root.join("Data").join("MyPowerTools"));
+    let mut cfg = EngineConfig::new(
+        root.join("MyPowerTools"),
+        root.join("Data").join("MyPowerTools"),
+    );
     cfg.runtime_identifier = WINDOWS_X64.to_owned();
     cfg.distribution_mode = DistributionMode::Full;
     cfg.protected_roots = vec![root.to_path_buf()];
@@ -185,7 +188,11 @@ fn detects_and_migrates_legacy_dotnet_install_with_backup_and_data_retention() {
     let runtime_dir = cfg.install_root.join("Runtime").join("dotnet");
     fs::create_dir_all(&shell_dir).expect("mkdir shell");
     fs::create_dir_all(&runtime_dir).expect("mkdir dotnet");
-    fs::write(shell_dir.join("MyPowerTools.Shell.Avalonia.exe"), "old-shell").expect("write");
+    fs::write(
+        shell_dir.join("MyPowerTools.Shell.Avalonia.exe"),
+        "old-shell",
+    )
+    .expect("write");
     fs::write(
         cfg.install_root.join("install.manifest.json"),
         r#"{"version":"0.8.0"}"#,
@@ -226,8 +233,18 @@ fn detects_and_migrates_legacy_dotnet_install_with_backup_and_data_retention() {
 
     assert!(report.legacy_migrated);
     assert!(report.data_retained);
-    let backup = Path::new(report.legacy_backup_dir.as_deref().expect("legacy backup preserved"));
-    assert!(backup.join("Shell").join("MyPowerTools.Shell.Avalonia.exe").is_file());
+    let backup = Path::new(
+        report
+            .legacy_backup_dir
+            .as_deref()
+            .expect("legacy backup preserved"),
+    );
+    assert!(
+        backup
+            .join("Shell")
+            .join("MyPowerTools.Shell.Avalonia.exe")
+            .is_file()
+    );
     assert!(cfg.install_root.join("mpt-updater.exe").is_file());
     assert!(!cfg.install_root.join("Runtime").exists());
     assert_eq!(
@@ -299,7 +316,8 @@ fn recovers_interrupted_transaction_and_preserves_failed_rollback_marker() {
     fs::create_dir_all(&failed_tx).expect("mkdir failed");
     fs::write(failed_tx.join(ROLLBACK_FAILED_MARKER), "keep me").expect("write marker");
 
-    let recovery = recover_pending_transactions(&cfg.state_root, &cfg.install_root).expect("recover");
+    let recovery =
+        recover_pending_transactions(&cfg.state_root, &cfg.install_root).expect("recover");
     assert_eq!(recovery.restored_transactions, vec!["tx1".to_owned()]);
     assert_eq!(recovery.preserved_failed_rollbacks.len(), 1);
     assert!(cfg.install_root.join("MyPowerTools.exe").is_file());
@@ -321,7 +339,11 @@ fn delta_apply_detects_drift_blocks_protected_delete_and_recovers_with_full_pack
     let v1_dir = temp.path().join("v1");
     write_rust_payload(&v1_dir, "1.0.0");
     fs::write(v1_dir.join("obsolete.txt"), "remove-me").expect("write");
-    fs::write(v1_dir.join("install.manifest.json"), r#"{"version":"1.0.0"}"#).expect("write");
+    fs::write(
+        v1_dir.join("install.manifest.json"),
+        r#"{"version":"1.0.0"}"#,
+    )
+    .expect("write");
     write_rust_payload(&cfg.install_root, "1.0.0");
     fs::write(cfg.install_root.join("obsolete.txt"), "remove-me").expect("write");
     fs::write(
@@ -374,7 +396,10 @@ fn delta_apply_detects_drift_blocks_protected_delete_and_recovers_with_full_pack
         &["install.manifest.json"],
         |root| build_health_report(root, "2.0.0", WINDOWS_RUST_EXECUTABLES, None),
     );
-    assert!(matches!(drift_err, Err(UpdaterError::IntegrityMismatch { .. })));
+    assert!(matches!(
+        drift_err,
+        Err(UpdaterError::IntegrityMismatch { .. })
+    ));
 
     // Engine apply sees delta failure (due to drift) and falls back to full recovery automatically!
     let delta_size = fs::metadata(&delta_zip).unwrap().len();
@@ -433,10 +458,10 @@ fn patch_zip_cd_entry_attrs(
                     == bytes.len()
         })
         .expect("eocd found");
-    let cd_offset = u32::from_le_bytes(bytes[eocd_pos + 16..eocd_pos + 20].try_into().unwrap())
-        as usize;
-    let total = u16::from_le_bytes(bytes[eocd_pos + 10..eocd_pos + 12].try_into().unwrap())
-        as usize;
+    let cd_offset =
+        u32::from_le_bytes(bytes[eocd_pos + 16..eocd_pos + 20].try_into().unwrap()) as usize;
+    let total =
+        u16::from_le_bytes(bytes[eocd_pos + 10..eocd_pos + 12].try_into().unwrap()) as usize;
     assert!(target_index < total, "target entry index out of range");
 
     let mut pos = cd_offset;
@@ -448,8 +473,7 @@ fn patch_zip_cd_entry_attrs(
             break;
         }
         let name_len = u16::from_le_bytes(bytes[pos + 28..pos + 30].try_into().unwrap()) as usize;
-        let extra_len =
-            u16::from_le_bytes(bytes[pos + 30..pos + 32].try_into().unwrap()) as usize;
+        let extra_len = u16::from_le_bytes(bytes[pos + 30..pos + 32].try_into().unwrap()) as usize;
         let comment_len =
             u16::from_le_bytes(bytes[pos + 32..pos + 34].try_into().unwrap()) as usize;
         pos += 46 + name_len + extra_len + comment_len;
@@ -677,8 +701,12 @@ fn recovers_interrupted_delta_and_verifying_full_transactions_and_ignores_foreig
     )
     .unwrap();
 
-    let recovery = recover_pending_transactions(&cfg.state_root, &cfg.install_root).expect("recover");
-    assert_eq!(recovery.restored_transactions, vec!["delta-crash-1".to_owned()]);
+    let recovery =
+        recover_pending_transactions(&cfg.state_root, &cfg.install_root).expect("recover");
+    assert_eq!(
+        recovery.restored_transactions,
+        vec!["delta-crash-1".to_owned()]
+    );
     assert_eq!(
         fs::read_to_string(cfg.install_root.join("notes.txt")).unwrap(),
         "release 1.0.0"
@@ -689,7 +717,11 @@ fn recovers_interrupted_delta_and_verifying_full_transactions_and_ignores_foreig
     // Simulate a crash during `verifying` when both `install_root` and `backup` exist.
     let verify_backup = temp.path().join("MyPowerTools.__backup__.verify-1");
     write_rust_payload(&verify_backup, "1.0.0");
-    fs::write(cfg.install_root.join("MyPowerTools.exe"), "unverified-2.0.0").unwrap();
+    fs::write(
+        cfg.install_root.join("MyPowerTools.exe"),
+        "unverified-2.0.0",
+    )
+    .unwrap();
     let verify_tx = cfg.state_root.join("transactions").join("verify-1");
     fs::create_dir_all(&verify_tx).unwrap();
     let verify_journal = TransactionJournal {
@@ -716,7 +748,8 @@ fn recovers_interrupted_delta_and_verifying_full_transactions_and_ignores_foreig
     clear_stale_ota_state(&cfg.state_root, &["1.0.0"], u64::MAX, 0).expect("sweep");
     assert!(verify_tx.join("journal.json").is_file());
 
-    let recovery2 = recover_pending_transactions(&cfg.state_root, &cfg.install_root).expect("recover2");
+    let recovery2 =
+        recover_pending_transactions(&cfg.state_root, &cfg.install_root).expect("recover2");
     assert_eq!(recovery2.restored_transactions, vec!["verify-1".to_owned()]);
     assert_eq!(
         fs::read_to_string(cfg.install_root.join("MyPowerTools.exe")).unwrap(),
@@ -731,8 +764,11 @@ fn detects_version_pinned_rust_dev_layout_and_optional_capture_health() {
     let cfg = make_win_config(temp.path());
     let pinned_dir = cfg.install_root.join("app-1.2.3");
     write_rust_payload(&pinned_dir, "1.2.3");
-    fs::write(pinned_dir.join(DEV_OVERLAY_MARKER), r#"{"version":"1.2.3","mode":"rust-dev"}"#)
-        .unwrap();
+    fs::write(
+        pinned_dir.join(DEV_OVERLAY_MARKER),
+        r#"{"version":"1.2.3","mode":"rust-dev"}"#,
+    )
+    .unwrap();
     fs::write(
         cfg.install_root.join(ACTIVE_VERSION_POINTER_FILE),
         r#"{"appSubdir":"app-1.2.3","version":"1.2.3"}"#,
@@ -749,13 +785,19 @@ fn detects_version_pinned_rust_dev_layout_and_optional_capture_health() {
         }
     );
 
-    // Health check passes when optional `mpt-capture.exe` is neither staged nor in manifest.
-    let no_capture = build_health_report(&pinned_dir, "1.2.3", WINDOWS_RUST_EXECUTABLES, None)
-        .expect("health ok");
-    assert!(no_capture.ok);
+    assert!(WINDOWS_OPTIONAL_RUST_EXECUTABLES.is_empty());
+    assert!(WINDOWS_RUST_EXECUTABLES.contains(&"mpt-capture.exe"));
+    assert!(WINDOWS_RUST_EXECUTABLES.contains(&"mpt-maintenance.exe"));
 
-    // Health check enforces `mpt-capture.exe` only when listed in the release manifest.
-    let capture_name = WINDOWS_OPTIONAL_RUST_EXECUTABLES[0];
+    // Health check passes when all ten mandatory Windows executables are present.
+    let complete = build_health_report(&pinned_dir, "1.2.3", WINDOWS_RUST_EXECUTABLES, None)
+        .expect("health ok");
+    assert!(complete.ok);
+    assert_eq!(complete.failed_count, 0);
+    assert_eq!(complete.checks.len(), WINDOWS_RUST_EXECUTABLES.len());
+
+    // Manifest verification catches a corrupt/mismatched `mpt-capture.exe`.
+    let capture_name = "mpt-capture.exe";
     let capture_bytes = b"native-capture-1.2.3";
     let manifest_with_capture = FileManifest {
         schema_version: 1,
@@ -771,19 +813,50 @@ fn detects_version_pinned_rust_dev_layout_and_optional_capture_health() {
             sha256: mpt_updater::hash::sha256_bytes(capture_bytes),
         }],
     };
-    let missing_capture = build_health_report(
+    let mismatched_capture = build_health_report(
         &pinned_dir,
         "1.2.3",
         WINDOWS_RUST_EXECUTABLES,
         Some(&manifest_with_capture),
     )
-    .expect("health missing");
-    assert!(!missing_capture.ok);
+    .expect("health mismatch");
+    assert!(!mismatched_capture.ok);
+    assert_eq!(mismatched_capture.failed_count, 1);
     assert!(
-        missing_capture
+        mismatched_capture
             .checks
             .iter()
-            .any(|c| c.path == capture_name && !c.ok)
+            .any(|c| c.path == capture_name && !c.ok && c.detail == "hash-mismatch")
+    );
+
+    // Removing `mpt-capture.exe` fails health checks both with and without a manifest.
+    fs::remove_file(pinned_dir.join(capture_name)).unwrap();
+    let missing_with_manifest = build_health_report(
+        &pinned_dir,
+        "1.2.3",
+        WINDOWS_RUST_EXECUTABLES,
+        Some(&manifest_with_capture),
+    )
+    .expect("health missing with manifest");
+    assert!(!missing_with_manifest.ok);
+    assert_eq!(missing_with_manifest.failed_count, 1);
+    assert!(
+        missing_with_manifest
+            .checks
+            .iter()
+            .any(|c| c.path == capture_name && !c.ok && c.detail == "missing")
+    );
+
+    let missing_without_manifest =
+        build_health_report(&pinned_dir, "1.2.3", WINDOWS_RUST_EXECUTABLES, None)
+            .expect("health missing without manifest");
+    assert!(!missing_without_manifest.ok);
+    assert_eq!(missing_without_manifest.failed_count, 1);
+    assert!(
+        missing_without_manifest
+            .checks
+            .iter()
+            .any(|c| c.path == capture_name && !c.ok && c.detail == "missing")
     );
 
     fs::write(pinned_dir.join(capture_name), capture_bytes).unwrap();
@@ -795,6 +868,158 @@ fn detects_version_pinned_rust_dev_layout_and_optional_capture_health() {
     )
     .expect("health ok");
     assert!(valid_capture.ok);
+    assert_eq!(valid_capture.failed_count, 0);
+    assert!(
+        valid_capture
+            .checks
+            .iter()
+            .any(|c| c.path == capture_name && c.ok && c.detail == "hash-ok")
+    );
+}
+
+#[test]
+fn pinned_layout_requires_capture_and_maintenance() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    assert!(WINDOWS_OPTIONAL_RUST_EXECUTABLES.is_empty());
+
+    let primary_exe = "MyPowerTools.exe";
+    let primary_bytes = b"MyPowerTools.exe:1.2.3";
+    let manifest_without_target = FileManifest {
+        schema_version: 1,
+        kind: FILE_MANIFEST_KIND.to_owned(),
+        product: PRODUCT_NAME.to_owned(),
+        version: "1.2.3".to_owned(),
+        generated_at_utc: "2026-01-01T00:00:00Z".to_owned(),
+        file_count: 1,
+        total_bytes: primary_bytes.len() as u64,
+        files: vec![FileManifestEntry {
+            path: primary_exe.to_owned(),
+            length: primary_bytes.len() as u64,
+            sha256: mpt_updater::hash::sha256_bytes(primary_bytes),
+        }],
+    };
+
+    for required in ["mpt-capture.exe", "mpt-maintenance.exe"] {
+        assert!(WINDOWS_RUST_EXECUTABLES.contains(&required));
+
+        let case_root = temp.path().join(required.trim_end_matches(".exe"));
+        let cfg = make_win_config(&case_root);
+        let pinned_dir = cfg.install_root.join("app-1.2.3");
+        write_rust_payload(&pinned_dir, "1.2.3");
+        fs::write(
+            pinned_dir.join(DEV_OVERLAY_MARKER),
+            r#"{"version":"1.2.3","mode":"rust-dev"}"#,
+        )
+        .unwrap();
+        fs::write(
+            cfg.install_root.join(ACTIVE_VERSION_POINTER_FILE),
+            r#"{"appSubdir":"app-1.2.3","version":"1.2.3"}"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            detect_existing_install(&cfg.install_root, &cfg.state_root, WINDOWS_RUST_EXECUTABLES),
+            ExistingInstall::Rust {
+                version: Some("1.2.3".to_owned()),
+                missing_executables: vec![],
+            }
+        );
+        let healthy = build_health_report(&pinned_dir, "1.2.3", WINDOWS_RUST_EXECUTABLES, None)
+            .expect("baseline health ok");
+        assert!(healthy.ok);
+        assert_eq!(healthy.failed_count, 0);
+        assert_eq!(healthy.checks.len(), WINDOWS_RUST_EXECUTABLES.len());
+
+        // Removing either mandatory executable fails detection and health even without a manifest.
+        fs::remove_file(pinned_dir.join(required)).unwrap();
+        assert_eq!(
+            detect_existing_install(&cfg.install_root, &cfg.state_root, WINDOWS_RUST_EXECUTABLES),
+            ExistingInstall::Rust {
+                version: Some("1.2.3".to_owned()),
+                missing_executables: vec![required.to_owned()],
+            }
+        );
+
+        let no_manifest = build_health_report(&pinned_dir, "1.2.3", WINDOWS_RUST_EXECUTABLES, None)
+            .expect("health missing without manifest");
+        assert!(!no_manifest.ok);
+        assert_eq!(no_manifest.failed_count, 1);
+        assert!(
+            no_manifest
+                .checks
+                .iter()
+                .any(|c| c.path == required && !c.ok && c.detail == "missing")
+        );
+
+        let partial_manifest = build_health_report(
+            &pinned_dir,
+            "1.2.3",
+            WINDOWS_RUST_EXECUTABLES,
+            Some(&manifest_without_target),
+        )
+        .expect("health missing with unrelated manifest");
+        assert!(!partial_manifest.ok);
+        assert_eq!(partial_manifest.failed_count, 1);
+        assert!(
+            partial_manifest
+                .checks
+                .iter()
+                .any(|c| c.path == primary_exe && c.ok && c.detail == "hash-ok")
+        );
+        assert!(
+            partial_manifest
+                .checks
+                .iter()
+                .any(|c| c.path == required && !c.ok && c.detail == "missing")
+        );
+
+        fs::write(pinned_dir.join(required), format!("{required}:1.2.3")).unwrap();
+        let restored = build_health_report(&pinned_dir, "1.2.3", WINDOWS_RUST_EXECUTABLES, None)
+            .expect("restored health ok");
+        assert!(restored.ok);
+        assert_eq!(restored.failed_count, 0);
+    }
+
+    // Removing both mandatory executables together reports both as missing without a manifest.
+    let both_root = temp.path().join("missing-both");
+    let cfg = make_win_config(&both_root);
+    let pinned_dir = cfg.install_root.join("app-1.2.3");
+    write_rust_payload(&pinned_dir, "1.2.3");
+    fs::write(
+        pinned_dir.join(DEV_OVERLAY_MARKER),
+        r#"{"version":"1.2.3","mode":"rust-dev"}"#,
+    )
+    .unwrap();
+    fs::write(
+        cfg.install_root.join(ACTIVE_VERSION_POINTER_FILE),
+        r#"{"appSubdir":"app-1.2.3","version":"1.2.3"}"#,
+    )
+    .unwrap();
+    fs::remove_file(pinned_dir.join("mpt-capture.exe")).unwrap();
+    fs::remove_file(pinned_dir.join("mpt-maintenance.exe")).unwrap();
+
+    assert_eq!(
+        detect_existing_install(&cfg.install_root, &cfg.state_root, WINDOWS_RUST_EXECUTABLES),
+        ExistingInstall::Rust {
+            version: Some("1.2.3".to_owned()),
+            missing_executables: vec![
+                "mpt-maintenance.exe".to_owned(),
+                "mpt-capture.exe".to_owned(),
+            ],
+        }
+    );
+    let missing_both = build_health_report(&pinned_dir, "1.2.3", WINDOWS_RUST_EXECUTABLES, None)
+        .expect("health missing both");
+    assert!(!missing_both.ok);
+    assert_eq!(missing_both.failed_count, 2);
+    for required in ["mpt-maintenance.exe", "mpt-capture.exe"] {
+        assert!(
+            missing_both
+                .checks
+                .iter()
+                .any(|c| c.path == required && !c.ok && c.detail == "missing")
+        );
+    }
 }
 
 #[test]
@@ -824,5 +1049,8 @@ fn update_lock_blocks_concurrent_acquisition_and_uninstall_retains_data() {
         .expect("uninstall");
     assert!(!cfg.install_root.exists());
     assert!(report.data_retained);
-    assert_eq!(fs::read_to_string(cfg.data_root.join("keep.txt")).unwrap(), "safe");
+    assert_eq!(
+        fs::read_to_string(cfg.data_root.join("keep.txt")).unwrap(),
+        "safe"
+    );
 }

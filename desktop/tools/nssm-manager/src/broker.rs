@@ -66,6 +66,82 @@ pub fn requires_elevation(operation: &str) -> bool {
     PRIVILEGED_OPERATIONS.contains(&operation)
 }
 
+/// Process-launch policy for daily NSSM operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrokerLaunchMode {
+    /// Launch validated native `mpt-broker.exe` using the caller's existing token
+    /// with no console window and no elevation fallback.
+    SameTokenNoConsole,
+}
+
+/// Resolves the process-launch policy for an approved NSSM operation.
+/// Daily NSSM operations always run under the caller's existing token.
+pub fn launch_mode_for_operation(
+    operation: &str,
+    _caller_is_elevated: bool,
+) -> Result<BrokerLaunchMode> {
+    if !requires_elevation(operation) {
+        bail!("该操作不在允许的 NSSM 操作列表中。");
+    }
+    Ok(BrokerLaunchMode::SameTokenNoConsole)
+}
+
+/// Returns `true` when the connected secret-pipe client PID matches the spawned
+/// native `mpt-broker.exe` PID (both must be non-zero).
+pub fn is_matching_pipe_client_pid(expected_pid: u32, connected_pid: u32) -> bool {
+    expected_pid != 0 && connected_pid == expected_pid
+}
+
+/// Validates that a live launch target is an absolute, non-device, non-reparse
+/// native `mpt-broker.exe` file (rejecting shells and legacy .NET brokers).
+pub fn validate_native_broker_path(broker_path: &Path) -> Result<()> {
+    let path_str = broker_path.to_string_lossy();
+    if !broker_path.is_absolute()
+        || path_str.contains('\0')
+        || path_str.chars().any(char::is_control)
+        || is_device_or_ads_path(&path_str)
+    {
+        bail!("服务执行组件路径无效。");
+    }
+    if !is_rust_broker_path(broker_path) {
+        bail!("仅允许启动原生服务执行组件 mpt-broker.exe。");
+    }
+    if !broker_path.is_file() {
+        bail!("未找到原生服务执行组件 mpt-broker.exe。");
+    }
+    ensure_no_reparse_point(broker_path)?;
+    Ok(())
+}
+
+/// Validates native `mpt-broker.exe` path invariants and its expected SHA-256 digest.
+pub fn validate_native_broker_image(broker_path: &Path, expected_sha256: &str) -> Result<()> {
+    validate_native_broker_path(broker_path)?;
+    verify_broker_file_hash(broker_path, expected_sha256)?;
+    Ok(())
+}
+
+fn is_device_or_ads_path(path_str: &str) -> bool {
+    let normalized = path_str.replace('/', "\\");
+    if normalized.starts_with(r"\\?\") || normalized.starts_with(r"\\.\") {
+        return true;
+    }
+    let bytes = normalized.as_bytes();
+    let check_from = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        2
+    } else {
+        0
+    };
+    normalized[check_from..].contains(':')
+}
+
+fn format_remote_error_message(message: &str, native_error_code: Option<i32>) -> String {
+    match native_error_code {
+        Some(5) => "当前账户权限不足，系统拒绝了此服务操作。".to_string(),
+        Some(740) => "当前操作需要更高权限，已按策略拒绝自动提权。".to_string(),
+        _ => message.to_string(),
+    }
+}
+
 /// Exact case-sensitive per-operation argument allowlist matching `NssmBrokerSecurity.Tests.cs`.
 pub fn allowed_arguments(operation: &str) -> Option<&'static [&'static str]> {
     match operation {
@@ -681,11 +757,10 @@ pub fn read_and_validate_result(
 
     let success = obj.get("success").and_then(Value::as_bool).unwrap_or(false);
     if !success {
-        let message = obj
+        let raw_message = obj
             .get("message")
             .and_then(Value::as_str)
-            .unwrap_or("Elevated Broker failed.")
-            .to_string();
+            .unwrap_or("Elevated Broker failed.");
         let payload_obj = obj.get("payload").and_then(Value::as_object);
         let remote_exception_type = payload_obj
             .and_then(|p| p.get("exceptionType"))
@@ -696,6 +771,7 @@ pub fn read_and_validate_result(
             .and_then(|p| p.get("nativeErrorCode"))
             .and_then(Value::as_i64)
             .and_then(|v| i32::try_from(v).ok());
+        let message = format_remote_error_message(raw_message, native_error_code);
         return Err(BrokerOperationError {
             operation: operation.to_string(),
             message,
@@ -1091,7 +1167,7 @@ pub struct LiveBrokerTransport;
 impl BrokerTransport for LiveBrokerTransport {
     fn prepare(&self) -> Result<(PathBuf, String, PathBuf)> {
         let broker_path = crate::win_native::resolve_broker_path()?;
-        ensure_no_reparse_point(&broker_path)?;
+        validate_native_broker_path(&broker_path)?;
         let broker_sha256 = sha256_file_hex_lower(&broker_path)?;
         let caller_sid = crate::win_native::current_user_sid_string()?;
         let local_app_data = std::env::var_os("LOCALAPPDATA")
@@ -1113,6 +1189,8 @@ impl BrokerTransport for LiveBrokerTransport {
         password: Option<&SecretBytes>,
         cancel: CancellationToken,
     ) -> Result<i32> {
+        let _ = launch_mode_for_operation(&request.operation, false)?;
+        validate_native_broker_image(&request.broker_path, &request.broker_sha256)?;
         let caller_sid = crate::win_native::current_user_sid_string()?;
         crate::win_native::launch_elevated_broker_and_wait(request, &caller_sid, password, cancel)
     }
@@ -1150,4 +1228,184 @@ pub fn verify_broker_file_hash(broker_path: &Path, expected_sha256: &str) -> Res
         bail!("Broker hash mismatch.");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            #[cfg(target_os = "macos")]
+            let base = fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
+            #[cfg(not(target_os = "macos"))]
+            let base = std::env::temp_dir();
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let path = base.join(format!(
+                "mpt-nssm-policy-{label}-{}-{nanos}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).expect("create temp fixture dir");
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn nssm_daily_actions_do_not_elevate() {
+        for op in PRIVILEGED_OPERATIONS {
+            assert_eq!(
+                launch_mode_for_operation(op, false).unwrap(),
+                BrokerLaunchMode::SameTokenNoConsole
+            );
+            assert_eq!(
+                launch_mode_for_operation(op, true).unwrap(),
+                BrokerLaunchMode::SameTokenNoConsole
+            );
+        }
+        assert!(launch_mode_for_operation("nssm-manager.unknown", false).is_err());
+
+        let temp = TempDir::new("no-elevate");
+        let native_broker = temp.path().join(RUST_BROKER_FILE_NAME);
+        fs::write(&native_broker, b"MZ-native-broker-fixture").expect("write native broker");
+        let native_hash = sha256_file_hex_lower(&native_broker).expect("hash native broker");
+        assert!(validate_native_broker_image(&native_broker, &native_hash).is_ok());
+
+        // Reject tampered hash, missing binary, legacy .NET broker, shell, relative, device, and ADS paths.
+        assert!(
+            validate_native_broker_image(&native_broker, &"0".repeat(64))
+                .unwrap_err()
+                .to_string()
+                .contains("Broker hash mismatch")
+        );
+        assert!(validate_native_broker_path(&temp.path().join("missing").join(RUST_BROKER_FILE_NAME)).is_err());
+
+        let legacy_broker = temp.path().join(LEGACY_BROKER_FILE_NAME);
+        fs::write(&legacy_broker, b"MZ-legacy-broker-fixture").expect("write legacy broker");
+        let legacy_hash = sha256_file_hex_lower(&legacy_broker).expect("hash legacy broker");
+        assert!(validate_native_broker_image(&legacy_broker, &legacy_hash).is_err());
+
+        let shell_exe = temp.path().join("cmd.exe");
+        fs::write(&shell_exe, b"MZ-shell-fixture").expect("write shell fixture");
+        let shell_hash = sha256_file_hex_lower(&shell_exe).expect("hash shell fixture");
+        assert!(validate_native_broker_image(&shell_exe, &shell_hash).is_err());
+
+        assert!(validate_native_broker_path(Path::new(RUST_BROKER_FILE_NAME)).is_err());
+        assert!(validate_native_broker_path(Path::new(r"\\.\C:\Broker\mpt-broker.exe")).is_err());
+        assert!(validate_native_broker_path(Path::new(r"\\?\C:\Broker\mpt-broker.exe")).is_err());
+        assert!(
+            validate_native_broker_path(&temp.path().join("mpt-broker.exe:stream")).is_err()
+        );
+        assert!(
+            validate_native_broker_path(&temp.path().join("mpt-broker.exe\0bad")).is_err()
+        );
+
+        // Secret IPC PID binding requires non-zero exact match.
+        assert!(is_matching_pipe_client_pid(4242, 4242));
+        assert!(!is_matching_pipe_client_pid(4242, 9999));
+        assert!(!is_matching_pipe_client_pid(0, 0));
+        assert!(!is_matching_pipe_client_pid(0, 4242));
+
+        // Denied Win32 results surface plain concise Chinese while preserving structured metadata.
+        let token = "0123456789abcdef0123456789abcdef";
+        let digest = sha256_hex_lower(b"fixture-request");
+        let denied_path = temp.path().join("denied.result.json");
+        write_result_file(
+            &denied_path,
+            token,
+            &digest,
+            false,
+            "Access is denied.",
+            json!({
+                "exceptionType": "Win32Exception",
+                "nativeErrorCode": 5
+            }),
+        )
+        .expect("write denied result");
+        let denied_err =
+            read_and_validate_result(&denied_path, token, &digest, "nssm-manager.control")
+                .unwrap_err();
+        let denied = denied_err
+            .downcast_ref::<BrokerOperationError>()
+            .expect("BrokerOperationError");
+        assert_eq!(denied.operation, "nssm-manager.control");
+        assert_eq!(denied.remote_exception_type, "Win32Exception");
+        assert_eq!(denied.native_error_code, Some(5));
+        assert_eq!(denied.message, "当前账户权限不足，系统拒绝了此服务操作。");
+
+        let elev_path = temp.path().join("elevation-required.result.json");
+        write_result_file(
+            &elev_path,
+            token,
+            &digest,
+            false,
+            "The requested operation requires elevation.",
+            json!({
+                "exceptionType": "Win32Exception",
+                "nativeErrorCode": 740
+            }),
+        )
+        .expect("write elevation-required result");
+        let elev_err =
+            read_and_validate_result(&elev_path, token, &digest, "nssm-manager.apply")
+                .unwrap_err();
+        let elev = elev_err
+            .downcast_ref::<BrokerOperationError>()
+            .expect("BrokerOperationError");
+        assert_eq!(elev.native_error_code, Some(740));
+        assert_eq!(elev.message, "当前操作需要更高权限，已按策略拒绝自动提权。");
+
+        // Windows launcher source must use unconditional CreateProcessW + CREATE_NO_WINDOW
+        // with PID-bound secret pipe and zero runas / ShellExecute / legacy broker references.
+        let win_native_src = include_str!("win_native.rs");
+        let code_only: String = win_native_src
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for forbidden in [
+            "ShellExecuteExW",
+            "ShellExecuteInfoW",
+            "\"shell32\"",
+            "\"runas\"",
+            "SEE_MASK_NOCLOSEPROCESS",
+            "LEGACY_BROKER_FILE_NAME",
+        ] {
+            assert!(
+                !code_only.contains(forbidden),
+                "unexpected elevation or legacy broker token in win_native.rs: {forbidden}"
+            );
+        }
+        for required in [
+            "CreateProcessW",
+            "CREATE_NO_WINDOW",
+            "validate_native_broker_image",
+            "validate_native_broker_path",
+            "launch_mode_for_operation",
+            "GetNamedPipeClientProcessId",
+            "is_matching_pipe_client_pid",
+            "CRYPTPROTECTMEMORY_SAME_LOGON",
+            "set_file_owner_sid",
+        ] {
+            assert!(
+                code_only.contains(required),
+                "missing required same-token launch invariant in win_native.rs: {required}"
+            );
+        }
+    }
 }

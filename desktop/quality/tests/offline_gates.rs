@@ -177,6 +177,7 @@ fn classifies_official_binaries_webview_and_third_party() {
         "mpt-broker.exe",
         "mpt-remap",
         "mpt-capture.exe",
+        "mpt-maintenance.exe",
         "mpt-updater",
     ] {
         assert_eq!(
@@ -198,11 +199,15 @@ fn classifies_official_binaries_webview_and_third_party() {
     );
 
     assert!(OFFICIAL_BINARIES.contains(&"mpt-capture"));
-    assert_eq!(OFFICIAL_BINARIES.len(), 9);
-    assert_eq!(WINDOWS_REQUIRED_BINARIES.len(), 8);
+    assert!(OFFICIAL_BINARIES.contains(&"mpt-maintenance"));
+    assert_eq!(OFFICIAL_BINARIES.len(), 10);
+    assert_eq!(WINDOWS_REQUIRED_BINARIES.len(), 10);
+    assert!(WINDOWS_REQUIRED_BINARIES.contains(&"mpt-capture"));
+    assert!(WINDOWS_REQUIRED_BINARIES.contains(&"mpt-maintenance"));
     assert_eq!(MACOS_REQUIRED_BINARIES.len(), 6);
     assert!(!MACOS_REQUIRED_BINARIES.contains(&"mpt-broker"));
     assert!(!MACOS_REQUIRED_BINARIES.contains(&"mpt-remap"));
+    assert!(!MACOS_REQUIRED_BINARIES.contains(&"mpt-maintenance"));
     assert_eq!(
         MACOS_INSTALLER_REQUIRED_BINARIES,
         &["mpt-installer-mac", "mpt-updater"]
@@ -622,7 +627,7 @@ fn audit_windows_flat_supports_mpt_capture_sidecars_and_rejects_bad_layout_and_d
         ..AuditOptions::default()
     };
 
-    // Built-in allowlisted mpt-capture sidecar passes when native PE and clean.
+    // Built-in mpt-capture is a required primary Windows binary (not an optional sidecar).
     fs::write(
         dir.path().join("mpt-capture.exe"),
         build_pe64(3, 0, 0, b"native capture"),
@@ -630,9 +635,8 @@ fn audit_windows_flat_supports_mpt_capture_sidecars_and_rejects_bad_layout_and_d
     .expect("write capture");
     let with_capture = audit_release(dir.path(), &opts).expect("audit with capture");
     assert!(with_capture.passed, "findings={:?}", with_capture.findings);
-    assert_eq!(with_capture.binaries.len(), 9);
-    assert_eq!(with_capture.allowlisted_sidecars.len(), 1);
-    assert_eq!(with_capture.allowlisted_sidecars[0].name, "mpt-capture");
+    assert_eq!(with_capture.binaries.len(), 10);
+    assert!(with_capture.allowlisted_sidecars.is_empty());
 
     // Caller-allowlisted Rust sidecar passes when listed, fails when unlisted.
     fs::write(
@@ -739,6 +743,146 @@ fn audit_windows_flat_supports_mpt_capture_sidecars_and_rejects_bad_layout_and_d
     assert!(bad_layout.missing_binaries.iter().any(|b| b == "mpt-broker"));
     assert!(bad_layout.findings.iter().any(|f| f.code == "dotnet_runtime_dir"));
     assert!(bad_layout.findings.iter().any(|f| f.code == "legacy_dotnet_host"));
+}
+
+#[test]
+fn audit_requires_maintenance_and_builtin_capture() {
+    let dir = TempDir::new("audit-win-required-ten");
+    for &name in WINDOWS_REQUIRED_BINARIES {
+        let subsystem = if name == "MyPowerTools" { 2 } else { 3 };
+        let bytes = build_pe64(subsystem, 0, 0, b"clean native rust");
+        fs::write(dir.path().join(format!("{name}.exe")), bytes).expect("write exe");
+    }
+
+    let opts = AuditOptions {
+        platform: Platform::Windows,
+        strict: true,
+        ..AuditOptions::default()
+    };
+    let clean = audit_release(dir.path(), &opts).expect("audit clean ten");
+    assert!(clean.passed, "findings={:?}", clean.findings);
+    assert_eq!(clean.layout, ReleaseLayout::WindowsFlat);
+    assert!(clean.dotnet_clean);
+    assert_eq!(WINDOWS_REQUIRED_BINARIES.len(), 10);
+    assert_eq!(OFFICIAL_BINARIES.len(), 10);
+    assert_eq!(clean.binaries.len(), 10);
+    assert!(clean.allowlisted_sidecars.is_empty());
+    assert!(clean.missing_binaries.is_empty());
+    assert!(clean.binaries.iter().any(|b| b.name == "mpt-capture"));
+    assert!(clean.binaries.iter().any(|b| b.name == "mpt-maintenance"));
+
+    // Missing mpt-maintenance.exe must fail.
+    let maint_bytes = fs::read(dir.path().join("mpt-maintenance.exe")).expect("read maintenance");
+    fs::remove_file(dir.path().join("mpt-maintenance.exe")).expect("remove maintenance");
+    let missing_maint = audit_release(dir.path(), &opts).expect("audit missing maintenance");
+    assert!(!missing_maint.passed);
+    assert_eq!(missing_maint.missing_binaries, vec!["mpt-maintenance"]);
+    assert!(missing_maint.findings.iter().any(|f| {
+        f.code == "missing_official_binary" && f.path == "mpt-maintenance.exe"
+    }));
+    fs::write(dir.path().join("mpt-maintenance.exe"), &maint_bytes).expect("restore maintenance");
+
+    // Missing mpt-capture.exe must fail even though it was previously optional.
+    let capture_bytes = fs::read(dir.path().join("mpt-capture.exe")).expect("read capture");
+    fs::remove_file(dir.path().join("mpt-capture.exe")).expect("remove capture");
+    let missing_capture = audit_release(dir.path(), &opts).expect("audit missing capture");
+    assert!(!missing_capture.passed);
+    assert_eq!(missing_capture.missing_binaries, vec!["mpt-capture"]);
+    assert!(missing_capture.findings.iter().any(|f| {
+        f.code == "missing_official_binary" && f.path == "mpt-capture.exe"
+    }));
+
+    // Misplaced copies under a subdirectory fail layout checks and stay missing at root.
+    fs::create_dir_all(dir.path().join("tools")).expect("create tools dir");
+    fs::rename(
+        dir.path().join("mpt-maintenance.exe"),
+        dir.path().join("tools/mpt-maintenance.exe"),
+    )
+    .expect("move maintenance");
+    fs::write(dir.path().join("tools/mpt-capture.exe"), &capture_bytes)
+        .expect("write misplaced capture");
+    let misplaced = audit_release(dir.path(), &opts).expect("audit misplaced");
+    assert!(!misplaced.passed);
+    assert!(
+        misplaced
+            .missing_binaries
+            .iter()
+            .any(|b| b == "mpt-maintenance")
+    );
+    assert!(
+        misplaced
+            .missing_binaries
+            .iter()
+            .any(|b| b == "mpt-capture")
+    );
+    assert!(misplaced.findings.iter().any(|f| {
+        f.code == "wrong_binary_layout" && f.path == "tools/mpt-maintenance.exe"
+    }));
+    assert!(misplaced.findings.iter().any(|f| {
+        f.code == "wrong_binary_layout" && f.path == "tools/mpt-capture.exe"
+    }));
+    fs::remove_dir_all(dir.path().join("tools")).expect("remove tools dir");
+
+    // Managed CLR header on mpt-maintenance.exe and UTF-16LE .NET marker on mpt-capture.exe fail.
+    fs::write(
+        dir.path().join("mpt-maintenance.exe"),
+        build_pe64(3, 0x2000, 72, b""),
+    )
+    .expect("write managed maintenance");
+    let utf16_marker: Vec<u8> = "Microsoft.NETCore.App"
+        .bytes()
+        .flat_map(|b| [b, 0u8])
+        .collect();
+    fs::write(
+        dir.path().join("mpt-capture.exe"),
+        build_pe64(3, 0, 0, &utf16_marker),
+    )
+    .expect("write marked capture");
+    let dirty = audit_release(dir.path(), &opts).expect("audit managed maintenance and capture");
+    assert!(!dirty.passed);
+    assert!(!dirty.dotnet_clean);
+    assert!(dirty.findings.iter().any(|f| {
+        f.code == "dotnet_clr_header" && f.path == "mpt-maintenance.exe"
+    }));
+    assert!(dirty.findings.iter().any(|f| {
+        f.code == "dotnet_runtime_marker" && f.path == "mpt-capture.exe"
+    }));
+
+    // On WindowsFlat, mpt-capture.exe is no longer implicitly allowlisted when omitted from expected_binaries.
+    fs::write(dir.path().join("mpt-maintenance.exe"), &maint_bytes).expect("restore maintenance");
+    fs::write(dir.path().join("mpt-capture.exe"), &capture_bytes).expect("restore capture");
+    let mut nine_only = opts.clone();
+    nine_only.expected_binaries = WINDOWS_REQUIRED_BINARIES
+        .iter()
+        .filter(|name| **name != "mpt-capture")
+        .map(|name| (*name).to_owned())
+        .collect();
+    let unexpected_capture =
+        audit_release(dir.path(), &nine_only).expect("audit unexpected capture");
+    assert!(!unexpected_capture.passed);
+    assert!(unexpected_capture.findings.iter().any(|f| {
+        f.code == "unexpected_binary" && f.path == "mpt-capture.exe"
+    }));
+
+    // macOS app bundle rejects unallowlisted Windows-only mpt-maintenance with unexpected_binary.
+    let mac_dir = TempDir::new("audit-macos-rejects-maintenance");
+    let app = mac_dir.path().join("MyPowerTools.app");
+    build_clean_macos_app(&app, "0.3.27");
+    write_executable_fixture(
+        &app.join("Contents/MacOS/Cli/mpt-maintenance"),
+        &build_macho64_arm64(),
+    );
+    let mac_opts = AuditOptions {
+        platform: Platform::MacOs,
+        expected_version: Some("0.3.27".to_owned()),
+        strict: true,
+        ..AuditOptions::default()
+    };
+    let mac_rep = audit_release(&app, &mac_opts).expect("audit macos with maintenance");
+    assert!(!mac_rep.passed);
+    assert!(mac_rep.findings.iter().any(|f| {
+        f.code == "unexpected_binary" && f.path == "Contents/MacOS/Cli/mpt-maintenance"
+    }));
 }
 
 #[test]

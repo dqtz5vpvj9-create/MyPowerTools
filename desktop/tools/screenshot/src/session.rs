@@ -263,6 +263,13 @@ impl ScreenshotSession {
                 inspection: self.create_inspection(owned, &backend),
             };
         }
+        if backend.backend_id == "native" {
+            return ScreenshotActionResult {
+                success: true,
+                message: "内置原生截图已就绪，点击「区域/窗口截图」或「全屏截图」即可开始，不会后台常驻。".to_string(),
+                inspection: self.create_inspection(owned, &backend),
+            };
+        }
         let target_exe = backend.executable_path.clone().unwrap_or_default();
 
         if let Some(prev_pid) = owned.pid
@@ -362,13 +369,16 @@ impl ScreenshotSession {
             }
             _ => false,
         };
-        let owned_by_module = owned
-            .pid
-            .is_some_and(|pid| self.owns_matching_live_process(owned, pid))
+        let is_native = backend.backend_id == "native";
+        let owned_by_module = !is_native
+            && owned
+                .pid
+                .is_some_and(|pid| self.owns_matching_live_process(owned, pid))
             && same_path;
-        let running = owned_by_module
-            || (backend.installed && self.env.is_process_running(&backend.process_name));
-        let summary = if !backend.installed {
+        let running = !is_native
+            && (owned_by_module
+                || (backend.installed && self.env.is_process_running(&backend.process_name)));
+        let summary = if !backend.installed || is_native {
             backend.install_hint.clone()
         } else if running {
             format!("{} 正在运行。{}", backend.display_name, backend.hotkey_note)

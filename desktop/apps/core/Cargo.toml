@@ -38,6 +38,7 @@ tempfile.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 mpt-windows={path="../../crates/windows"}
+mpt-remap={path="../remap"}
 mpt-input-monitor = { path = "../../tools/input-monitor" }
 [target.'cfg(target_os="macos")'.dependencies]
 mpt-macos={path="../../crates/macos", features=["tokio-runtime"]}

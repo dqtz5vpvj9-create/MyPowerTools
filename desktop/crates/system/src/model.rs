@@ -303,8 +303,14 @@ impl PackageEntry {
         let check = |raw: &str| {
             matches!(
                 raw.trim().to_ascii_lowercase().as_str(),
-                "trusted" | "verified" | "local-trust" | "signature-hook" | "installed" | "ready"
-                    | "ok" | "healthy"
+                "trusted"
+                    | "verified"
+                    | "local-trust"
+                    | "signature-hook"
+                    | "installed"
+                    | "ready"
+                    | "ok"
+                    | "healthy"
             )
         };
         self.trust_state.as_deref().is_some_and(check) || check(&self.state)
@@ -490,6 +496,8 @@ pub(crate) struct OtaSnapshot {
     pub(crate) health_ok: Option<bool>,
     pub(crate) health_message: Option<String>,
     pub(crate) managed_install: Option<bool>,
+    pub(crate) installed: Option<bool>,
+    pub(crate) installer_meta_invalid: bool,
     pub(crate) progress: Option<OtaProgress>,
     pub(crate) closure: Option<OtaClosureInfo>,
     pub(crate) installer: Option<OtaInstallerInfo>,
@@ -525,6 +533,7 @@ impl OtaSnapshot {
             || self.health_ok.is_some()
             || self.health_message.is_some()
             || self.managed_install.is_some()
+            || self.installed.is_some()
             || self.installer.as_ref().is_some_and(|i| !i.is_empty())
     }
 
@@ -551,22 +560,24 @@ impl OtaSnapshot {
             .channel
             .as_deref()
             .map(|raw| {
-                parse_valid_channel(raw)
-                    .ok_or("更新渠道无效或不支持 local 渠道，已阻止应用更新。")
+                parse_valid_channel(raw).ok_or("更新渠道无效或不支持 local 渠道，已阻止应用更新。")
             })
             .transpose()?;
         let current_version = self
             .current_version
             .as_deref()
-            .filter(|v| is_valid_ota_version(v))
+            .filter(|v| parse_ota_version(v).is_some())
             .ok_or("缺少有效的当前版本信息（需为 major.minor.patch），请重新检查更新。")?
             .to_owned();
         let latest_version = self
             .latest_version
             .as_deref()
-            .filter(|v| is_valid_ota_version(v))
+            .filter(|v| parse_ota_version(v).is_some())
             .ok_or("缺少有效的目标版本信息（需为 major.minor.patch），请重新检查更新。")?
             .to_owned();
+        if parse_ota_version(&latest_version) <= parse_ota_version(&current_version) {
+            return Err("目标版本不高于当前版本，已阻止应用更新。");
+        }
         let overlay_version = match self.mode.as_deref() {
             Some("dev-overlay") => Some(
                 self.overlay_version
@@ -587,7 +598,9 @@ impl OtaSnapshot {
         let installer_name = match &self.package_state {
             OtaPackageState::Valid { asset } => Some(asset.clone()),
             OtaPackageState::Null => None,
-            OtaPackageState::Invalid => return Err("更新检查返回了无效的安装包信息，已阻止应用更新。"),
+            OtaPackageState::Invalid => {
+                return Err("更新检查返回了无效的安装包信息，已阻止应用更新。");
+            }
             OtaPackageState::Absent => self
                 .installer
                 .as_ref()
@@ -605,6 +618,41 @@ impl OtaSnapshot {
                 installer_name,
             },
         ))
+    }
+
+    /// Returns the validated `(channel, consent)` pair when this snapshot represents a standard
+    /// installed, signed, strictly newer, exact-channel update eligible for single-click apply on
+    /// hosts that explicitly report top-level `maintenanceEnrolled: true`.
+    pub(crate) fn direct_apply_target(&self) -> Option<(String, OtaConsentContext)> {
+        if self.mode.as_deref() != Some("installed")
+            || self.overlay_version.is_some()
+            || self.installed == Some(false)
+            || self.managed_install == Some(false)
+            || self.installer_meta_invalid
+        {
+            return None;
+        }
+        let (channel, consent) = self.validated_apply_target().ok()?;
+        let channel = channel?;
+        if consent.overlay_version.is_some() {
+            return None;
+        }
+        if let Some(installer) = &self.installer {
+            if installer.managed == Some(false) {
+                return None;
+            }
+            if let Some(inst_channel) = installer.channel.as_deref()
+                && parse_valid_channel(inst_channel).as_deref() != Some(channel.as_str())
+            {
+                return None;
+            }
+            if let Some(inst_version) = installer.version.as_deref()
+                && parse_ota_version(inst_version) != parse_ota_version(&consent.latest_version)
+            {
+                return None;
+            }
+        }
+        Some((channel, consent))
     }
 }
 
@@ -730,6 +778,7 @@ pub(crate) struct ModuleSettingsData {
 pub(crate) struct SnapshotData {
     pub(crate) route: Route,
     pub(crate) busy: bool,
+    pub(crate) maintenance_enrolled: bool,
     pub(crate) error: String,
     pub(crate) theme: String,
     pub(crate) modules: Vec<ModuleEntry>,
@@ -747,6 +796,10 @@ impl SnapshotData {
         let route = Route::parse(get_str(snapshot, "_route"));
         let busy = snapshot
             .get("_busy")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let maintenance_enrolled = snapshot
+            .get("maintenanceEnrolled")
             .and_then(Value::as_bool)
             .unwrap_or(false);
         let error = get_str(snapshot, "_error").trim().to_owned();
@@ -772,6 +825,7 @@ impl SnapshotData {
         Self {
             route,
             busy,
+            maintenance_enrolled,
             error,
             theme,
             modules,
@@ -1078,7 +1132,10 @@ fn parse_tools(value: Option<&Value>) -> Vec<ToolEntry> {
             };
             let description = get_str(item, "description").trim().to_owned();
             let state = get_str(item, "state").trim().to_owned();
-            let enabled = item.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+            let enabled = item
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let module = get_str(item, "module").trim().to_owned();
             Some(ToolEntry {
                 id,
@@ -1248,7 +1305,8 @@ fn parse_trust_issues(value: Option<&Value>) -> Vec<PackageTrustIssue> {
             }
             Value::Object(_) => {
                 let message = get_opt_str(item, "message")?;
-                let severity = get_opt_str(item, "severity").unwrap_or_else(|| "warning".to_owned());
+                let severity =
+                    get_opt_str(item, "severity").unwrap_or_else(|| "warning".to_owned());
                 Some(PackageTrustIssue {
                     path: get_opt_str(item, "path"),
                     severity,
@@ -1288,8 +1346,9 @@ fn parse_packages(value: Option<&Value>) -> Vec<PackageEntry> {
                 .or_else(|| trust_obj.and_then(|t| get_opt_str(t, "signingHook")));
             let trust_issue_count = get_opt_u64(item, "trustIssueCount")
                 .or_else(|| trust_obj.and_then(|t| get_opt_u64(t, "issueCount")));
-            let hashes = get_opt_str(item, "hashes")
-                .or_else(|| trust_obj.and_then(|t| get_opt_str_any(t, &["hashes", "hashManifest"])));
+            let hashes = get_opt_str(item, "hashes").or_else(|| {
+                trust_obj.and_then(|t| get_opt_str_any(t, &["hashes", "hashManifest"]))
+            });
             let trust_issues = {
                 let direct = parse_trust_issues(item.get("trustIssues"));
                 if !direct.is_empty() {
@@ -1340,12 +1399,18 @@ fn parse_packages(value: Option<&Value>) -> Vec<PackageEntry> {
         .collect()
 }
 
-fn is_valid_ota_version(value: &str) -> bool {
+fn parse_ota_version(value: &str) -> Option<(u64, u64, u64)> {
     let mut parts = value.split('.');
-    let ok = |p: Option<&str>| {
-        p.is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<u64>().is_ok())
+    let parse_part = |p: Option<&str>| {
+        let s = p?;
+        (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| s.parse::<u64>().ok())
+            .flatten()
     };
-    ok(parts.next()) && ok(parts.next()) && ok(parts.next()) && parts.next().is_none()
+    let major = parse_part(parts.next())?;
+    let minor = parse_part(parts.next())?;
+    let patch = parse_part(parts.next())?;
+    parts.next().is_none().then_some((major, minor, patch))
 }
 
 fn parse_valid_channel(raw: &str) -> Option<String> {
@@ -1354,8 +1419,8 @@ fn parse_valid_channel(raw: &str) -> Option<String> {
     (raw.len() <= 32
         && first.is_ascii_alphanumeric()
         && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
-        .then(|| raw.to_ascii_lowercase())
-        .filter(|s| s != "local")
+    .then(|| raw.to_ascii_lowercase())
+    .filter(|s| s != "local")
 }
 
 fn valid_consent_text(raw: &str, max_chars: usize) -> Option<String> {
@@ -1518,8 +1583,7 @@ fn parse_ota_progress(value: Option<&Value>) -> Option<OtaProgress> {
                 file: get_opt_str(val, "file"),
                 received_bytes: get_opt_u64_any(val, &["receivedBytes", "received"]),
                 total_bytes: get_opt_u64_any(val, &["totalBytes", "total"]),
-                percent: get_opt_f64(val, "percent")
-                    .or_else(|| get_opt_f64(val, "percentValue")),
+                percent: get_opt_f64(val, "percent").or_else(|| get_opt_f64(val, "percentValue")),
                 text: get_opt_str(val, "text"),
                 stage: get_opt_str_any(val, &["stage", "phase"]),
             };
@@ -1631,7 +1695,8 @@ fn parse_ota(value: Option<&Value>) -> Option<OtaSnapshot> {
             None | Some(Value::Null) => {}
             Some(Value::String(s)) if !s.chars().any(char::is_control) => {
                 if key == "channel" && parse_valid_channel(s).is_none() {
-                    invalid_reason.get_or_insert("更新渠道无效或不支持 local 渠道，已阻止应用更新。");
+                    invalid_reason
+                        .get_or_insert("更新渠道无效或不支持 local 渠道，已阻止应用更新。");
                 }
             }
             Some(_) => {
@@ -1639,12 +1704,57 @@ fn parse_ota(value: Option<&Value>) -> Option<OtaSnapshot> {
             }
         }
     }
-    if ["signed", "available", "updateAvailable"]
-        .iter()
-        .any(|k| ota.get(*k).is_some_and(|v| !v.is_null() && !v.is_boolean()))
+    if [
+        "signed",
+        "available",
+        "updateAvailable",
+        "installed",
+        "isVelopackManagedInstall",
+        "managedInstall",
+    ]
+    .iter()
+    .any(|k| ota.get(*k).is_some_and(|v| !v.is_null() && !v.is_boolean()))
     {
         invalid_reason.get_or_insert("更新检查状态字段格式无效，请重新检查更新。");
     }
+    if let (Some(a), Some(b)) = (
+        get_opt_bool(ota, "available"),
+        get_opt_bool(ota, "updateAvailable"),
+    ) && a != b
+    {
+        invalid_reason.get_or_insert("更新可用状态字段不一致，请重新检查更新。");
+    }
+    let installer_meta_invalid = match ota.get("installer") {
+        None | Some(Value::Null) | Some(Value::String(_)) => false,
+        Some(Value::Object(obj)) => {
+            obj.get("channel").is_some_and(|v| {
+                !v.is_null() && v.as_str().is_none_or(|s| parse_valid_channel(s).is_none())
+            }) || obj.get("version").is_some_and(|v| {
+                !v.is_null() && v.as_str().is_none_or(|s| parse_ota_version(s).is_none())
+            }) || obj
+                .get("managed")
+                .is_some_and(|v| !v.is_null() && !v.is_boolean())
+                || obj
+                    .get("sha256")
+                    .is_some_and(|v| !v.is_null() && !v.is_string())
+        }
+        Some(_) => true,
+    } || ota.get("package").and_then(Value::as_object).is_some_and(
+        |pkg| {
+            pkg.get("sha256")
+                .is_some_and(|v| !v.is_null() && !v.is_string())
+        },
+    ) || {
+        let pkg_sha = ota
+            .get("package")
+            .filter(|v| v.is_object())
+            .and_then(|pkg| get_opt_str(pkg, "sha256"));
+        let inst_sha = ota
+            .get("installer")
+            .filter(|v| v.is_object())
+            .and_then(|inst| get_opt_str(inst, "sha256"));
+        matches!((pkg_sha, inst_sha), (Some(a), Some(b)) if !a.eq_ignore_ascii_case(&b))
+    };
     let package_state = match ota.get("package") {
         None => OtaPackageState::Absent,
         Some(Value::Null) => OtaPackageState::Null,
@@ -1654,7 +1764,8 @@ fn parse_ota(value: Option<&Value>) -> Option<OtaSnapshot> {
             .and_then(|s| valid_consent_text(s, 256))
             .map_or_else(
                 || {
-                    invalid_reason.get_or_insert("更新检查返回了无效的安装包信息，已阻止应用更新。");
+                    invalid_reason
+                        .get_or_insert("更新检查返回了无效的安装包信息，已阻止应用更新。");
                     OtaPackageState::Invalid
                 },
                 |asset| OtaPackageState::Valid { asset },
@@ -1666,9 +1777,8 @@ fn parse_ota(value: Option<&Value>) -> Option<OtaSnapshot> {
     };
     let mode = get_opt_str(ota, "mode");
     let raw_overlay = opt_consent_text(ota, "overlayVersion", 128, &mut invalid_reason);
-    let overlay_version = raw_overlay.or_else(|| {
-        (mode.as_deref() == Some("dev-overlay")).then(|| "dev-overlay".to_owned())
-    });
+    let overlay_version = raw_overlay
+        .or_else(|| (mode.as_deref() == Some("dev-overlay")).then(|| "dev-overlay".to_owned()));
     let closure = parse_ota_closure(ota, &mut invalid_reason);
     let health = ota.get("health").filter(|v| v.is_object());
     let snap = OtaSnapshot {
@@ -1692,6 +1802,8 @@ fn parse_ota(value: Option<&Value>) -> Option<OtaSnapshot> {
             .or_else(|| health.and_then(|h| get_opt_bool(h, "ok"))),
         health_message: health.and_then(|h| get_opt_str(h, "message")),
         managed_install: get_opt_bool_any(ota, &["isVelopackManagedInstall", "managedInstall"]),
+        installed: get_opt_bool(ota, "installed"),
+        installer_meta_invalid,
         progress: parse_ota_progress(ota.get("progress")),
         closure,
         installer: parse_ota_installer(ota),
@@ -1717,6 +1829,8 @@ fn parse_ota(value: Option<&Value>) -> Option<OtaSnapshot> {
         || snap.health_ok.is_some()
         || snap.health_message.is_some()
         || snap.managed_install.is_some()
+        || snap.installed.is_some()
+        || snap.installer_meta_invalid
         || snap.progress.is_some()
         || snap.closure.is_some()
         || snap.installer.is_some()
@@ -2143,14 +2257,19 @@ mod tests {
             },
             "installer": { "kind": "velopack", "name": "OtherInstaller" }
         });
-        let ota = SnapshotData::from_value(&json!({ "ota": report })).ota.unwrap();
+        let ota = SnapshotData::from_value(&json!({ "ota": report }))
+            .ota
+            .unwrap();
         assert_eq!(ota.checked_at.as_deref(), Some("2026-12-26T04:55:00Z"));
         assert_eq!(ota.mode.as_deref(), Some("dev-overlay"));
         assert_eq!(ota.signed, Some(true));
         let (channel, consent) = ota.validated_apply_target().expect("valid report");
         assert_eq!(channel.as_deref(), Some("nightly"));
         assert_eq!(consent.overlay_version.as_deref(), Some("dev-overlay"));
-        assert_eq!(consent.installer_name.as_deref(), Some("MyPowerTools-win-x64.zip"));
+        assert_eq!(
+            consent.installer_name.as_deref(),
+            Some("MyPowerTools-win-x64.zip")
+        );
         assert_eq!(
             consent.to_json(),
             json!({
@@ -2165,17 +2284,54 @@ mod tests {
         base["mode"] = json!("installed");
         for bad in [
             json!({ "currentVersion": "1.0.0", "latestVersion": "1.2.0", "available": true }),
-            { let mut v = base.clone(); v["signed"] = json!(false); v },
-            { let mut v = base.clone(); v["available"] = json!(false); v },
-            { let mut v = base.clone(); v["currentVersion"] = json!("v1.0.0"); v },
-            { let mut v = base.clone(); v["channel"] = json!("local"); v },
-            { let mut v = base.clone(); v["overlayVersion"] = json!("dev-1"); v },
-            { let mut v = base.clone(); v["package"] = json!({ "kind": "full" }); v },
-            { let mut v = base.clone(); v["closure"] = json!({ "targets": [{ "id": "a", "displayName": "A" }, { "id": "A", "displayName": "Dup" }] }); v },
-            { let mut v = base.clone(); v["closure"] = json!({ "targets": [], "explicitEmpty": false }); v },
+            {
+                let mut v = base.clone();
+                v["signed"] = json!(false);
+                v
+            },
+            {
+                let mut v = base.clone();
+                v["available"] = json!(false);
+                v
+            },
+            {
+                let mut v = base.clone();
+                v["currentVersion"] = json!("v1.0.0");
+                v
+            },
+            {
+                let mut v = base.clone();
+                v["channel"] = json!("local");
+                v
+            },
+            {
+                let mut v = base.clone();
+                v["overlayVersion"] = json!("dev-1");
+                v
+            },
+            {
+                let mut v = base.clone();
+                v["package"] = json!({ "kind": "full" });
+                v
+            },
+            {
+                let mut v = base.clone();
+                v["closure"] = json!({ "targets": [{ "id": "a", "displayName": "A" }, { "id": "A", "displayName": "Dup" }] });
+                v
+            },
+            {
+                let mut v = base.clone();
+                v["closure"] = json!({ "targets": [], "explicitEmpty": false });
+                v
+            },
         ] {
-            let parsed = SnapshotData::from_value(&json!({ "ota": bad })).ota.unwrap();
-            assert!(parsed.validated_apply_target().is_err(), "expected block for {bad}");
+            let parsed = SnapshotData::from_value(&json!({ "ota": bad }))
+                .ota
+                .unwrap();
+            assert!(
+                parsed.validated_apply_target().is_err(),
+                "expected block for {bad}"
+            );
         }
 
         // package: null omits installerName rather than falling back to installer.name/kind.
@@ -2186,5 +2342,264 @@ mod tests {
             .validated_apply_target()
             .expect("null package allowed");
         assert_eq!(null_pkg.installer_name, None);
+    }
+
+    #[test]
+    fn blocks_downgrade_and_validates_enrolled_direct_apply_eligibility() {
+        let valid_ota = json!({
+            "checkedAtUtc": "2026-12-26T04:55:00Z",
+            "channel": "stable",
+            "platform": "win-x64",
+            "mode": "installed",
+            "installed": true,
+            "currentVersion": "1.2.0",
+            "latestVersion": "1.10.0",
+            "available": true,
+            "signed": true,
+            "package": {
+                "kind": "full",
+                "asset": "MyPowerTools-win-x64.zip",
+                "sha256": "abc123",
+                "size": 2048
+            },
+            "installer": {
+                "kind": "velopack",
+                "channel": "stable",
+                "version": "1.10.0",
+                "managed": true,
+                "sha256": "ABC123"
+            }
+        });
+
+        let enrolled = SnapshotData::from_value(&json!({
+            "maintenanceEnrolled": true,
+            "ota": valid_ota
+        }));
+        assert!(enrolled.maintenance_enrolled);
+        let (ch, consent) = enrolled
+            .ota
+            .as_ref()
+            .unwrap()
+            .direct_apply_target()
+            .expect("eligible installed signed newer update");
+        assert_eq!(ch, "stable");
+        assert_eq!(consent.current_version, "1.2.0");
+        assert_eq!(consent.latest_version, "1.10.0");
+
+        for not_enrolled in [
+            json!({ "ota": valid_ota }),
+            json!({ "maintenanceEnrolled": false, "ota": valid_ota }),
+            json!({ "maintenanceEnrolled": "true", "ota": valid_ota }),
+            json!({ "maintenanceEnrolled": 1, "ota": valid_ota }),
+            json!({
+                "ota": {
+                    "maintenanceEnrolled": true,
+                    "channel": "stable",
+                    "mode": "installed",
+                    "installed": true,
+                    "currentVersion": "1.0.0",
+                    "latestVersion": "1.2.0",
+                    "available": true,
+                    "signed": true
+                }
+            }),
+        ] {
+            assert!(
+                !SnapshotData::from_value(&not_enrolled).maintenance_enrolled,
+                "expected not enrolled for {not_enrolled}"
+            );
+        }
+
+        // Downgrade, equal version, and contradictory availability fail validated_apply_target.
+        for bad in [
+            {
+                let mut v = valid_ota.clone();
+                v["latestVersion"] = json!("1.1.0");
+                v
+            },
+            {
+                let mut v = valid_ota.clone();
+                v["latestVersion"] = json!("1.2.0");
+                v
+            },
+            {
+                let mut v = valid_ota.clone();
+                v["updateAvailable"] = json!(false);
+                v
+            },
+        ] {
+            let parsed = SnapshotData::from_value(&json!({ "ota": bad }))
+                .ota
+                .unwrap();
+            assert!(
+                parsed.validated_apply_target().is_err(),
+                "expected block for {bad}"
+            );
+            assert!(
+                parsed.direct_apply_target().is_none(),
+                "expected no direct apply for {bad}"
+            );
+        }
+
+        // Dev/custom installs, missing channel, or mismatched installer metadata stay ineligible.
+        for ineligible in [
+            {
+                let mut v = valid_ota.clone();
+                v["mode"] = json!("dev-overlay");
+                v
+            },
+            {
+                let mut v = valid_ota.clone();
+                v["mode"] = json!("custom");
+                v
+            },
+            {
+                let mut v = valid_ota.clone();
+                v["mode"] = json!("portable");
+                v
+            },
+            {
+                let mut v = valid_ota.clone();
+                v.as_object_mut().unwrap().remove("mode");
+                v
+            },
+            {
+                let mut v = valid_ota.clone();
+                v["installed"] = json!(false);
+                v
+            },
+            {
+                let mut v = valid_ota.clone();
+                v["installed"] = json!("true");
+                v
+            },
+            {
+                let mut v = valid_ota.clone();
+                v["managedInstall"] = json!(false);
+                v
+            },
+            {
+                let mut v = valid_ota.clone();
+                v["isVelopackManagedInstall"] = json!(false);
+                v
+            },
+            {
+                let mut v = valid_ota.clone();
+                v.as_object_mut().unwrap().remove("channel");
+                v
+            },
+            {
+                let mut v = valid_ota.clone();
+                v["channel"] = json!("local");
+                v
+            },
+            {
+                let mut v = valid_ota.clone();
+                v["signed"] = json!(false);
+                v
+            },
+            {
+                let mut v = valid_ota.clone();
+                v["installer"]["managed"] = json!(false);
+                v
+            },
+            {
+                let mut v = valid_ota.clone();
+                v["installer"]["channel"] = json!("nightly");
+                v
+            },
+            {
+                let mut v = valid_ota.clone();
+                v["installer"]["channel"] = json!("");
+                v
+            },
+            {
+                let mut v = valid_ota.clone();
+                v["installer"]["channel"] = json!(123);
+                v
+            },
+            {
+                let mut v = valid_ota.clone();
+                v["installer"]["version"] = json!("1.9.0");
+                v
+            },
+            {
+                let mut v = valid_ota.clone();
+                v["installer"]["version"] = json!(123);
+                v
+            },
+            {
+                let mut v = valid_ota.clone();
+                v["installer"]["sha256"] = json!("deadbeef");
+                v
+            },
+        ] {
+            let parsed = SnapshotData::from_value(&json!({ "ota": ineligible }))
+                .ota
+                .unwrap();
+            assert!(
+                parsed.direct_apply_target().is_none(),
+                "expected no direct apply for {ineligible}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_conflicting_installer_and_package_hashes() {
+        let base = json!({
+            "checkedAtUtc": "2026-12-26T04:55:00Z",
+            "channel": "stable",
+            "platform": "win-x64",
+            "mode": "installed",
+            "installed": true,
+            "currentVersion": "1.2.0",
+            "latestVersion": "1.10.0",
+            "available": true,
+            "signed": true,
+            "package": {
+                "kind": "full",
+                "asset": "MyPowerTools-win-x64.zip",
+                "sha256": "abc123",
+                "size": 2048
+            },
+            "installer": {
+                "kind": "velopack",
+                "channel": "stable",
+                "version": "1.10.0",
+                "managed": true,
+                "sha256": "abc123"
+            }
+        });
+
+        for (pkg_sha, inst_sha) in [
+            (json!("abc123"), json!("deadbeef")),
+            (json!(" abc123 "), json!(" deadbeef ")),
+            (json!(123), json!("abc123")),
+            (json!("abc123"), json!(123)),
+        ] {
+            let mut ota = base.clone();
+            ota["package"]["sha256"] = pkg_sha;
+            ota["installer"]["sha256"] = inst_sha;
+            let parsed = SnapshotData::from_value(&json!({ "ota": ota }))
+                .ota
+                .unwrap();
+            assert!(
+                parsed.installer_meta_invalid,
+                "expected invalid metadata for {ota}"
+            );
+            assert!(
+                parsed.direct_apply_target().is_none(),
+                "expected no direct apply for {ota}"
+            );
+        }
+
+        let mut matching = base;
+        matching["package"]["sha256"] = json!(" abc123 ");
+        matching["installer"]["sha256"] = json!("ABC123");
+        let parsed = SnapshotData::from_value(&json!({ "ota": matching }))
+            .ota
+            .unwrap();
+        assert!(!parsed.installer_meta_invalid);
+        assert!(parsed.direct_apply_target().is_some());
     }
 }

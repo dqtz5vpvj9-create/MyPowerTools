@@ -84,6 +84,16 @@ async fn execute_inner(
     args: Value,
     broker_gateway: Option<Arc<dyn BrokerGateway>>,
 ) -> Result<Value> {
+    execute_inner_with_provider(root, command, args, broker_gateway, None).await
+}
+
+async fn execute_inner_with_provider(
+    root: &Path,
+    command: &str,
+    args: Value,
+    broker_gateway: Option<Arc<dyn BrokerGateway>>,
+    scan_provider: Option<Arc<dyn crate::providers::DiagnosticProvider>>,
+) -> Result<Value> {
     let args_obj = args
         .as_object()
         .ok_or_else(|| anyhow::anyhow!("[validation.failed] args 必须为 JSON 对象。"))?;
@@ -112,20 +122,36 @@ async fn execute_inner(
         }
         "local-lag-cleaner.scan.quick" => {
             let opts = load_options(&data_dir, false);
-            run_scan(&data_dir, &reports_dir, opts, &cancel).await
+            run_scan(&data_dir, &reports_dir, opts, scan_provider, &cancel).await
         }
         "local-lag-cleaner.scan.deep" => {
             let opts = load_options(&data_dir, true);
-            run_scan(&data_dir, &reports_dir, opts, &cancel).await
+            run_scan(&data_dir, &reports_dir, opts, scan_provider, &cancel).await
         }
         "local-lag-cleaner.scan.file-handles-elevated" => {
             run_elevated_file_handles(&data_dir, &reports_dir, broker_gateway, &cancel).await
         }
         "local-lag-cleaner.plan.mcp" => {
-            create_plan_from_scan(&coordinator, &data_dir, &reports_dir, CleanupAction::McpResidue, &cancel).await
+            create_plan_from_scan(
+                &coordinator,
+                &data_dir,
+                &reports_dir,
+                CleanupAction::McpResidue,
+                scan_provider,
+                &cancel,
+            )
+            .await
         }
         "local-lag-cleaner.plan.weflow" => {
-            create_plan_from_scan(&coordinator, &data_dir, &reports_dir, CleanupAction::WeFlow, &cancel).await
+            create_plan_from_scan(
+                &coordinator,
+                &data_dir,
+                &reports_dir,
+                CleanupAction::WeFlow,
+                scan_provider,
+                &cancel,
+            )
+            .await
         }
         "local-lag-cleaner.plan.delivery-optimization" => {
             create_plan_from_scan(
@@ -133,6 +159,7 @@ async fn execute_inner(
                 &data_dir,
                 &reports_dir,
                 CleanupAction::DeliveryOptimization,
+                scan_provider,
                 &cancel,
             )
             .await
@@ -143,6 +170,7 @@ async fn execute_inner(
                 &data_dir,
                 &reports_dir,
                 CleanupAction::NvidiaContainer,
+                scan_provider,
                 &cancel,
             )
             .await
@@ -153,6 +181,7 @@ async fn execute_inner(
                 &data_dir,
                 &reports_dir,
                 CleanupAction::WindowsSearch,
+                scan_provider,
                 &cancel,
             )
             .await
@@ -163,6 +192,7 @@ async fn execute_inner(
                 &data_dir,
                 &reports_dir,
                 CleanupAction::RemoteDesktop,
+                scan_provider,
                 &cancel,
             )
             .await
@@ -372,38 +402,96 @@ async fn run_scan(
     data_dir: &Path,
     reports_dir: &Path,
     options: LagCleanerOptions,
+    scan_provider: Option<Arc<dyn crate::providers::DiagnosticProvider>>,
     cancel: &CancellationToken,
 ) -> Result<Value> {
     let locks = locks_for_root(data_dir);
     let _guard = locks.scan_lock.lock().await;
+    if let Some(provider) = scan_provider {
+        let history = read_history(reports_dir, 32);
+        let snapshot =
+            crate::providers::scan_with_provider(provider.as_ref(), options, &history, cancel)?;
+        return persist_scan_snapshot(data_dir, reports_dir, snapshot);
+    }
     #[cfg(windows)]
     {
         let history = read_history(reports_dir, 32);
         let scanned = crate::win_probes::scan(options, cancel).await?;
         let snapshot = apply_history(scanned, &history);
-        let paths = write_reports(&snapshot, reports_dir)?;
-        let _ = append_audit(
-            data_dir,
-            "scan",
-            "user",
-            "local-machine",
-            "on-demand diagnostic scan",
-            true,
-            "succeeded",
-            &format!("health={} findings={}", snapshot.health_score(), snapshot.findings.len()),
-        );
-        Ok(json!({
-            "snapshot": snapshot,
-            "jsonReportPath": paths.json_path.to_string_lossy(),
-            "markdownReportPath": paths.markdown_path.to_string_lossy(),
-            "historyJsonPath": paths.history_json_path.to_string_lossy(),
-        }))
+        persist_scan_snapshot(data_dir, reports_dir, snapshot)
     }
     #[cfg(not(windows))]
     {
-        let _ = (reports_dir, options, cancel, read_history, apply_history, write_reports, append_audit);
+        let _ = (reports_dir, options, cancel, read_history, apply_history);
         anyhow::bail!("[platform.unsupported] 本机卡顿专清目前支持 Windows。");
     }
+}
+
+fn persist_scan_snapshot(
+    data_dir: &Path,
+    reports_dir: &Path,
+    snapshot: LagDiagnosticSnapshot,
+) -> Result<Value> {
+    let paths = write_reports(&snapshot, reports_dir)?;
+    let (result_label, detail) = summarize_scan_audit(&snapshot);
+    let _ = append_audit(
+        data_dir,
+        "scan",
+        "user",
+        "local-machine",
+        "on-demand diagnostic scan",
+        true,
+        result_label,
+        &detail,
+    );
+    Ok(json!({
+        "snapshot": snapshot,
+        "jsonReportPath": paths.json_path.to_string_lossy(),
+        "markdownReportPath": paths.markdown_path.to_string_lossy(),
+        "historyJsonPath": paths.history_json_path.to_string_lossy(),
+    }))
+}
+
+fn summarize_scan_audit(snapshot: &LagDiagnosticSnapshot) -> (&'static str, String) {
+    const OPTIONAL_PROTECTED_PROBES: &[&str] = &[
+        "kernel-pool-tags",
+        "system-handle-types",
+        "system-file-handle-paths",
+        "file-system-filters",
+    ];
+    let partial_count = snapshot
+        .coverage
+        .iter()
+        .filter(|c| c.status == MeasurementStatus::Partial)
+        .count();
+    let unavailable_count = snapshot
+        .coverage
+        .iter()
+        .filter(|c| c.status == MeasurementStatus::Unavailable)
+        .count();
+    let critical_incomplete = snapshot
+        .findings
+        .iter()
+        .any(|f| f.code == "diagnostic-coverage-incomplete");
+    let protected_degraded = snapshot.coverage.iter().any(|c| {
+        OPTIONAL_PROTECTED_PROBES
+            .iter()
+            .any(|p| c.probe.eq_ignore_ascii_case(p))
+            && c.status != MeasurementStatus::Available
+    });
+    let result_label = if critical_incomplete || protected_degraded {
+        "partial"
+    } else {
+        "succeeded"
+    };
+    let detail = format!(
+        "health={} findings={} partial={} unavailable={}",
+        snapshot.health_score(),
+        snapshot.findings.len(),
+        partial_count,
+        unavailable_count
+    );
+    (result_label, detail)
 }
 
 async fn create_plan_from_scan(
@@ -411,9 +499,17 @@ async fn create_plan_from_scan(
     data_dir: &Path,
     reports_dir: &Path,
     action: CleanupAction,
+    scan_provider: Option<Arc<dyn crate::providers::DiagnosticProvider>>,
     cancel: &CancellationToken,
 ) -> Result<Value> {
-    let payload = run_scan(data_dir, reports_dir, load_options(data_dir, false), cancel).await?;
+    let payload = run_scan(
+        data_dir,
+        reports_dir,
+        load_options(data_dir, false),
+        scan_provider,
+        cancel,
+    )
+    .await?;
     let snapshot: LagDiagnosticSnapshot = serde_json::from_value(
         payload
             .get("snapshot")
@@ -594,4 +690,395 @@ fn persist_elevated_file_handles(
         "historyJsonPath": paths.history_json_path.to_string_lossy(),
         "debugPrivilegeEnabled": debug_enabled,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
+    use mpt_broker::client::{CleanerRestartRequest, FileHandleDiagnosticRequest};
+
+    use crate::models::{
+        CleanupExecutionResult, DriveSnapshot, GpuSnapshot, HandleTypeSnapshot, ProcessSnapshot,
+        StabilityEventSummary, SystemContextSnapshot, SystemFileHandleAttribution,
+        SystemSignalSample,
+    };
+    use crate::providers::{
+        DiagnosticSnapshotInputs, FixtureDiagnosticProvider, ProviderProcessRecord,
+    };
+
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * MIB;
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "mpt-llc-svc-{label}-{}-{n}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("mkdir");
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[derive(Default)]
+    struct RejectingBrokerGateway {
+        restart_calls: AtomicUsize,
+        file_handle_calls: AtomicUsize,
+    }
+
+    impl BrokerGateway for RejectingBrokerGateway {
+        fn execute_service_restart(
+            &self,
+            _request: &CleanerRestartRequest,
+            _cancel: Option<&AtomicBool>,
+        ) -> Result<CleanupExecutionResult> {
+            self.restart_calls.fetch_add(1, Ordering::SeqCst);
+            anyhow::bail!("standard scan must never invoke broker service restart")
+        }
+
+        fn execute_file_handle_diagnostic(
+            &self,
+            _request: &FileHandleDiagnosticRequest,
+            _cancel: Option<&AtomicBool>,
+        ) -> Result<FileHandleBrokerTuple> {
+            self.file_handle_calls.fetch_add(1, Ordering::SeqCst);
+            anyhow::bail!("standard scan must never invoke broker file-handle diagnostic")
+        }
+    }
+
+    fn base_accessible_inputs(captured_at_utc: &str) -> DiagnosticSnapshotInputs {
+        let required_probes = [
+            "pdh",
+            "drive-space",
+            "user-idle",
+            "pending-reboot",
+            "startup-items",
+            "reliability-events",
+            "window-responsiveness",
+        ];
+        let coverage = required_probes
+            .iter()
+            .map(|probe| ProbeCoverage {
+                probe: (*probe).to_string(),
+                status: MeasurementStatus::Available,
+                message: "accessible fixture ok".to_string(),
+            })
+            .collect();
+        DiagnosticSnapshotInputs {
+            captured_at_utc: captured_at_utc.to_string(),
+            sample_seconds: 5.0,
+            logical_processor_count: 8,
+            fallback_total_cpu_percent: 9.5,
+            physical_total_bytes: 64 * GIB,
+            physical_available_bytes: 48 * GIB,
+            commit_total_bytes: 20 * GIB,
+            commit_limit_bytes: 128 * GIB,
+            kernel_paged_bytes: 256 * MIB,
+            kernel_non_paged_bytes: 256 * MIB,
+            kernel_total_bytes: 512 * MIB,
+            total_handle_count: 180_000,
+            process_count: 150,
+            thread_count: 1_500,
+            uptime_days: 2.0,
+            processes: vec![ProviderProcessRecord {
+                public: ProcessSnapshot {
+                    process_id: 4,
+                    name: "System".to_string(),
+                    handle_count: 120_000,
+                    thread_count: 120,
+                    ..ProcessSnapshot::default()
+                },
+                ..ProviderProcessRecord::default()
+            }],
+            signal_samples: vec![SystemSignalSample {
+                captured_at_utc: captured_at_utc.to_string(),
+                total_cpu_percent: 12.5,
+                processor_queue_length: 1.0,
+                context_switches_per_second: 1_200.0,
+                dpc_percent: 0.3,
+                interrupt_percent: 0.2,
+                pages_input_per_second: 1.0,
+                page_reads_per_second: 1.0,
+                disk_busy_percent: 4.0,
+                disk_latency_milliseconds: 1.5,
+                disk_queue_length: 0.2,
+                disk_bytes_per_second: 2_048.0,
+            }],
+            drives: vec![DriveSnapshot {
+                name: "C:\\".to_string(),
+                drive_type: "Fixed".to_string(),
+                total_bytes: 500 * GIB,
+                free_bytes: 250 * GIB,
+                free_percent: 50.0,
+                is_system_drive: true,
+            }],
+            gpu: GpuSnapshot {
+                status: MeasurementStatus::Unavailable,
+                message: "nvidia-smi.exe not found.".to_string(),
+                ..GpuSnapshot::default()
+            },
+            stability_events: StabilityEventSummary {
+                window: "24h".to_string(),
+                ..StabilityEventSummary::default()
+            },
+            system_context: Some(SystemContextSnapshot {
+                user_idle_seconds: 120.0,
+                is_user_idle: true,
+                active_power_plan: "平衡".to_string(),
+                power_source: "交流电".to_string(),
+                startup_entry_count: 4,
+                pending_reboot: false,
+                os_description: "Windows".to_string(),
+            }),
+            coverage,
+            ..DiagnosticSnapshotInputs::default()
+        }
+    }
+
+    #[test]
+    fn standard_scan_completes_without_broker() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        rt.block_on(async {
+            let root = TempDir::new("std-scan");
+            let data_dir = resolve_data_directory(root.path()).expect("data dir");
+            let gateway = Arc::new(RejectingBrokerGateway::default());
+            let gateway_dyn: Arc<dyn BrokerGateway> = gateway.clone();
+
+            // Case A: core user-mode probes succeed while protected PID 4/pool/filter probes skip or deny.
+            let mut degraded = base_accessible_inputs("2026-07-28T12:00:00.0000000Z");
+            degraded.coverage.extend([
+                ProbeCoverage {
+                    probe: "kernel-pool-tags".to_string(),
+                    status: MeasurementStatus::Unavailable,
+                    message: "NTSTATUS 0xc0000022 (Win32 5).".to_string(),
+                },
+                ProbeCoverage {
+                    probe: "system-handle-types".to_string(),
+                    status: MeasurementStatus::Available,
+                    message: "PID 4 handle type counts read.".to_string(),
+                },
+                ProbeCoverage {
+                    probe: "system-file-handle-paths".to_string(),
+                    status: MeasurementStatus::Partial,
+                    message: "PID 4 rejected PROCESS_DUP_HANDLE for the current token.".to_string(),
+                },
+                ProbeCoverage {
+                    probe: "file-system-filters".to_string(),
+                    status: MeasurementStatus::Unavailable,
+                    message: "0 filter drivers accessible.".to_string(),
+                },
+            ]);
+            degraded.system_handle_types = vec![HandleTypeSnapshot {
+                object_type_index: 37,
+                type_name: "File".to_string(),
+                system_handle_count: 120_000,
+                all_process_handle_count: 150_000,
+                system_share_percent: 80.0,
+            }];
+            degraded.system_file_attribution = Some(SystemFileHandleAttribution {
+                total_file_handles: 120_000,
+                requested_samples: 512,
+                attempted_samples: 0,
+                duplicated_samples: 0,
+                resolved_path_samples: 0,
+                requires_administrator: true,
+                summary: "PID 4 rejected PROCESS_DUP_HANDLE for the current token.".to_string(),
+                requires_kernel_driver: false,
+                native_error_code: 5,
+            });
+            let degraded_provider: Arc<dyn crate::providers::DiagnosticProvider> =
+                Arc::new(FixtureDiagnosticProvider::new(degraded));
+
+            for cmd in ["local-lag-cleaner.scan.quick", "local-lag-cleaner.scan.deep"] {
+                let res = execute_inner_with_provider(
+                    root.path(),
+                    cmd,
+                    json!({}),
+                    Some(Arc::clone(&gateway_dyn)),
+                    Some(Arc::clone(&degraded_provider)),
+                )
+                .await
+                .expect("standard scan must complete without broker");
+                let snap: LagDiagnosticSnapshot =
+                    serde_json::from_value(res["snapshot"].clone()).expect("snapshot json");
+                assert_eq!(snap.total_cpu_percent, 12.5);
+                assert_eq!(snap.physical_used_bytes, 16 * GIB);
+                assert_eq!(snap.process_count, 150);
+                assert_eq!(snap.system_handle_count, 120_000);
+                assert_eq!(snap.drives.len(), 1);
+                assert_eq!(snap.drives[0].name, "C:\\");
+                assert_eq!(
+                    snap.system_context.as_ref().map(|c| c.startup_entry_count),
+                    Some(4)
+                );
+                assert_eq!(
+                    snap.coverage
+                        .iter()
+                        .find(|c| c.probe == "kernel-pool-tags")
+                        .map(|c| c.status),
+                    Some(MeasurementStatus::Unavailable)
+                );
+                assert_eq!(
+                    snap.coverage
+                        .iter()
+                        .find(|c| c.probe == "system-file-handle-paths")
+                        .map(|c| c.status),
+                    Some(MeasurementStatus::Partial)
+                );
+                assert_eq!(
+                    snap.coverage
+                        .iter()
+                        .find(|c| c.probe == "file-system-filters")
+                        .map(|c| c.status),
+                    Some(MeasurementStatus::Unavailable)
+                );
+                let attr = snap.system_file_attribution.as_ref().expect("attribution");
+                assert!(attr.requires_administrator);
+                assert_eq!(attr.native_error_code, 5);
+                assert_eq!(attr.resolved_path_samples, 0);
+                assert!(snap.system_file_path_groups.is_empty());
+                assert!(snap.file_system_filter_instances.is_empty());
+                assert!(
+                    snap.findings
+                        .iter()
+                        .any(|f| f.code == "system-file-path-attribution-permission")
+                );
+                assert!(Path::new(res["jsonReportPath"].as_str().expect("json path")).is_file());
+                assert!(
+                    Path::new(res["markdownReportPath"].as_str().expect("md path")).is_file()
+                );
+                let audit = read_audit_entries(&data_dir, 16);
+                let last = audit.last().expect("scan audit entry");
+                assert_eq!(last.action_id, "scan");
+                assert_eq!(last.permission_level, "user");
+                assert!(last.succeeded);
+                assert_eq!(last.result, "partial");
+                assert!(last.detail.contains("partial=1"));
+                assert!(last.detail.contains("unavailable=2"));
+            }
+
+            let loaded = execute_inner_with_provider(
+                root.path(),
+                "local-lag-cleaner.report.last",
+                json!({}),
+                Some(Arc::clone(&gateway_dyn)),
+                None,
+            )
+            .await
+            .expect("report.last");
+            assert_eq!(loaded["snapshot"]["systemHandleCount"], json!(120_000));
+
+            // Case B: core PDH probe also unavailable alongside skipped protected probes.
+            let mut core_partial = base_accessible_inputs("2026-07-28T12:05:00.0000000Z");
+            core_partial.signal_samples.clear();
+            core_partial.coverage.retain(|c| c.probe != "pdh");
+            core_partial.coverage.extend([
+                ProbeCoverage {
+                    probe: "pdh".to_string(),
+                    status: MeasurementStatus::Unavailable,
+                    message: "PdhOpenQueryW failed".to_string(),
+                },
+                ProbeCoverage {
+                    probe: "system-handle-types".to_string(),
+                    status: MeasurementStatus::Unavailable,
+                    message: "access denied".to_string(),
+                },
+            ]);
+            let core_partial_provider: Arc<dyn crate::providers::DiagnosticProvider> =
+                Arc::new(FixtureDiagnosticProvider::new(core_partial));
+            let partial_res = execute_inner_with_provider(
+                root.path(),
+                "local-lag-cleaner.scan.quick",
+                json!({}),
+                Some(Arc::clone(&gateway_dyn)),
+                Some(core_partial_provider),
+            )
+            .await
+            .expect("partial scan must complete without broker");
+            let partial_snap: LagDiagnosticSnapshot =
+                serde_json::from_value(partial_res["snapshot"].clone()).expect("partial snapshot");
+            assert_eq!(partial_snap.total_cpu_percent, 9.5);
+            assert_eq!(partial_snap.physical_used_bytes, 16 * GIB);
+            assert!(
+                partial_snap
+                    .findings
+                    .iter()
+                    .any(|f| f.code == "diagnostic-coverage-incomplete")
+            );
+            assert!(
+                !partial_snap
+                    .findings
+                    .iter()
+                    .any(|f| f.code == "baseline-healthy")
+            );
+            let partial_audit = read_audit_entries(&data_dir, 16);
+            let partial_last = partial_audit.last().expect("partial audit entry");
+            assert!(partial_last.succeeded);
+            assert_eq!(partial_last.result, "partial");
+
+            // Case C: all core probes available and only optional non-privileged GPU absent.
+            let mut healthy = base_accessible_inputs("2026-07-28T12:10:00.0000000Z");
+            healthy.coverage.extend([
+                ProbeCoverage {
+                    probe: "nvidia-gpu".to_string(),
+                    status: MeasurementStatus::Unavailable,
+                    message: "nvidia-smi.exe not found.".to_string(),
+                },
+                ProbeCoverage {
+                    probe: "system-handle-types".to_string(),
+                    status: MeasurementStatus::Available,
+                    message: "below trigger".to_string(),
+                },
+            ]);
+            let healthy_provider: Arc<dyn crate::providers::DiagnosticProvider> =
+                Arc::new(FixtureDiagnosticProvider::new(healthy));
+            let healthy_res = execute_inner_with_provider(
+                root.path(),
+                "local-lag-cleaner.scan.quick",
+                json!({}),
+                Some(gateway_dyn),
+                Some(healthy_provider),
+            )
+            .await
+            .expect("healthy scan must complete without broker");
+            let healthy_snap: LagDiagnosticSnapshot =
+                serde_json::from_value(healthy_res["snapshot"].clone()).expect("healthy snapshot");
+            assert!(
+                healthy_snap
+                    .findings
+                    .iter()
+                    .any(|f| f.code == "baseline-healthy")
+            );
+            let healthy_audit = read_audit_entries(&data_dir, 16);
+            let healthy_last = healthy_audit.last().expect("healthy audit entry");
+            assert!(healthy_last.succeeded);
+            assert_eq!(healthy_last.result, "succeeded");
+            assert!(healthy_last.detail.contains("partial=0 unavailable=1"));
+
+            // Never called or staged anything through the broker.
+            assert_eq!(gateway.restart_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(gateway.file_handle_calls.load(Ordering::SeqCst), 0);
+            assert!(!root.path().join("broker-requests").exists());
+        });
+    }
 }

@@ -6,6 +6,8 @@ mod external;
 mod shortcut_actions;
 mod update;
 mod pages;
+mod tool_readiness;
+use tool_readiness::Readiness;
 #[cfg(windows)] mod rest;
 use activation::{Options,Route};
 use anyhow::{Result,Context};
@@ -61,6 +63,7 @@ struct Desktop {
     previous:Route,
     data:Value,
     local:HashMap<String,Value>,
+    read_states:HashMap<String,Readiness>,
     recent:VecDeque<String>,
     pending:HashMap<String,u64>,
     serial:u64,
@@ -85,7 +88,7 @@ impl Desktop {
         let bus=Bus{send,waker:Arc::new(OnceLock::new())};
         Self{#[cfg(windows)] rest,shell:Default::default(),pages:Default::default(),current:route,previous:Route::new("home",""),
             data:json!({"connected":false,"_busy":false,"theme":"system","logs":[],"moduleSettings":{}}),
-            local:HashMap::new(),recent:VecDeque::new(),pending:HashMap::new(),serial:0,
+            local:HashMap::new(),read_states:HashMap::new(),recent:VecDeque::new(),pending:HashMap::new(),serial:0,
             rx,tx,bus,start:None,connected:false,closing:false,focus:false,event_seq:0}
     }
     fn key(&self)->&str{&self.current.id}
@@ -98,6 +101,22 @@ impl Desktop {
     fn error(&mut self,text:impl Into<String>){
         self.data["_error"]=json!(text.into());
     }
+    fn publish_read_states(&mut self) {
+        let Some(tools)=self.data["tools"].as_array_mut() else{return};
+        for tool in tools {
+            let Some(id)=tool["id"].as_str() else{continue};
+            let state=self.read_states.get(id).copied().unwrap_or(Readiness::Unchecked);
+            let (label,hint)=match state {
+                Readiness::Unchecked=>("unchecked",""),
+                Readiness::Loading=>("loading","正在读取"),
+                Readiness::Ready=>("ready",""),
+                Readiness::Action(hint)=>("action",hint),
+                Readiness::Retry=>("retry","打开重试"),
+            };
+            tool["readState"]=json!(label);
+            tool["readHint"]=json!(hint);
+        }
+    }
     fn send(&mut self,command:&str,args:Value){
         let key=self.current.id.clone();
         if !self.connected&&command!="refresh"{return}
@@ -107,6 +126,10 @@ impl Desktop {
         if self.tx.try_send(action).is_err(){self.error("操作队列已满，稍后可重试");return}
         if !matches!(command,"opened"|"favorite"|"refresh"|"cancel"){
             self.pending.insert(key.clone(),serial);
+            if pages::first_read(&key)==Some(command) {
+                self.read_states.insert(key.clone(),Readiness::Loading);
+                self.publish_read_states();
+            }
             if let Some(tool)=self.local.get_mut(&key){
                 tool["_busy"]=json!(true);
                 tool["_error"]=json!("");
@@ -151,6 +174,7 @@ impl Desktop {
                 self.pages.unload(&id);
                 self.local.remove(&id);
                 self.pending.remove(&id);
+                if self.read_states.get(&id)==Some(&Readiness::Loading){self.read_states.remove(&id);}
             }
         }
         let state=self.local.entry(key.clone()).or_insert_with(||json!({"_busy":false,"_error":""}));
@@ -218,9 +242,14 @@ impl Desktop {
         let error=result.as_ref().err().map(|e|format!("{e:#}")).unwrap_or_default();
         if current&&!error.is_empty(){self.error(&error);}
         let value=result.unwrap_or(Value::Null);
+        if tool && pages::first_read(key)==Some(a.command.as_str()) {
+            let state=if error.is_empty(){tool_readiness::classify(key,&value)}else{Readiness::Retry};
+            self.read_states.insert(key.clone(),state);
+            self.publish_read_states();
+        }
         match a.command.as_str(){
             "favorite"|"opened"|"theme"|"shortcuts.apply"=>{
-                if value.is_object(){merge(&mut self.data,value);set_favorites(&mut self.data);}
+                if value.is_object(){merge(&mut self.data,value);set_favorites(&mut self.data);self.publish_read_states();}
             }
             "settings.load"|"settings.save"=>{
                 if let Some(id)=value["id"].as_str(){
@@ -262,6 +291,8 @@ impl Desktop {
             }
             Message::Close=>self.closing=true,
             Message::Offline(error)=>{
+                self.read_states.clear();
+                self.publish_read_states();
                 self.connected=false;
                 #[cfg(windows)] if !error.is_empty(){if self.rest.only{self.closing=true;}self.rest=Default::default();}
                 self.data["connected"]=json!(false);
@@ -278,9 +309,13 @@ impl Desktop {
                     set_favorites(&mut self.data);
                     let retired:Vec<_>=self.local.keys().filter(|key|key.as_str()!="ddns"&&!self.is_tool(key)).cloned().collect();
                     for id in retired{self.local.remove(&id);self.pending.remove(&id);self.pages.unload(&id);}
+                    if let Some(list)=self.data["tools"].as_array(){
+                        self.read_states.retain(|id,_|list.iter().any(|item|item["id"]==*id && item["enabled"]==true));
+                    }
+                    self.publish_read_states();
                     if !pages::BUILTINS.contains(&self.key())&&!self.is_tool(self.key()){
                         self.current=Route::new("tools","");
-                        self.error("工具不可用或已停用");
+                        self.error("列表已更新，请重新选择工具");
                         return
                     }
                 }

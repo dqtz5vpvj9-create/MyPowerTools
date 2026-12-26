@@ -74,6 +74,14 @@ pub async fn execute(root: &Path, command: &str, args: Value) -> anyhow::Result<
     #[cfg(windows)]
     {
         let platform = crate::platform::windows::WindowsInputMethodPlatform;
+        let map = parse_args_object(args)?;
+        validate_arguments(command, &map)?;
+        if matches!(
+            command,
+            COMMAND_REMAP_INSTALL | COMMAND_REMAP_MIGRATE | COMMAND_REMAP_UNINSTALL
+        ) {
+            return reject_production_remap_action(root, command, &map, &platform);
+        }
         let hosts = remap::discover_installed_action_hosts();
         let policy = ActionPolicy::default();
         let launcher = remap::WindowsShellExecuteBrokerLauncher;
@@ -84,7 +92,14 @@ pub async fn execute(root: &Path, command: &str, args: Value) -> anyhow::Result<
             launcher: &launcher,
             identity: &identity,
         };
-        execute_with_platform_and_actions(root, command, args, &platform, true, Some(&actions))
+        execute_with_platform_and_actions(
+            root,
+            command,
+            Value::Object(map),
+            &platform,
+            true,
+            Some(&actions),
+        )
     }
     #[cfg(not(windows))]
     {
@@ -137,8 +152,8 @@ pub fn execute_with_platform_and_actions<P: InputMethodPlatform>(
             Ok(out)
         }
         COMMAND_REMAP_STATUS => {
-            let task = remap::read_task_status(root);
             let remap_actions = actions.remap_status(root);
+            let task = remap::read_task_status_with_action_status(root, &remap_actions);
             let win_space = store::read_win_space_maps_to_shift(root).unwrap_or(false);
             let mut audit = store::read_action_audit(root);
             if audit.len() > 20 {
@@ -153,8 +168,8 @@ pub fn execute_with_platform_and_actions<P: InputMethodPlatform>(
             }))
         }
         COMMAND_SNAPSHOT => {
-            let task = remap::read_task_status(root);
             let remap_actions = actions.remap_status(root);
+            let task = remap::read_task_status_with_action_status(root, &remap_actions);
             if !platform.is_supported() {
                 let snapshot = InputMethodSnapshot::unsupported();
                 return Ok(serde_json::json!({
@@ -357,7 +372,7 @@ fn execute_remap_command(
         true,
         None,
     )?;
-    let task = remap::read_task_status(root);
+    let task = remap::read_task_status_with_action_status(root, &outcome.status);
     let mut payload = serde_json::json!({
         "action": outcome.action,
         "winSpaceTask": task,
@@ -548,8 +563,8 @@ fn execute_plan_mutation<P: InputMethodPlatform>(
         .map_err(|e| RuntimeError::new("plan.rejected", e.to_string()))?;
     result.snapshot.win_space_maps_to_shift = win_space_maps_to_shift;
 
-    let task = remap::read_task_status(root);
     let remap_actions = actions.remap_status(root);
+    let task = remap::read_task_status_with_action_status(root, &remap_actions);
     let conflicts = InputMethodPlanner::detect_conflicts(&result.snapshot, Some(task.installed));
     let mut payload = serde_json::to_value(&result)?;
     payload["conflicts"] = serde_json::to_value(conflicts)?;
@@ -791,11 +806,678 @@ fn parse_hotkey_value(value: &Value, name: &str) -> anyhow::Result<SwitchHotkey>
     }
 }
 
+#[cfg(any(windows, test))]
+fn reject_production_remap_action<P: InputMethodPlatform>(
+    root: &Path,
+    command: &str,
+    args: &Map<String, Value>,
+    platform: &P,
+) -> anyhow::Result<Value> {
+    if !platform.is_supported() {
+        return Err(RuntimeError::new("plan.rejected", "输入法管理器仅支持 Windows。").into());
+    }
+    let confirmed = args
+        .get("confirmed")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if !confirmed {
+        return Err(RuntimeError::new(
+            "permission.required",
+            "执行受保护任务注册、迁移或卸载前需要用户明确确认。",
+        )
+        .into());
+    }
+    let msg = format!(
+        "Win+Space 辅助按键由核心程序在当前用户会话维护（{}），已停用生产环境提权任务操作与 runas；请使用 winSpaceMapsToShift 设置开关。",
+        remap::MANAGED_BY_CORE_CODE
+    );
+    if root.is_absolute() && remap::reject_device_or_ads_path(root).is_ok() {
+        store::append_action_audit(
+            root,
+            &RemapActionAuditEntry {
+                timestamp: format_rfc3339_utc(SystemTime::now()),
+                action: command.to_owned(),
+                source_file_name: String::new(),
+                broker_file_name: String::new(),
+                result: "rejected".to_owned(),
+                detail: msg.clone(),
+            },
+        );
+    }
+    Err(RuntimeError::new("plan.rejected", msg).into())
+}
+
 fn read_options(args: &Map<String, Value>) -> InputMethodReadOptions {
     InputMethodReadOptions {
         include_all_keyboard_layouts: args
             .get("includeAllKeyboardLayouts")
             .and_then(Value::as_bool)
             .unwrap_or(false),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::InputMethodInfo;
+    use crate::remap::{BrokerLaunchError, BrokerLaunchSpec, BrokerLauncher, UserIdentityProvider};
+    use crate::tip::{Guid, TipKind};
+    use serde_json::json;
+    use std::cell::RefCell;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    const EN_US: &str = "0409:00000409";
+    const ZH_CN_KB: &str = "0804:00000804";
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(prefix: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(1);
+            let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "mpt-ime-runtime-{prefix}-{}-{seq}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).expect("create temp fixture dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct FakePlatform {
+        snapshot: RefCell<InputMethodSnapshot>,
+    }
+
+    impl FakePlatform {
+        fn sample() -> Self {
+            Self {
+                snapshot: RefCell::new(InputMethodSnapshot {
+                    platform: "windows".to_owned(),
+                    enabled: vec![
+                        InputMethodInfo {
+                            tip_string: ZH_CN_KB.to_owned(),
+                            language_id: 0x0804,
+                            language_name: "中文(简体)".to_owned(),
+                            display_name: "中文(简体) - 美式键盘".to_owned(),
+                            kind: TipKind::KeyboardLayout,
+                            is_enabled: true,
+                            is_default: true,
+                            processor_clsid: Guid::EMPTY,
+                            profile_guid: Guid::EMPTY,
+                            keyboard_layout_id: 0x0000_0804,
+                        },
+                        InputMethodInfo {
+                            tip_string: EN_US.to_owned(),
+                            language_id: 0x0409,
+                            language_name: "英语(美国)".to_owned(),
+                            display_name: "美式键盘".to_owned(),
+                            kind: TipKind::KeyboardLayout,
+                            is_enabled: true,
+                            is_default: false,
+                            processor_clsid: Guid::EMPTY,
+                            profile_guid: Guid::EMPTY,
+                            keyboard_layout_id: 0x0000_0409,
+                        },
+                    ],
+                    available: Vec::new(),
+                    default_tip_string: Some(ZH_CN_KB.to_owned()),
+                    hotkeys: SwitchHotkeys::WINDOWS_DEFAULT,
+                    win_space_maps_to_shift: false,
+                }),
+            }
+        }
+    }
+
+    impl InputMethodPlatform for FakePlatform {
+        fn is_supported(&self) -> bool {
+            true
+        }
+
+        fn read_snapshot(
+            &self,
+            _options: InputMethodReadOptions,
+        ) -> anyhow::Result<InputMethodSnapshot> {
+            Ok(self.snapshot.borrow().clone())
+        }
+
+        fn enable(&self, _tip_string: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn disable(&self, _tip_string: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn write_enabled_order(&self, _enabled_tip_strings: &[String]) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn set_default(&self, _tip_string: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn set_hotkeys(&self, hotkeys: SwitchHotkeys) -> anyhow::Result<()> {
+            self.snapshot.borrow_mut().hotkeys = hotkeys;
+            Ok(())
+        }
+
+        fn notify_changed(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct ForbidElevationLauncher {
+        calls: AtomicUsize,
+    }
+
+    impl ForbidElevationLauncher {
+        fn new() -> Self {
+            Self {
+                calls: AtomicUsize::new(0),
+            }
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(Ordering::Acquire)
+        }
+    }
+
+    impl BrokerLauncher for ForbidElevationLauncher {
+        fn launch_elevated_gui(
+            &self,
+            _spec: &BrokerLaunchSpec,
+            _cancel: Option<&AtomicBool>,
+        ) -> Result<i32, BrokerLaunchError> {
+            self.calls.fetch_add(1, Ordering::AcqRel);
+            Err(BrokerLaunchError::Failed(
+                "elevation must never be requested".to_owned(),
+            ))
+        }
+    }
+
+    struct FakeIdentity;
+
+    impl UserIdentityProvider for FakeIdentity {
+        fn current_user_sid(&self) -> anyhow::Result<String> {
+            Ok("S-1-5-21-100-200-300-1001".to_owned())
+        }
+
+        fn verify_file_owner(&self, _path: &Path, _expected_sid: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn write_pe(path: &Path, subsystem: u16) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("create pe parent");
+        }
+        let mut bytes = vec![0u8; 256];
+        bytes[0] = b'M';
+        bytes[1] = b'Z';
+        let pe_offset: u32 = 0x40;
+        bytes[0x3C..0x40].copy_from_slice(&pe_offset.to_le_bytes());
+        let off = pe_offset as usize;
+        bytes[off..off + 4].copy_from_slice(b"PE\0\0");
+        let opt = off + 24;
+        bytes[opt..opt + 2].copy_from_slice(&0x010Bu16.to_le_bytes());
+        bytes[opt + 68..opt + 70].copy_from_slice(&subsystem.to_le_bytes());
+        fs::write(path, bytes).expect("write pe fixture");
+    }
+
+    fn write_enrolled_fixture(
+        root: &Path,
+        marker_bytes: &[u8],
+        create_maintenance_exe: bool,
+        remap_subsystem: Option<u16>,
+    ) -> (PathBuf, PathBuf, ActionHostLayout, ActionPolicy) {
+        let maint_dir = root
+            .join("ProgramFiles")
+            .join("MyPowerTools")
+            .join(remap::MAINTENANCE_DIR_NAME);
+        fs::create_dir_all(&maint_dir).expect("create maintenance dir");
+        fs::write(maint_dir.join(remap::MAINTENANCE_ENROLLED_FILE_NAME), marker_bytes)
+            .expect("write enrolled.json");
+        let maint_exe = maint_dir.join(remap::MAINTENANCE_EXECUTABLE_FILE_NAME);
+        if create_maintenance_exe {
+            fs::write(&maint_exe, b"protected-maintenance-fixture").expect("write maintenance exe");
+        }
+        let protected_host = root
+            .join("ProgramFiles")
+            .join("MyPowerTools")
+            .join("InputRemap")
+            .join(remap::HOST_FILE_NAME);
+        let remap_exe = root.join("Install").join(remap::RUST_REMAP_FILE_NAME);
+        let remap_executable = remap_subsystem.map(|subsystem| {
+            write_pe(&remap_exe, subsystem);
+            remap_exe.clone()
+        });
+        let hosts = ActionHostLayout {
+            remap_executable,
+            broker_executable: None,
+            legacy_remap_executable: None,
+            legacy_broker_executable: None,
+            protected_host_path: Some(protected_host),
+        };
+        let policy = ActionPolicy {
+            require_windows: false,
+            require_gui_pe: true,
+            require_trusted_location: false,
+            require_user_identity: true,
+            reparse_stop_root: Some(root.to_path_buf()),
+            request_timeout: Duration::from_secs(10),
+        };
+        (maint_dir, maint_exe, hosts, policy)
+    }
+
+    #[test]
+    fn core_managed_remap_never_requests_elevation() {
+        let dir = TempDir::new("core-managed");
+        let data_root = dir.0.join("data");
+        fs::create_dir_all(&data_root).expect("create data root");
+        let (_, maint_exe, hosts, policy) = write_enrolled_fixture(
+            &dir.0,
+            br#"{"schema":1,"enrolled":true}"#,
+            true,
+            Some(remap::IMAGE_SUBSYSTEM_WINDOWS_GUI),
+        );
+        let launcher = ForbidElevationLauncher::new();
+        let identity = FakeIdentity;
+        let platform = FakePlatform::sample();
+        let ctx = ActionExecutionContext {
+            hosts: &hosts,
+            policy: &policy,
+            launcher: &launcher,
+            identity: &identity,
+        };
+
+        let status = execute_with_platform_and_actions(
+            &data_root,
+            COMMAND_REMAP_STATUS,
+            json!({}),
+            &platform,
+            false,
+            Some(&ctx),
+        )
+        .expect("remap status");
+        assert_eq!(status["remapActions"]["state"], "installed-rust");
+        assert_eq!(status["remapActions"]["installed"], true);
+        assert_eq!(status["remapActions"]["migrationRequired"], false);
+        assert_eq!(status["remapActions"]["remapAvailable"], true);
+        assert_eq!(status["remapActions"]["brokerAvailable"], false);
+        assert_eq!(status["remapActions"]["toggleAction"]["enabled"], true);
+        assert_eq!(
+            status["remapActions"]["protectedHostPath"],
+            maint_exe.display().to_string()
+        );
+        for action_key in ["installAction", "migrateAction", "uninstallAction"] {
+            assert_eq!(status["remapActions"][action_key]["enabled"], false);
+            assert_eq!(
+                status["remapActions"][action_key]["reasonCode"],
+                remap::MANAGED_BY_CORE_CODE
+            );
+        }
+        assert_eq!(status["winSpaceTask"]["installed"], true);
+        assert_eq!(status["winSpaceTask"]["statePresent"], false);
+
+        for command in [
+            COMMAND_REMAP_INSTALL,
+            COMMAND_REMAP_MIGRATE,
+            COMMAND_REMAP_UNINSTALL,
+        ] {
+            let err = execute_with_platform_and_actions(
+                &data_root,
+                command,
+                json!({ "confirmed": true }),
+                &platform,
+                false,
+                Some(&ctx),
+            )
+            .expect_err("core-managed remap must reject privileged task commands");
+            assert_eq!(
+                err.downcast_ref::<RuntimeError>().expect("runtime error").code,
+                "plan.rejected"
+            );
+            assert!(err.to_string().contains(remap::MANAGED_BY_CORE_CODE));
+
+            let args_unconfirmed = parse_args_object(json!({ "confirmed": false })).unwrap();
+            let consent_err =
+                reject_production_remap_action(&data_root, command, &args_unconfirmed, &platform)
+                    .expect_err("consent check must remain enforced");
+            assert_eq!(
+                consent_err
+                    .downcast_ref::<RuntimeError>()
+                    .expect("runtime error")
+                    .code,
+                "permission.required"
+            );
+
+            let args_confirmed = parse_args_object(json!({ "confirmed": true })).unwrap();
+            let prod_err =
+                reject_production_remap_action(&data_root, command, &args_confirmed, &platform)
+                    .expect_err("production remap action must never request elevation");
+            assert_eq!(
+                prod_err
+                    .downcast_ref::<RuntimeError>()
+                    .expect("runtime error")
+                    .code,
+                "plan.rejected"
+            );
+            assert!(prod_err.to_string().contains(remap::MANAGED_BY_CORE_CODE));
+        }
+
+        // Direct remap action API also refuses to invoke any broker when enrolled.
+        let remap_src = hosts.remap_executable.clone().expect("remap executable");
+        let direct_unconfirmed = remap::execute_remap_action(
+            &remap::RemapActionRequest::Install {
+                data_root: data_root.clone(),
+                source_path: remap_src.clone(),
+                reason: "test".to_owned(),
+            },
+            &hosts,
+            &policy,
+            &launcher,
+            &identity,
+            false,
+            None,
+        )
+        .expect_err("missing confirmation rejected");
+        assert_eq!(
+            direct_unconfirmed
+                .downcast_ref::<RuntimeError>()
+                .expect("runtime error")
+                .code,
+            "permission.required"
+        );
+        let direct_err = remap::execute_remap_action(
+            &remap::RemapActionRequest::Install {
+                data_root: data_root.clone(),
+                source_path: remap_src,
+                reason: "test".to_owned(),
+            },
+            &hosts,
+            &policy,
+            &launcher,
+            &identity,
+            true,
+            None,
+        )
+        .expect_err("direct broker call must be rejected in enrolled fixture");
+        assert_eq!(
+            direct_err
+                .downcast_ref::<RuntimeError>()
+                .expect("runtime error")
+                .code,
+            "plan.rejected"
+        );
+        assert_eq!(launcher.calls(), 0);
+
+        // Production launcher and legacy task wrappers never trigger ShellExecute runas or schtasks.
+        let spec = BrokerLaunchSpec {
+            executable: dir.0.join(remap::RUST_BROKER_FILE_NAME),
+            args: vec!["input-remap".to_owned(), "uninstall".to_owned()],
+            working_dir: dir.0.clone(),
+            timeout: Duration::from_secs(5),
+        };
+        assert!(matches!(
+            remap::WindowsShellExecuteBrokerLauncher.launch_elevated_gui(&spec, None),
+            Err(BrokerLaunchError::Failed(_))
+        ));
+        assert!(remap::windows::enable_task().is_err());
+        assert!(remap::windows::disable_task().is_err());
+        assert!(remap::windows::run_task().is_err());
+        assert!(
+            remap::windows::install_task(&data_root, &hosts.remap_executable.clone().unwrap())
+                .is_err()
+        );
+        assert!(remap::windows::uninstall_task(&data_root).is_err());
+        #[cfg(windows)]
+        assert!(remap::windows::run_schtasks(&["/Query"]).is_err());
+    }
+
+    #[test]
+    fn enrolled_fixture_toggles_without_broker() {
+        let dir = TempDir::new("enrolled-toggle");
+        let data_root = dir.0.join("data");
+        fs::create_dir_all(&data_root).expect("create data root");
+        let (_, _, mut hosts, policy) = write_enrolled_fixture(
+            &dir.0,
+            br#"{"schema":1,"enrolled":true}"#,
+            true,
+            Some(remap::IMAGE_SUBSYSTEM_WINDOWS_GUI),
+        );
+
+        // Seed legacy .NET remnants and stale task metadata; core-managed toggle must ignore them.
+        let legacy_remap = dir.0.join("Install").join(remap::HOST_FILE_NAME);
+        let legacy_broker = dir.0.join("Install").join(remap::LEGACY_BROKER_FILE_NAME);
+        write_pe(&legacy_remap, remap::IMAGE_SUBSYSTEM_WINDOWS_GUI);
+        write_pe(&legacy_broker, remap::IMAGE_SUBSYSTEM_WINDOWS_GUI);
+        hosts.legacy_remap_executable = Some(legacy_remap.clone());
+        hosts.legacy_broker_executable = Some(legacy_broker);
+        let stale_state = remap::build_task_state(&legacy_remap, 256, 12345);
+        store::write_task_state(&data_root, &stale_state).expect("write stale task state");
+
+        let launcher = ForbidElevationLauncher::new();
+        let identity = FakeIdentity;
+        let platform = FakePlatform::sample();
+        let ctx = ActionExecutionContext {
+            hosts: &hosts,
+            policy: &policy,
+            launcher: &launcher,
+            identity: &identity,
+        };
+
+        let snap = execute_with_platform_and_actions(
+            &data_root,
+            COMMAND_SNAPSHOT,
+            json!({}),
+            &platform,
+            false,
+            Some(&ctx),
+        )
+        .expect("snapshot");
+        assert_eq!(snap["remapActions"]["state"], "installed-rust");
+        assert_eq!(snap["remapActions"]["installed"], true);
+        assert_eq!(snap["remapActions"]["migrationRequired"], false);
+        assert_eq!(snap["remapActions"]["brokerAvailable"], false);
+        assert_eq!(snap["remapActions"]["toggleAction"]["enabled"], true);
+        assert_eq!(snap["winSpaceTask"]["installed"], true);
+        assert!(
+            snap["conflicts"]
+                .as_array()
+                .expect("conflicts array")
+                .iter()
+                .all(|c| c["kind"] != "win-space-task-not-installed")
+        );
+
+        // Toggle on with no broker present.
+        let on = execute_with_platform_and_actions(
+            &data_root,
+            COMMAND_APPLY,
+            json!({
+                "expectedWinSpaceMapsToShift": false,
+                "enabledTipStrings": [ZH_CN_KB, EN_US],
+                "defaultTipString": ZH_CN_KB,
+                "languageHotkey": "left-alt-shift",
+                "layoutHotkey": "ctrl-shift",
+                "winSpaceMapsToShift": true
+            }),
+            &platform,
+            false,
+            Some(&ctx),
+        )
+        .expect("toggle on without broker");
+        assert_eq!(on["snapshot"]["winSpaceMapsToShift"], true);
+        assert_eq!(on["remapActions"]["state"], "installed-rust");
+        assert_eq!(on["winSpaceTask"]["installed"], true);
+        assert!(
+            on["conflicts"]
+                .as_array()
+                .expect("conflicts array")
+                .iter()
+                .all(|c| c["kind"] != "win-space-task-not-installed")
+        );
+        assert_eq!(store::read_win_space_maps_to_shift(&data_root), Some(true));
+        let on_backup = on["backupPath"].as_str().expect("backup path").to_owned();
+
+        // Toggle back off with no broker present.
+        let off = execute_with_platform_and_actions(
+            &data_root,
+            COMMAND_APPLY,
+            json!({
+                "expectedWinSpaceMapsToShift": true,
+                "enabledTipStrings": [ZH_CN_KB, EN_US],
+                "defaultTipString": ZH_CN_KB,
+                "languageHotkey": "left-alt-shift",
+                "layoutHotkey": "ctrl-shift",
+                "winSpaceMapsToShift": false
+            }),
+            &platform,
+            false,
+            Some(&ctx),
+        )
+        .expect("toggle off without broker");
+        assert_eq!(off["snapshot"]["winSpaceMapsToShift"], false);
+        assert_eq!(store::read_win_space_maps_to_shift(&data_root), Some(false));
+        let off_backup = off["backupPath"].as_str().expect("backup path").to_owned();
+
+        // Rollback restores canonical toggle state without any broker or elevation.
+        let restored = execute_with_platform_and_actions(
+            &data_root,
+            COMMAND_ROLLBACK,
+            json!({
+                "backupPath": off_backup,
+                "restoreWinSpace": true,
+                "expectedWinSpaceMapsToShift": false
+            }),
+            &platform,
+            false,
+            Some(&ctx),
+        )
+        .expect("rollback toggle without broker");
+        assert_eq!(restored["snapshot"]["winSpaceMapsToShift"], true);
+        assert_eq!(store::read_win_space_maps_to_shift(&data_root), Some(true));
+        assert_ne!(on_backup, off_backup);
+        assert_eq!(launcher.calls(), 0);
+    }
+
+    #[test]
+    fn enrollment_requires_exact_schema_marker_and_protected_executable() {
+        for (label, marker, has_exe, remap_sub, expected_state, expected_installed, expected_managed) in [
+            (
+                "enrolled-false",
+                &br#"{"schema":1,"enrolled":false}"#[..],
+                true,
+                Some(remap::IMAGE_SUBSYSTEM_WINDOWS_GUI),
+                crate::models::RemapInstallState::BrokerMissing,
+                false,
+                false,
+            ),
+            (
+                "wrong-schema-version",
+                &br#"{"schema":2,"enrolled":true}"#[..],
+                true,
+                Some(remap::IMAGE_SUBSYSTEM_WINDOWS_GUI),
+                crate::models::RemapInstallState::BrokerMissing,
+                false,
+                false,
+            ),
+            (
+                "string-schema",
+                &br#"{"schema":"1","enrolled":true}"#[..],
+                true,
+                Some(remap::IMAGE_SUBSYSTEM_WINDOWS_GUI),
+                crate::models::RemapInstallState::BrokerMissing,
+                false,
+                false,
+            ),
+            (
+                "string-enrolled",
+                &br#"{"schema":1,"enrolled":"true"}"#[..],
+                true,
+                Some(remap::IMAGE_SUBSYSTEM_WINDOWS_GUI),
+                crate::models::RemapInstallState::BrokerMissing,
+                false,
+                false,
+            ),
+            (
+                "missing-maintenance-exe",
+                &br#"{"schema":1,"enrolled":true}"#[..],
+                false,
+                Some(remap::IMAGE_SUBSYSTEM_WINDOWS_GUI),
+                crate::models::RemapInstallState::BrokerMissing,
+                false,
+                false,
+            ),
+            (
+                "missing-remap-sibling",
+                &br#"{"schema":1,"enrolled":true}"#[..],
+                true,
+                None,
+                crate::models::RemapInstallState::RemapMissing,
+                false,
+                true,
+            ),
+            (
+                "console-remap-sibling",
+                &br#"{"schema":1,"enrolled":true}"#[..],
+                true,
+                Some(3),
+                crate::models::RemapInstallState::UntrustedHost,
+                false,
+                true,
+            ),
+            (
+                "bom-enrolled-valid",
+                "\u{feff}{\"schema\":1,\"enrolled\":true}".as_bytes(),
+                true,
+                Some(remap::IMAGE_SUBSYSTEM_WINDOWS_GUI),
+                crate::models::RemapInstallState::InstalledRust,
+                true,
+                true,
+            ),
+        ] {
+            let dir = TempDir::new(label);
+            let data_root = dir.0.join("data");
+            fs::create_dir_all(&data_root).expect("create data root");
+            let (_, _, hosts, policy) =
+                write_enrolled_fixture(&dir.0, marker, has_exe, remap_sub);
+            let status = remap::evaluate_action_status(&data_root, &hosts, &policy);
+            assert_eq!(status.state, expected_state, "case={label}");
+            assert_eq!(status.installed, expected_installed, "case={label}");
+            assert_eq!(remap::is_managed_by_core(&status), expected_managed, "case={label}");
+            assert_eq!(status.toggle_action.enabled, expected_installed, "case={label}");
+        }
+
+        #[cfg(unix)]
+        {
+            let dir = TempDir::new("symlink-marker");
+            let data_root = dir.0.join("data");
+            fs::create_dir_all(&data_root).expect("create data root");
+            let real_marker = dir.0.join("real-enrolled.json");
+            fs::write(&real_marker, br#"{"schema":1,"enrolled":true}"#).expect("write real marker");
+            let (maint_dir, _, hosts, policy) = write_enrolled_fixture(
+                &dir.0,
+                br#"{"schema":1,"enrolled":false}"#,
+                true,
+                Some(remap::IMAGE_SUBSYSTEM_WINDOWS_GUI),
+            );
+            let marker_path = maint_dir.join(remap::MAINTENANCE_ENROLLED_FILE_NAME);
+            fs::remove_file(&marker_path).expect("remove marker");
+            std::os::unix::fs::symlink(&real_marker, &marker_path).expect("symlink marker");
+            let status = remap::evaluate_action_status(&data_root, &hosts, &policy);
+            assert_eq!(status.state, crate::models::RemapInstallState::UntrustedHost);
+            assert!(!status.installed);
+            assert!(!status.toggle_action.enabled);
+        }
     }
 }

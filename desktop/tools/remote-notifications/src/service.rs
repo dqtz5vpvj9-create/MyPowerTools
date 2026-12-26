@@ -20,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 use crate::model::{
     BannerPreview, DEFAULT_PIPE_NAME, DEFAULT_POLL_INTERVAL_SECONDS, MODULE_ID, PRIMARY_ROUTE_ID,
     RemoteNotificationRecord, RemoteNotificationSettings, SERVICE_UNIT_ID, SeenIdRing, TOOL_ID,
-    build_error_summary_zh, command_descriptors, extract_label, format_display_message,
+    attach_quoted_request, build_error_summary_zh, command_descriptors, extract_label,
     format_timeline_text, is_chip_label, is_claude_task_notification, is_system_health_record,
     is_task_completed_record, is_visible_inbox_record, matches_search, normalize_toast_text,
     parse_activation_uri, parse_timestamp_epoch_ms, resolve_session_chain, sanitize_signature,
@@ -43,6 +43,13 @@ const MAX_FRAME_BYTES: usize = 1024 * 1024;
 const FRAME_IO_TIMEOUT: Duration = Duration::from_secs(5);
 const SERVICE_POLL_DEADLINE: Duration = Duration::from_secs(105);
 const EVENT_CHANNEL_CAPACITY: usize = 256;
+const HOST_OUTPUT_LIMIT_BYTES: usize = 3 * 1024 * 1024;
+const STATE_PAYLOAD_BUDGET_BYTES: usize = HOST_OUTPUT_LIMIT_BYTES / 2;
+const NEXT_OFFSET_RESERVE_BYTES: usize = 24;
+const OVERSIZED_PREVIEW_MAX_BYTES: usize = 64 * 1024;
+const OVERSIZED_PREVIEW_SUFFIX_COMPACT: &str = "…（内容较长，仅显示预览）";
+const OVERSIZED_PREVIEW_SUFFIX: &str = "\n\n…（内容较长，仅显示预览）";
+const OVERSIZED_PREVIEW_NOTICE: &str = "该条通知内容较长，此处仅显示预览。";
 
 /// Asynchronous push event delivered to host subscribers when new records are
 /// accepted, inbox history is cleared, or service connectivity transitions.
@@ -490,7 +497,10 @@ pub async fn execute(root: &Path, command: &str, args: Value) -> Result<Value> {
     match cmd.as_str() {
         "ping" => Ok(json!({ "pong": true })),
 
-        "state" | "get_state" | "remote-notifications.state" => build_state_payload(&state),
+        "state" | "get_state" | "remote-notifications.state" => {
+            let offset = parse_message_offset(&args)?;
+            build_state_payload_at_offset(&state, offset)
+        }
 
         "android-tools.notifications.open-inbox" => {
             let mut payload = build_state_payload(&state)?;
@@ -1713,7 +1723,130 @@ fn is_service_active(state: &RootState) -> bool {
         .unwrap_or(false)
 }
 
+fn parse_message_offset(args: &Value) -> Result<usize> {
+    match args.get("messageOffset") {
+        None | Some(Value::Null) => Ok(0),
+        Some(Value::Number(n)) => {
+            let raw = n
+                .as_u64()
+                .ok_or_else(|| anyhow!("Invalid integer argument 'messageOffset'."))?;
+            Ok(usize::try_from(raw).unwrap_or(usize::MAX))
+        }
+        Some(_) => bail!("Invalid integer argument 'messageOffset'."),
+    }
+}
+
+struct ByteCounter(usize);
+
+impl std::io::Write for ByteCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn json_byte_len(value: &Value) -> Result<usize> {
+    let mut counter = ByteCounter(0);
+    serde_json::to_writer(&mut counter, value)?;
+    Ok(counter.0)
+}
+
+fn json_escaped_str_len(s: &str) -> usize {
+    let mut total = 2usize;
+    for b in s.bytes() {
+        total = total.saturating_add(match b {
+            b'"' | b'\\' | b'\x08' | b'\x0c' | b'\n' | b'\r' | b'\t' => 2,
+            0x00..=0x1f => 6,
+            _ => 1,
+        });
+    }
+    total
+}
+
+fn json_escaped_str_len_exceeds(s: &str, limit: usize) -> bool {
+    let mut total = 2usize;
+    if total > limit {
+        return true;
+    }
+    for b in s.bytes() {
+        total = total.saturating_add(match b {
+            b'"' | b'\\' | b'\x08' | b'\x0c' | b'\n' | b'\r' | b'\t' => 2,
+            0x00..=0x1f => 6,
+            _ => 1,
+        });
+        if total > limit {
+            return true;
+        }
+    }
+    false
+}
+
+fn record_metadata_len(rec: &RemoteNotificationRecord) -> usize {
+    rec.id
+        .len()
+        .saturating_add(rec.channel.len())
+        .saturating_add(rec.icon.len())
+        .saturating_add(rec.timestamp.len())
+        .saturating_add(rec.server_timestamp.len())
+        .saturating_add(rec.session_id.len())
+        .saturating_add(rec.session_name.len())
+        .saturating_add(rec.source_client.len())
+        .saturating_add(rec.source_event_id.len())
+        .saturating_add(rec.source_message_id.len())
+        .saturating_add(rec.content_kind.len())
+        .saturating_add(rec.stop_reason.len())
+}
+
+fn extract_label_slice(message: &str) -> &str {
+    let bytes = message.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'[' {
+            let is_line_start = i == 0 || bytes[i - 1] == b'\n' || bytes[i - 1] == b'\r';
+            if is_line_start
+                && let Some(rel_close) = message[i + 1..].find(']')
+                && rel_close > 0
+            {
+                return &message[i + 1..i + 1 + rel_close];
+            }
+        }
+        i += 1;
+    }
+    crate::model::UNLABELED
+}
+
+fn truncate_utf8_for_json_budget(s: &str, max_json_bytes: usize) -> (&str, bool) {
+    let mut used = 0usize;
+    let mut end = 0usize;
+    for (idx, ch) in s.char_indices() {
+        let esc_len = match ch {
+            '"' | '\\' | '\x08' | '\x0c' | '\n' | '\r' | '\t' => 2,
+            '\0'..='\x1f' => 6,
+            _ => ch.len_utf8(),
+        };
+        if used.saturating_add(esc_len) > max_json_bytes {
+            return (&s[..end], true);
+        }
+        used += esc_len;
+        end = idx + ch.len_utf8();
+    }
+    (s, false)
+}
+
+fn truncate_owned_for_json(s: &str, max_json_bytes: usize) -> String {
+    let (prefix, _cut) = truncate_utf8_for_json_budget(s, max_json_bytes);
+    prefix.to_owned()
+}
+
 fn build_state_payload(state: &RootState) -> Result<Value> {
+    build_state_payload_at_offset(state, 0)
+}
+
+fn build_state_payload_at_offset(state: &RootState, message_offset: usize) -> Result<Value> {
     let settings_validation = state.settings.load_validation();
     let (settings, settings_valid, settings_error) = match settings_validation {
         Ok(s) => (s, true, String::new()),
@@ -1749,12 +1882,8 @@ fn build_state_payload(state: &RootState) -> Result<Value> {
         }
     }
 
-    let messages_json: Vec<Value> = snapshot
-        .messages_oldest_first
-        .iter()
-        .rev()
-        .map(|rec| enrich_record_json(rec, &unread_set))
-        .collect();
+    let message_total = snapshot.messages_oldest_first.len();
+    let effective_offset = message_offset.min(message_total);
 
     let chip_labels: Vec<String> = snapshot
         .known_labels
@@ -1779,18 +1908,42 @@ fn build_state_payload(state: &RootState) -> Result<Value> {
     let status_json = build_module_status(state, &snapshot, &delivery, settings_valid);
 
     let system_health_json = latest_health.map(|h| {
-        json!({
-            "message": h.message,
-            "recovered": h.message.contains("健康恢复"),
-            "timestamp": h.sort_timestamp(),
-        })
+        let recovered = h.message.contains("健康恢复");
+        if json_escaped_str_len_exceeds(&h.message, OVERSIZED_PREVIEW_MAX_BYTES) {
+            let suffix_bytes = json_escaped_str_len(OVERSIZED_PREVIEW_SUFFIX);
+            let (prefix, _cut) = truncate_utf8_for_json_budget(
+                &h.message,
+                OVERSIZED_PREVIEW_MAX_BYTES.saturating_sub(suffix_bytes),
+            );
+            let suffix = if prefix.is_empty() {
+                OVERSIZED_PREVIEW_SUFFIX_COMPACT
+            } else {
+                OVERSIZED_PREVIEW_SUFFIX
+            };
+            json!({
+                "message": format!("{prefix}{suffix}"),
+                "recovered": recovered,
+                "timestamp": h.sort_timestamp(),
+                "truncated": true,
+                "originalMessageBytes": h.message.len(),
+            })
+        } else {
+            json!({
+                "message": h.message,
+                "recovered": recovered,
+                "timestamp": h.sort_timestamp(),
+            })
+        }
     });
 
-    Ok(json!({
+    let mut payload = json!({
         "toolId": TOOL_ID,
         "moduleId": MODULE_ID,
         "dataDirectory": state.root.to_string_lossy(),
-        "messages": messages_json,
+        "messages": [],
+        "messageOffset": effective_offset,
+        "nextMessageOffset": Value::Null,
+        "messageTotal": message_total,
         "knownLabels": snapshot.known_labels,
         "chipLabels": chip_labels,
         "filterLabel": snapshot.filter_label,
@@ -1823,12 +1976,183 @@ fn build_state_payload(state: &RootState) -> Result<Value> {
             "pollIntervalSeconds": settings.poll_interval_seconds,
             "waterline": waterline,
             "seenCount": snapshot.seen_message_ids.len(),
-            "historyCount": snapshot.messages_oldest_first.len(),
+            "historyCount": message_total,
             "serviceActive": is_service_active(state),
         },
         "status": status_json,
         "commands": command_descriptors(),
-    }))
+    });
+
+    let base_bytes = json_byte_len(&payload)?;
+    let reserved = base_bytes.saturating_add(NEXT_OFFSET_RESERVE_BYTES);
+    let remaining = STATE_PAYLOAD_BUDGET_BYTES.saturating_sub(reserved);
+    let mut messages_json = Vec::new();
+    let mut messages_bytes = 0usize;
+
+    if effective_offset < message_total {
+        for rec in snapshot
+            .messages_oldest_first
+            .iter()
+            .rev()
+            .skip(effective_offset)
+        {
+            let sep_bytes = usize::from(!messages_json.is_empty());
+            let avail = remaining.saturating_sub(messages_bytes.saturating_add(sep_bytes));
+            let exceeds_avail = json_escaped_str_len_exceeds(&rec.message, avail)
+                || record_metadata_len(rec) > avail;
+
+            if !messages_json.is_empty() && (exceeds_avail || rec.message.len() > avail / 2) {
+                break;
+            }
+
+            let (item_val, item_bytes) = if exceeds_avail
+                || (messages_json.is_empty()
+                    && json_escaped_str_len_exceeds(&rec.message, avail / 2)
+                    && rec.message.trim().len() > avail / 2)
+            {
+                let preview = build_oversized_preview_json(rec, &unread_set, avail);
+                let bytes = json_byte_len(&preview)?;
+                (preview, bytes)
+            } else {
+                let enriched = enrich_record_json(rec, &unread_set);
+                let bytes = json_byte_len(&enriched)?;
+                if bytes <= avail {
+                    (enriched, bytes)
+                } else if !messages_json.is_empty() {
+                    break;
+                } else {
+                    let preview = build_oversized_preview_json(rec, &unread_set, avail);
+                    let pbytes = json_byte_len(&preview)?;
+                    (preview, pbytes)
+                }
+            };
+
+            messages_bytes = messages_bytes.saturating_add(sep_bytes.saturating_add(item_bytes));
+            messages_json.push(item_val);
+        }
+    }
+
+    let next_offset = effective_offset.saturating_add(messages_json.len());
+    let next_message_offset = (next_offset < message_total).then_some(next_offset);
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("messages".into(), Value::Array(messages_json));
+        obj.insert("nextMessageOffset".into(), json!(next_message_offset));
+    }
+
+    Ok(payload)
+}
+
+fn build_oversized_preview_json(
+    rec: &RemoteNotificationRecord,
+    unread: &HashSet<&str>,
+    budget: usize,
+) -> Value {
+    let stable_id = rec.stable_id();
+    let fallback_id = rec.fallback_id();
+    let label_raw = extract_label_slice(&rec.message);
+    let is_unread = unread.contains(label_raw);
+    let is_claude_task = label_raw == crate::model::CLAUDE_TASK_LABEL;
+    let is_system_health = is_system_health_record(rec);
+    let epoch_ms = parse_timestamp_epoch_ms(rec.sort_timestamp());
+    let has_custom_channel = !rec.channel.trim().is_empty() && rec.channel != "default";
+
+    let text_budget = (budget / 6).min(OVERSIZED_PREVIEW_MAX_BYTES);
+    let meta_field_budget = (budget / 24).clamp(64, 4 * 1024);
+
+    let label = truncate_owned_for_json(label_raw, meta_field_budget.min(512));
+    let channel = truncate_owned_for_json(&rec.channel, meta_field_budget);
+    let icon = truncate_owned_for_json(&rec.icon, meta_field_budget.min(256));
+    let timestamp = truncate_owned_for_json(&rec.timestamp, meta_field_budget.min(256));
+    let server_timestamp =
+        truncate_owned_for_json(&rec.server_timestamp, meta_field_budget.min(256));
+    let session_id = truncate_owned_for_json(&rec.session_id, meta_field_budget);
+    let session_name = truncate_owned_for_json(&rec.session_name, meta_field_budget);
+    let session_display_text = if rec.session_name.len() <= meta_field_budget
+        && rec.session_id.len() <= meta_field_budget
+    {
+        truncate_owned_for_json(&session_display(rec), meta_field_budget)
+    } else if !session_name.trim().is_empty() {
+        session_name.clone()
+    } else {
+        session_id.clone()
+    };
+    let source_client = truncate_owned_for_json(&rec.source_client, meta_field_budget);
+    let source_event_id = truncate_owned_for_json(&rec.source_event_id, meta_field_budget);
+    let source_message_id = truncate_owned_for_json(&rec.source_message_id, meta_field_budget);
+    let content_kind = truncate_owned_for_json(&rec.content_kind, meta_field_budget.min(256));
+    let stop_reason = truncate_owned_for_json(&rec.stop_reason, meta_field_budget.min(256));
+
+    let suffix_json_bytes = json_escaped_str_len(OVERSIZED_PREVIEW_SUFFIX);
+    let prefix_budget = text_budget.saturating_sub(suffix_json_bytes);
+    let (raw_prefix, _cut) = truncate_utf8_for_json_budget(&rec.message, prefix_budget);
+    let msg_suffix = if raw_prefix.is_empty() {
+        OVERSIZED_PREVIEW_SUFFIX_COMPACT
+    } else {
+        OVERSIZED_PREVIEW_SUFFIX
+    };
+    let preview_message = format!("{raw_prefix}{msg_suffix}");
+
+    let body_slice = if label_raw != crate::model::UNLABELED {
+        raw_prefix
+            .strip_prefix('[')
+            .and_then(|rest| rest.strip_prefix(label_raw))
+            .and_then(|rest| rest.strip_prefix(']'))
+            .map(str::trim_start)
+            .unwrap_or(raw_prefix)
+    } else {
+        raw_prefix
+    };
+    let body_suffix = if body_slice.is_empty() {
+        OVERSIZED_PREVIEW_SUFFIX_COMPACT
+    } else {
+        OVERSIZED_PREVIEW_SUFFIX
+    };
+    let preview_body = format!("{body_slice}{body_suffix}");
+
+    let mut obj = json!({
+        "id": rec.id,
+        "stableId": stable_id,
+        "fallbackId": fallback_id,
+        "channel": channel,
+        "hasCustomChannel": has_custom_channel,
+        "label": label,
+        "message": preview_message,
+        "displayMessage": preview_body.as_str(),
+        "bodyWithoutLabel": preview_body.as_str(),
+        "replyBody": preview_body.as_str(),
+        "quotedRequest": "",
+        "icon": icon,
+        "timestamp": timestamp,
+        "serverTimestamp": server_timestamp,
+        "epochMs": epoch_ms,
+        "sessionId": session_id,
+        "sessionName": session_name,
+        "sessionDisplay": session_display_text,
+        "sourceClient": source_client,
+        "sourceEventId": source_event_id,
+        "sourceMessageId": source_message_id,
+        "contentKind": content_kind,
+        "stopReason": stop_reason,
+        "isClaudeTask": is_claude_task,
+        "isSystemHealth": is_system_health,
+        "isUnread": is_unread,
+        "isPreview": true,
+        "truncated": true,
+        "originalMessageBytes": rec.message.len(),
+        "previewNotice": OVERSIZED_PREVIEW_NOTICE,
+    });
+
+    if json_byte_len(&obj).is_ok_and(|len| len > budget) {
+        let id_budget = (budget / 4).clamp(64, 4 * 1024);
+        let (id_trunc, id_was_cut) = truncate_utf8_for_json_budget(&rec.id, id_budget);
+        if id_was_cut && let Some(map) = obj.as_object_mut() {
+            map.insert("id".into(), json!(id_trunc));
+            map.insert("stableId".into(), json!(id_trunc));
+            map.insert("idTruncated".into(), json!(true));
+        }
+    }
+
+    obj
 }
 
 fn enrich_record_json(rec: &RemoteNotificationRecord, unread: &HashSet<&str>) -> Value {
@@ -1837,7 +2161,7 @@ fn enrich_record_json(rec: &RemoteNotificationRecord, unread: &HashSet<&str>) ->
     let label = extract_label(&rec.message);
     let parts = split_quoted_request(&rec.message);
     let body_without_label = strip_label_prefix(&parts.reply_body);
-    let display_message = format_display_message(&rec.message);
+    let display_message = attach_quoted_request(body_without_label, &parts.quoted_request);
     let epoch_ms = parse_timestamp_epoch_ms(rec.sort_timestamp());
     let has_custom_channel = !rec.channel.trim().is_empty() && rec.channel != "default";
     json!({
@@ -2998,5 +3322,252 @@ mod tests {
             }
         }
         assert_eq!(received_ids, vec!["t1", "t3"]);
+    }
+
+    #[tokio::test]
+    async fn large_inbox_pages_stay_below_host_limit() {
+        let tmp = TempDir::new("large_pages");
+        let root = tmp.path();
+        let state = root_state(root);
+
+        let chunk = "中文通知正文测试数据，包含标点与换行。\n".repeat(1800);
+        let mut records = Vec::with_capacity(23);
+        for idx in 0..20 {
+            let ts = format!("2026-06-01T00:{idx:02}:00Z");
+            records.push(RemoteNotificationRecord {
+                id: format!("cn-{idx:02}"),
+                channel: "default".to_owned(),
+                message: format!("[项目同步] 第 {idx:02} 条：{chunk}"),
+                icon: "info".to_owned(),
+                timestamp: ts.clone(),
+                server_timestamp: ts,
+                ..Default::default()
+            });
+        }
+        records.push(RemoteNotificationRecord {
+            id: "health-01".to_owned(),
+            channel: "default".to_owned(),
+            message: "[CHRS 健康恢复] 同步服务运行正常".to_owned(),
+            icon: "info".to_owned(),
+            timestamp: "2026-06-01T00:20:00Z".to_owned(),
+            server_timestamp: "2026-06-01T00:20:00Z".to_owned(),
+            source_client: "chris-health".to_owned(),
+            content_kind: "system_health".to_owned(),
+            ..Default::default()
+        });
+        let oversized_msg = format!(
+            "[超长报告] {}",
+            "这是一条超长中文通知用于验证预览截断与字节上限。\n".repeat(48_000)
+        );
+        assert!(oversized_msg.len() > HOST_OUTPUT_LIMIT_BYTES);
+        records.push(RemoteNotificationRecord {
+            id: "cn-oversized".to_owned(),
+            channel: "default".to_owned(),
+            message: oversized_msg.clone(),
+            icon: "info".to_owned(),
+            timestamp: "2026-06-01T00:21:00Z".to_owned(),
+            server_timestamp: "2026-06-01T00:21:00Z".to_owned(),
+            ..Default::default()
+        });
+        records.push(RemoteNotificationRecord {
+            id: "cn-newest".to_owned(),
+            channel: "default".to_owned(),
+            message: "[项目同步] 最新一条短消息".to_owned(),
+            icon: "info".to_owned(),
+            timestamp: "2026-06-01T00:22:00Z".to_owned(),
+            server_timestamp: "2026-06-01T00:22:00Z".to_owned(),
+            ..Default::default()
+        });
+
+        state.store.save_messages(&records).unwrap();
+        state
+            .store
+            .save_known_labels(&["项目同步".to_owned(), "超长报告".to_owned()])
+            .unwrap();
+        state
+            .status
+            .lock()
+            .unwrap()
+            .unread_labels
+            .insert("项目同步".to_owned());
+
+        let mut offset = 0usize;
+        let mut pages = 0usize;
+        let mut seen_ids = Vec::new();
+        let mut saw_oversized_preview = false;
+
+        loop {
+            assert!(pages <= records.len(), "pagination cursor did not terminate");
+            let page = execute(
+                root,
+                "remote-notifications.state",
+                json!({ "messageOffset": offset }),
+            )
+            .await
+            .unwrap();
+            let encoded = serde_json::to_vec(&page).unwrap();
+            assert!(encoded.len() <= STATE_PAYLOAD_BUDGET_BYTES);
+            assert!(encoded.len() < HOST_OUTPUT_LIMIT_BYTES);
+
+            assert_eq!(page["messageOffset"], offset);
+            assert_eq!(page["messageTotal"], 23);
+            assert_eq!(page["inboxSummary"]["messageCount"], 22);
+            assert_eq!(page["unreadLabels"], json!(["项目同步"]));
+            assert_eq!(page["subscription"]["historyCount"], 23);
+            assert!(
+                page["status"]["checks"][4]["detail"]
+                    .as_str()
+                    .unwrap()
+                    .contains("23")
+            );
+
+            let batch = page["messages"].as_array().unwrap();
+            assert!(!batch.is_empty(), "non-terminal page must advance");
+            for item in batch {
+                let id = item["id"].as_str().unwrap().to_owned();
+                if id == "cn-oversized" {
+                    saw_oversized_preview = true;
+                    assert_eq!(item["stableId"], "cn-oversized");
+                    let fb = item["fallbackId"].as_str().unwrap();
+                    assert!(fb.starts_with('n') && fb.len() == 25);
+                    assert_eq!(item["isPreview"], true);
+                    assert_eq!(item["truncated"], true);
+                    assert_eq!(item["originalMessageBytes"], oversized_msg.len());
+                    assert_eq!(item["isUnread"], false);
+                    assert!(
+                        item["previewNotice"]
+                            .as_str()
+                            .is_some_and(|s| s.contains("预览"))
+                    );
+                    let preview_msg = item["message"].as_str().unwrap();
+                    assert!(preview_msg.contains("[超长报告]"));
+                    assert!(preview_msg.contains("预览"));
+                } else if id == "cn-newest" {
+                    assert_eq!(item["isUnread"], true);
+                    assert!(item.get("isPreview").is_none());
+                } else if id == "health-01" {
+                    assert_eq!(item["isSystemHealth"], true);
+                }
+                seen_ids.push(id);
+            }
+
+            pages += 1;
+            match &page["nextMessageOffset"] {
+                Value::Null => break,
+                Value::Number(n) => {
+                    let next = n.as_u64().unwrap() as usize;
+                    assert_eq!(next, offset + batch.len());
+                    assert!(next > offset && next < 23);
+                    offset = next;
+                }
+                other => panic!("unexpected nextMessageOffset: {other:?}"),
+            }
+        }
+
+        let mut expected_ids = vec![
+            "cn-newest".to_owned(),
+            "cn-oversized".to_owned(),
+            "health-01".to_owned(),
+        ];
+        for idx in (0..20).rev() {
+            expected_ids.push(format!("cn-{idx:02}"));
+        }
+        assert!(pages >= 3);
+        assert!(saw_oversized_preview);
+        assert_eq!(seen_ids, expected_ids);
+
+        // Stored history remains untouched with the full oversized record.
+        let reloaded = state.store.load().unwrap();
+        assert_eq!(reloaded.messages_oldest_first.len(), 23);
+        let stored_big = reloaded
+            .messages_oldest_first
+            .iter()
+            .find(|r| r.id == "cn-oversized")
+            .unwrap();
+        assert_eq!(stored_big.message.len(), oversized_msg.len());
+
+        // Past-end offsets terminate cleanly without looping.
+        for past in [23usize, 999usize] {
+            let end_page = execute(
+                root,
+                "remote-notifications.state",
+                json!({ "messageOffset": past }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(end_page["messageOffset"], 23);
+            assert!(end_page["nextMessageOffset"].is_null());
+            assert_eq!(end_page["messageTotal"], 23);
+            assert!(end_page["messages"].as_array().unwrap().is_empty());
+        }
+
+        // Invalid messageOffset values fail explicitly.
+        assert!(
+            execute(root, "remote-notifications.state", json!({ "messageOffset": -1 }))
+                .await
+                .is_err()
+        );
+        assert!(
+            execute(root, "remote-notifications.state", json!({ "messageOffset": "1" }))
+                .await
+                .is_err()
+        );
+
+        // Other build_state_payload callers also stay strictly bounded by default.
+        for (cmd, args) in [
+            ("remote-notifications.status", json!({})),
+            ("android-tools.notifications.open-inbox", json!({})),
+            ("remote-notifications.settings.get", json!({})),
+            ("remote-notifications.messages.ack", json!({ "messageId": "" })),
+        ] {
+            let resp = execute(root, cmd, args).await.unwrap();
+            let bytes = serde_json::to_vec(&resp).unwrap();
+            assert!(bytes.len() <= STATE_PAYLOAD_BUDGET_BYTES, "{cmd} exceeded budget");
+            assert!(bytes.len() < HOST_OUTPUT_LIMIT_BYTES, "{cmd} exceeded host limit");
+            assert_eq!(resp["messageOffset"], 0);
+            assert_eq!(resp["messageTotal"], 23);
+            assert!(resp["nextMessageOffset"].is_u64());
+        }
+
+        // Small inbox compatibility: single page, no preview flags, null nextMessageOffset.
+        let small_tmp = TempDir::new("small_compat");
+        let small_root = small_tmp.path();
+        let small_state = root_state(small_root);
+        small_state
+            .store
+            .save_messages(&[
+                RemoteNotificationRecord {
+                    id: "s1".to_owned(),
+                    channel: "default".to_owned(),
+                    message: "[通知] 第一条".to_owned(),
+                    icon: "info".to_owned(),
+                    timestamp: "2026-06-01T01:00:00Z".to_owned(),
+                    server_timestamp: "2026-06-01T01:00:00Z".to_owned(),
+                    ..Default::default()
+                },
+                RemoteNotificationRecord {
+                    id: "s2".to_owned(),
+                    channel: "default".to_owned(),
+                    message: "[通知] 第二条".to_owned(),
+                    icon: "info".to_owned(),
+                    timestamp: "2026-06-01T01:01:00Z".to_owned(),
+                    server_timestamp: "2026-06-01T01:01:00Z".to_owned(),
+                    ..Default::default()
+                },
+            ])
+            .unwrap();
+        let small_page = execute(small_root, "remote-notifications.state", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(small_page["messageOffset"], 0);
+        assert!(small_page["nextMessageOffset"].is_null());
+        assert_eq!(small_page["messageTotal"], 2);
+        assert_eq!(small_page["inboxSummary"]["messageCount"], 2);
+        let small_msgs = small_page["messages"].as_array().unwrap();
+        assert_eq!(small_msgs.len(), 2);
+        assert_eq!(small_msgs[0]["id"], "s2");
+        assert_eq!(small_msgs[1]["id"], "s1");
+        assert!(small_msgs[0].get("isPreview").is_none());
+        assert!(small_msgs[0].get("truncated").is_none());
     }
 }

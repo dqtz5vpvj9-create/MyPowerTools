@@ -5,11 +5,14 @@
 
 .DESCRIPTION
   Takes a directory containing compiled Rust Windows binaries and produces a clean,
-  flat layout root with the 8 required native executables:
+  flat layout root with the 9 required native executables:
     MyPowerTools.exe, mpt-core.exe, mpt.exe, mpt-broker.exe,
-    mpt-remap.exe, mpt-transfer-mcp.exe, mpt-web.exe, mpt-updater.exe
+    mpt-remap.exe, mpt-transfer-mcp.exe, mpt-web.exe, mpt-updater.exe,
+    mpt-maintenance.exe
   Optional executables listed in layout-spec.json (such as mpt-capture.exe) are
-  staged and verified ONLY when present in BinaryDir.
+  staged and verified ONLY when present in BinaryDir. When -MaintenancePackage is
+  supplied, validates its fixed MPTMNT01 envelope against the simultaneously staged
+  mpt-maintenance.exe and stages it as mpt-maintenance.pkg.
 
   Strictly rejects any .NET runtime directory, hostfxr/coreclr/clrjit binary,
   *.runtimeconfig.json, *.deps.json, MyPowerTools.*.dll, or PE executable containing
@@ -28,6 +31,7 @@ param(
     [string]$Repository = 'https://github.com/dqtz5vpvj9-create/MyPowerTools',
     [string]$AssetsDir = '',
     [string]$PublicKeyFile = '',
+    [string]$MaintenancePackage = '',
     [switch]$CreateZip,
     [switch]$SkipManifest,
     [switch]$AllowUnsigned,
@@ -664,6 +668,411 @@ function Copy-FileNoOverwrite {
     }
 }
 
+function Copy-FileBoundedNoOverwrite {
+    param(
+        [Parameter(Mandatory = $true)][string]$SourcePath,
+        [Parameter(Mandatory = $true)][string]$DestinationPath,
+        [Parameter(Mandatory = $true)][int64]$MaxBytes
+    )
+
+    if ($MaxBytes -lt 0L) {
+        throw "MaxBytes must be non-negative: $MaxBytes"
+    }
+    $blockedAttrs = (
+        [IO.FileAttributes]::ReparsePoint -bor
+        [IO.FileAttributes]::Directory -bor
+        [IO.FileAttributes]::Device -bor
+        [IO.FileAttributes]::Offline
+    )
+    $srcAttrs = [IO.File]::GetAttributes($SourcePath)
+    if (($srcAttrs -band $blockedAttrs) -ne 0) {
+        throw "Refusing to copy non-regular or reparse point file ($srcAttrs): $SourcePath"
+    }
+    $inStream = [IO.File]::Open($SourcePath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+    try {
+        $postOpenAttrs = [IO.File]::GetAttributes($SourcePath)
+        if (($postOpenAttrs -band $blockedAttrs) -ne 0) {
+            throw "Refusing to copy non-regular or reparse point file ($postOpenAttrs): $SourcePath"
+        }
+        if ($inStream.Length -gt $MaxBytes) {
+            throw "File exceeds maximum allowed size of $MaxBytes bytes ($($inStream.Length) bytes): $SourcePath"
+        }
+        $outStream = [IO.File]::Open($DestinationPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+        $completed = $false
+        try {
+            $buffer = [byte[]]::new(65536)
+            [int64]$total = 0L
+            while ($true) {
+                $read = $inStream.Read($buffer, 0, $buffer.Length)
+                if ($read -le 0) {
+                    break
+                }
+                if ($read -gt ($MaxBytes - $total)) {
+                    throw "File grew past maximum allowed size of $MaxBytes bytes while copying: $SourcePath"
+                }
+                $outStream.Write($buffer, 0, $read)
+                $total += [int64]$read
+            }
+            $outStream.Flush()
+            $completed = $true
+        }
+        finally {
+            $outStream.Dispose()
+            if (-not $completed) {
+                try { [IO.File]::Delete($DestinationPath) } catch { }
+            }
+        }
+    }
+    finally {
+        $inStream.Dispose()
+    }
+}
+
+function Assert-MaintenanceEnvelope {
+    <#
+      Self-contained structural validator for the MPTMNT01 maintenance package envelope.
+      Wire layout (header = 116 bytes, payload starts at offset 116):
+        [0..8)    ASCII magic 'MPTMNT01'
+        [8..16)   LE u64 sequence/generation (must be > 0)
+        [16..20)  LE u32 payload length (must be > 0, total <= MaxBytes <= 32 MiB)
+        [20..52)  32-byte SHA-256 of payload / mpt-maintenance.exe
+        [52..116) 64-byte non-zero signature (cryptographic verification is done separately)
+        [116..)   exact mpt-maintenance.exe bytes
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][string]$PackagePath,
+        [Parameter(Mandatory = $true)][string]$ExecutablePath,
+        [int64]$MaxBytes = 33554432L
+    )
+
+    $hardMaxBytes = 33554432L
+    $headerSize = 116
+    if ($MaxBytes -lt [int64]$headerSize -or $MaxBytes -gt $hardMaxBytes) {
+        throw "MaxBytes must be between $headerSize and $hardMaxBytes (32 MiB): $MaxBytes"
+    }
+
+    $blockedAttrs = (
+        [IO.FileAttributes]::ReparsePoint -bor
+        [IO.FileAttributes]::Directory -bor
+        [IO.FileAttributes]::Device -bor
+        [IO.FileAttributes]::Offline
+    )
+    $reservedNames = @(
+        'CON', 'PRN', 'AUX', 'NUL',
+        'COM1', 'COM2', 'COM3', 'COM4', 'COM5', 'COM6', 'COM7', 'COM8', 'COM9',
+        'LPT1', 'LPT2', 'LPT3', 'LPT4', 'LPT5', 'LPT6', 'LPT7', 'LPT8', 'LPT9'
+    )
+
+    $inputs = @(
+        @{ Label = 'Maintenance package'; Raw = $PackagePath }
+        @{ Label = 'Maintenance executable'; Raw = $ExecutablePath }
+    )
+    $resolved = @{}
+    foreach ($entry in $inputs) {
+        $label = [string]$entry.Label
+        $rawPath = [string]$entry.Raw
+        if ([string]::IsNullOrWhiteSpace($rawPath)) {
+            throw "${label} path must not be empty or whitespace."
+        }
+        if ($rawPath.IndexOf([char]0) -ge 0) {
+            throw "${label} path must not contain NUL characters."
+        }
+        foreach ($ch in $rawPath.ToCharArray()) {
+            if ([int]$ch -lt 0x20) {
+                throw "${label} path must not contain control characters."
+            }
+        }
+        if ($rawPath.EndsWith('\') -or $rawPath.EndsWith('/')) {
+            throw "Refusing trailing path separator for ${label}: $rawPath"
+        }
+
+        $candidate = $rawPath
+        $slashNorm = $candidate.Replace('/', '\')
+        if ($slashNorm.StartsWith('\\.\', [StringComparison]::Ordinal)) {
+            throw "Refusing device namespace path for ${label}: $rawPath"
+        }
+        if ($slashNorm.StartsWith('\\?\UNC\', [StringComparison]::OrdinalIgnoreCase)) {
+            $candidate = '\\' + $slashNorm.Substring(8)
+        }
+        elseif ($slashNorm.StartsWith('\\?\', [StringComparison]::Ordinal)) {
+            $rest = $slashNorm.Substring(4)
+            if ($rest -notmatch '^[A-Za-z]:[\\/]') {
+                throw "Refusing unsupported extended-length device path for ${label}: $rawPath"
+            }
+            $candidate = $rest
+        }
+        elseif ($IsWindows -and $candidate -match '^[A-Za-z]:(?![\\/])') {
+            throw "Refusing drive-relative path for ${label}: $rawPath"
+        }
+
+        if ($IsWindows) {
+            if ($candidate.StartsWith('\\', [StringComparison]::Ordinal) -or
+                $candidate.Replace('/', '\').StartsWith('\\', [StringComparison]::Ordinal)) {
+                throw "Refusing non-local UNC path for ${label}: $rawPath"
+            }
+            $colonCheck = $candidate
+            if ($candidate.Length -ge 2 -and $candidate[0] -match '[A-Za-z]' -and $candidate[1] -eq ':') {
+                $colonCheck = $candidate.Substring(2)
+            }
+            if ($colonCheck.Contains(':')) {
+                throw "Refusing path containing unexpected colon (alternate data stream) for ${label}: $rawPath"
+            }
+            foreach ($seg in ($candidate -split '[\\/]')) {
+                if ([string]::IsNullOrEmpty($seg) -or $seg -eq '.' -or $seg -eq '..') {
+                    continue
+                }
+                if ($seg.Length -eq 2 -and $seg[0] -match '[A-Za-z]' -and $seg[1] -eq ':') {
+                    continue
+                }
+                if ($seg.EndsWith('.') -or $seg.EndsWith(' ')) {
+                    throw "Refusing path with trailing dot or space segment for ${label}: $rawPath"
+                }
+            }
+        }
+
+        if ([IO.Path]::IsPathFullyQualified($candidate)) {
+            $fullPath = [IO.Path]::GetFullPath($candidate)
+        }
+        else {
+            $baseDir = (Get-Location -PSProvider FileSystem).ProviderPath
+            $fullPath = [IO.Path]::GetFullPath($candidate, $baseDir)
+        }
+        $rootWithSep = [IO.Path]::GetPathRoot($fullPath)
+        $rootTrim = $rootWithSep.TrimEnd('\', '/')
+        if ($fullPath.TrimEnd('\', '/').Equals($rootTrim, [StringComparison]::OrdinalIgnoreCase)) {
+            throw "Refusing filesystem root path for ${label}: $fullPath"
+        }
+
+        $leaf = [IO.Path]::GetFileName($fullPath)
+        if ([string]::IsNullOrWhiteSpace($leaf) -or $leaf -eq '.' -or $leaf -eq '..') {
+            throw "Refusing invalid filename for ${label}: $fullPath"
+        }
+        if ($IsWindows) {
+            if ($fullPath.StartsWith('\\', [StringComparison]::Ordinal)) {
+                throw "Refusing non-local UNC path for ${label}: $fullPath"
+            }
+            if ($leaf.IndexOfAny([char[]]@('<', '>', '"', '|', '?', '*')) -ge 0) {
+                throw "Refusing invalid filename characters for ${label}: $fullPath"
+            }
+            $stem = ($leaf -split '\.', 2)[0]
+            foreach ($reserved in $reservedNames) {
+                if ($stem.Equals($reserved, [StringComparison]::OrdinalIgnoreCase)) {
+                    throw "Refusing reserved Windows device name for ${label}: $fullPath"
+                }
+            }
+            if ($rootWithSep -match '^[A-Za-z]:\\?$') {
+                $driveInfo = [IO.DriveInfo]::new($rootWithSep)
+                if ($driveInfo.DriveType -eq [IO.DriveType]::Network -or
+                    $driveInfo.DriveType -eq [IO.DriveType]::NoRootDirectory -or
+                    $driveInfo.DriveType -eq [IO.DriveType]::Unknown) {
+                    throw "Refusing non-local drive ($($driveInfo.DriveType)) for ${label}: $fullPath"
+                }
+            }
+        }
+
+        $cursor = $fullPath
+        $foundExisting = $false
+        while (-not [string]::IsNullOrEmpty($cursor)) {
+            if ($cursor.TrimEnd('\', '/').Equals($rootTrim, [StringComparison]::OrdinalIgnoreCase)) {
+                break
+            }
+            $entryAttrs = $null
+            $entryExists = $false
+            try {
+                $entryAttrs = [IO.File]::GetAttributes($cursor)
+                $entryExists = $true
+            }
+            catch [IO.FileNotFoundException] { }
+            catch [IO.DirectoryNotFoundException] { }
+            if ($entryExists) {
+                if (($entryAttrs -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+                    throw "Refusing reparse point for ${label}: $cursor (from $fullPath)"
+                }
+                if (-not $IsWindows -and $foundExisting) {
+                    break
+                }
+                $foundExisting = $true
+            }
+            $parent = [IO.Path]::GetDirectoryName($cursor)
+            if ([string]::IsNullOrEmpty($parent) -or $parent.Equals($cursor, [StringComparison]::OrdinalIgnoreCase)) {
+                break
+            }
+            $cursor = $parent
+        }
+
+        $fileAttrs = $null
+        try {
+            $fileAttrs = [IO.File]::GetAttributes($fullPath)
+        }
+        catch [IO.FileNotFoundException] {
+            throw "${label} file does not exist: $fullPath"
+        }
+        catch [IO.DirectoryNotFoundException] {
+            throw "${label} file does not exist: $fullPath"
+        }
+        if (($fileAttrs -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "Refusing reparse point for ${label}: $fullPath"
+        }
+        if (($fileAttrs -band $blockedAttrs) -ne 0) {
+            throw "Refusing non-regular file ($fileAttrs) for ${label}: $fullPath"
+        }
+        if (-not [IO.File]::Exists($fullPath)) {
+            throw "${label} path is not a regular file: $fullPath"
+        }
+
+        $resolved[$label] = $fullPath
+    }
+
+    $pkgFull = [string]$resolved['Maintenance package']
+    $exeFull = [string]$resolved['Maintenance executable']
+
+    $pkgStream = [IO.File]::Open($pkgFull, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+    try {
+        $postPkgAttrs = [IO.File]::GetAttributes($pkgFull)
+        if (($postPkgAttrs -band $blockedAttrs) -ne 0) {
+            throw "Refusing non-regular or reparse point file ($postPkgAttrs) for Maintenance package: $pkgFull"
+        }
+        $exeStream = [IO.File]::Open($exeFull, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+        try {
+            $postExeAttrs = [IO.File]::GetAttributes($exeFull)
+            if (($postExeAttrs -band $blockedAttrs) -ne 0) {
+                throw "Refusing non-regular or reparse point file ($postExeAttrs) for Maintenance executable: $exeFull"
+            }
+
+            [int64]$pkgLength = $pkgStream.Length
+            if ($pkgLength -lt [int64]$headerSize) {
+                throw "Maintenance package is too small ($pkgLength bytes; minimum header is $headerSize bytes): $pkgFull"
+            }
+            if ($pkgLength -gt $MaxBytes) {
+                throw "Maintenance package exceeds maximum allowed size of $MaxBytes bytes ($pkgLength bytes): $pkgFull"
+            }
+
+            $header = [byte[]]::new($headerSize)
+            $headerRead = 0
+            while ($headerRead -lt $headerSize) {
+                $n = $pkgStream.Read($header, $headerRead, $headerSize - $headerRead)
+                if ($n -le 0) {
+                    throw "Maintenance package header is truncated (read $headerRead of $headerSize bytes): $pkgFull"
+                }
+                $headerRead += $n
+            }
+
+            [byte[]]$expectedMagic = [byte[]](0x4D, 0x50, 0x54, 0x4D, 0x4E, 0x54, 0x30, 0x31)
+            for ($i = 0; $i -lt 8; $i++) {
+                if ($header[$i] -ne $expectedMagic[$i]) {
+                    throw "Maintenance package has invalid wire magic (expected 8-byte ASCII 'MPTMNT01'): $pkgFull"
+                }
+            }
+
+            $seqBytes = [byte[]]::new(8)
+            [Array]::Copy($header, 8, $seqBytes, 0, 8)
+            $lenBytes = [byte[]]::new(4)
+            [Array]::Copy($header, 16, $lenBytes, 0, 4)
+            if (-not [BitConverter]::IsLittleEndian) {
+                [Array]::Reverse($seqBytes)
+                [Array]::Reverse($lenBytes)
+            }
+            [uint64]$sequence = [BitConverter]::ToUInt64($seqBytes, 0)
+            if ($sequence -eq ([uint64]0)) {
+                throw "Maintenance package sequence/generation field must be positive (> 0): $pkgFull"
+            }
+            [uint32]$payloadLength = [BitConverter]::ToUInt32($lenBytes, 0)
+            if ($payloadLength -eq ([uint32]0)) {
+                throw "Maintenance package payload length must be positive (> 0): $pkgFull"
+            }
+            [int64]$payloadLength64 = [int64]$payloadLength
+            [int64]$expectedTotalLength = [int64]$headerSize + $payloadLength64
+            if ($expectedTotalLength -gt $MaxBytes) {
+                throw "Maintenance package payload length ($payloadLength64 bytes) exceeds maximum envelope size ($MaxBytes bytes): $pkgFull"
+            }
+            if ($pkgLength -ne $expectedTotalLength) {
+                throw "Maintenance package length mismatch: file is $pkgLength bytes, expected $expectedTotalLength bytes ($headerSize-byte header + $payloadLength64-byte payload)."
+            }
+            if ($exeStream.Length -ne $payloadLength64) {
+                throw "Maintenance executable length ($($exeStream.Length) bytes) does not match envelope payload length ($payloadLength64 bytes)."
+            }
+
+            $signatureNonZero = $false
+            for ($i = 52; $i -lt 116; $i++) {
+                if ($header[$i] -ne 0) {
+                    $signatureNonZero = $true
+                    break
+                }
+            }
+            if (-not $signatureNonZero) {
+                throw "Maintenance package signature field must be non-zero (64 bytes): $pkgFull"
+            }
+
+            $payloadSha = [Security.Cryptography.IncrementalHash]::CreateHash([Security.Cryptography.HashAlgorithmName]::SHA256)
+            try {
+                $pkgBuf = [byte[]]::new(65536)
+                $exeBuf = [byte[]]::new(65536)
+                [int64]$totalPayloadRead = 0L
+                while ($true) {
+                    $pRead = $pkgStream.Read($pkgBuf, 0, $pkgBuf.Length)
+                    if ($pRead -le 0) {
+                        break
+                    }
+                    if ($pRead -gt ($payloadLength64 - $totalPayloadRead)) {
+                        throw "Maintenance package payload grew past declared length ($payloadLength64 bytes) while reading: $pkgFull"
+                    }
+                    $eGot = 0
+                    while ($eGot -lt $pRead) {
+                        $eRead = $exeStream.Read($exeBuf, $eGot, $pRead - $eGot)
+                        if ($eRead -le 0) {
+                            throw "Maintenance executable ended early at offset $($totalPayloadRead + [int64]$eGot) (expected $payloadLength64 bytes): $exeFull"
+                        }
+                        $eGot += $eRead
+                    }
+                    $pkgChunkB64 = [Convert]::ToBase64String($pkgBuf, 0, $pRead)
+                    $exeChunkB64 = [Convert]::ToBase64String($exeBuf, 0, $pRead)
+                    if (-not [string]::Equals($pkgChunkB64, $exeChunkB64, [StringComparison]::Ordinal)) {
+                        throw "Maintenance package payload bytes do not match maintenance executable near offset $totalPayloadRead."
+                    }
+                    $payloadSha.AppendData($pkgBuf, 0, $pRead)
+                    $totalPayloadRead += [int64]$pRead
+                }
+                if ($totalPayloadRead -ne $payloadLength64) {
+                    throw "Maintenance package payload ended early at $totalPayloadRead bytes (expected $payloadLength64 bytes): $pkgFull"
+                }
+                if ($exeStream.Read($exeBuf, 0, 1) -gt 0) {
+                    throw "Maintenance executable grew past declared payload length ($payloadLength64 bytes) while reading: $exeFull"
+                }
+
+                $computedHash = $payloadSha.GetHashAndReset()
+                if ($computedHash.Length -ne 32) {
+                    throw "Unexpected SHA-256 digest length: $($computedHash.Length)"
+                }
+                for ($i = 0; $i -lt 32; $i++) {
+                    if ($computedHash[$i] -ne $header[20 + $i]) {
+                        throw "Maintenance package header SHA-256 does not match payload and maintenance executable bytes."
+                    }
+                }
+                $computedShaHex = [BitConverter]::ToString($computedHash).Replace('-', '').ToLowerInvariant()
+
+                return [pscustomobject]@{
+                    magic = 'MPTMNT01'
+                    sequence = $sequence
+                    payloadOffset = $headerSize
+                    payloadLength = $payloadLength64
+                    payloadSha256 = $computedShaHex
+                    packageLength = $pkgLength
+                }
+            }
+            finally {
+                $payloadSha.Dispose()
+            }
+        }
+        finally {
+            $exeStream.Dispose()
+        }
+    }
+    finally {
+        $pkgStream.Dispose()
+    }
+}
+
 function Write-ZipFromDirectoryNoReparse {
     param(
         [Parameter(Mandatory = $true)][string]$SourceDir,
@@ -796,9 +1205,21 @@ foreach ($exe in $optionalExecutables) {
 $manifestAssetName = [string]$spec.feedAssets.fullManifest
 $zipAssetName = [string]$spec.feedAssets.fullZip
 $feedAssetName = "channel-$Channel.json"
+$maintenanceExeName = 'mpt-maintenance.exe'
+$maintenanceAssetName = 'mpt-maintenance.pkg'
 Assert-SafeSingleFileName -Name $manifestAssetName -Role 'manifest asset'
 Assert-SafeSingleFileName -Name $zipAssetName -Role 'zip asset'
 Assert-SafeSingleFileName -Name $feedAssetName -Role 'channel feed asset'
+Assert-SafeSingleFileName -Name $maintenanceAssetName -Role 'maintenance package asset'
+$reservedRootNames = @($requiredExecutables) + @($optionalExecutables) + @(
+    $manifestAssetName, $zipAssetName, $feedAssetName,
+    'build-provenance.json', 'ota-signing-public-key.txt', 'assets'
+)
+foreach ($reservedRootName in $reservedRootNames) {
+    if ($maintenanceAssetName.Equals($reservedRootName, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Maintenance package asset name '$maintenanceAssetName' collides with reserved layout entry '$reservedRootName'."
+    }
+}
 
 $scriptDirCanonical = Resolve-CanonicalPath -Path $PSScriptRoot
 $specCanonical = Resolve-CanonicalPath -Path $specPath
@@ -844,6 +1265,55 @@ if (-not [string]::IsNullOrWhiteSpace($PublicKeyFile)) {
     $publicKeyCanonical = Resolve-CanonicalPath -Path $publicKeyFull
     if (Test-PathsOverlap -PathA $outputDirCanonical -PathB $publicKeyCanonical) {
         throw "OutputDir must not overlap PublicKeyFile: OutputDir='$outputDirFull' PublicKeyFile='$publicKeyFull'"
+    }
+}
+
+$hasMaintenancePackage = $false
+$maintenancePackageFull = ''
+$maintenancePackageCanonical = ''
+$maintenanceMaxBytes = 33554432L
+if ($PSBoundParameters.ContainsKey('MaintenancePackage') -and -not [string]::IsNullOrEmpty($MaintenancePackage)) {
+    if ([string]::IsNullOrWhiteSpace($MaintenancePackage)) {
+        throw "MaintenancePackage path must not be whitespace."
+    }
+    if ($MaintenancePackage.EndsWith('\') -or $MaintenancePackage.EndsWith('/')) {
+        throw "Refusing trailing path separator for MaintenancePackage file: $MaintenancePackage"
+    }
+    $hasMaintenancePackage = $true
+    $maintenancePackageFull = Resolve-FullPath -Path $MaintenancePackage
+    $maintenancePackageLeaf = [IO.Path]::GetFileName($maintenancePackageFull)
+    Assert-SafeSingleFileName -Name $maintenancePackageLeaf -Role 'MaintenancePackage'
+    Assert-NoReparsePointInExistingPath -Path $maintenancePackageFull -Role 'MaintenancePackage' -CheckAllAncestors:([bool]$IsWindows)
+    $maintenancePackageCanonical = Resolve-CanonicalPath -Path $maintenancePackageFull
+    if ($IsWindows) {
+        if ($maintenancePackageFull.StartsWith('\\', [StringComparison]::Ordinal) -or
+            $maintenancePackageCanonical.StartsWith('\\', [StringComparison]::Ordinal)) {
+            throw "Refusing non-local UNC path for MaintenancePackage: $MaintenancePackage"
+        }
+        $maintenanceDriveRoot = [IO.Path]::GetPathRoot($maintenancePackageCanonical)
+        if (-not [string]::IsNullOrEmpty($maintenanceDriveRoot) -and $maintenanceDriveRoot -match '^[A-Za-z]:\\?$') {
+            $maintenanceDriveInfo = [IO.DriveInfo]::new($maintenanceDriveRoot)
+            if ($maintenanceDriveInfo.DriveType -eq [IO.DriveType]::Network -or
+                $maintenanceDriveInfo.DriveType -eq [IO.DriveType]::NoRootDirectory -or
+                $maintenanceDriveInfo.DriveType -eq [IO.DriveType]::Unknown) {
+                throw "Refusing non-local drive ($($maintenanceDriveInfo.DriveType)) for MaintenancePackage: $MaintenancePackage"
+            }
+        }
+    }
+    if ((Test-IsFilesystemRoot -Path $maintenancePackageFull) -or (Test-IsFilesystemRoot -Path $maintenancePackageCanonical)) {
+        throw "Refusing to use filesystem root as MaintenancePackage: $maintenancePackageFull"
+    }
+    if (Test-PathsOverlap -PathA $outputDirCanonical -PathB $maintenancePackageCanonical) {
+        throw "OutputDir must not overlap MaintenancePackage: OutputDir='$outputDirFull' MaintenancePackage='$maintenancePackageFull'"
+    }
+    if (Test-PathsOverlap -PathA $scriptDirCanonical -PathB $maintenancePackageCanonical) {
+        throw "MaintenancePackage must not overlap packaging script directory: MaintenancePackage='$maintenancePackageFull' ScriptDir='$PSScriptRoot'"
+    }
+    if (Test-PathsOverlap -PathA $specCanonical -PathB $maintenancePackageCanonical) {
+        throw "MaintenancePackage must not overlap layout spec file: MaintenancePackage='$maintenancePackageFull' Spec='$specPath'"
+    }
+    if (-not [string]::IsNullOrEmpty($publicKeyCanonical) -and (Test-PathsOverlap -PathA $publicKeyCanonical -PathB $maintenancePackageCanonical)) {
+        throw "MaintenancePackage must not overlap PublicKeyFile: MaintenancePackage='$maintenancePackageFull' PublicKeyFile='$publicKeyFull'"
     }
 }
 
@@ -924,6 +1394,9 @@ if ($CreateZip) {
         if (-not [string]::IsNullOrEmpty($publicKeyCanonical) -and (Test-PathsOverlap -PathA $siblingCanonical -PathB $publicKeyCanonical)) {
             throw "Planned archive/sidecar path overlaps PublicKeyFile: $siblingPath"
         }
+        if (-not [string]::IsNullOrEmpty($maintenancePackageCanonical) -and (Test-PathsOverlap -PathA $siblingCanonical -PathB $maintenancePackageCanonical)) {
+            throw "Planned archive/sidecar path overlaps MaintenancePackage: $siblingPath"
+        }
         if (Test-PathsOverlap -PathA $siblingCanonical -PathB $scriptDirCanonical) {
             throw "Planned archive/sidecar path overlaps packaging script directory: $siblingPath"
         }
@@ -987,6 +1460,25 @@ if (-not [string]::IsNullOrEmpty($assetsFull)) {
     $null = @(Get-TreeFilesNoReparse -RootPath $assetsFull)
 }
 
+$stagedMaintenanceExeName = ''
+if ($hasMaintenancePackage) {
+    foreach ($exe in (@($requiredExecutables) + @($stagedOptionalExecutables.ToArray()))) {
+        if ($exe.Equals($maintenanceExeName, [StringComparison]::OrdinalIgnoreCase)) {
+            $stagedMaintenanceExeName = $exe
+            break
+        }
+    }
+    if ([string]::IsNullOrEmpty($stagedMaintenanceExeName)) {
+        throw "MaintenancePackage requires '$maintenanceExeName' to be staged simultaneously."
+    }
+    $preflightMaintenanceParams = @{
+        PackagePath = $maintenancePackageFull
+        ExecutablePath = Join-Path $binaryDirFull $stagedMaintenanceExeName
+        MaxBytes = $maintenanceMaxBytes
+    }
+    $null = Assert-MaintenanceEnvelope @preflightMaintenanceParams
+}
+
 $plan = [ordered]@{
     binaryDir = $binaryDirFull
     outputDir = $outputDirFull
@@ -996,6 +1488,8 @@ $plan = [ordered]@{
     dotnetRequired = $false
     executables = $requiredExecutables
     optionalExecutablesStaged = $stagedOptionalExecutables.ToArray()
+    maintenancePackageStaged = $hasMaintenancePackage
+    maintenancePackageAsset = if ($hasMaintenancePackage) { $maintenanceAssetName } else { '' }
     createZip = $CreateZip.IsPresent
     skipManifest = $SkipManifest.IsPresent
     allowUnsignedFeed = $AllowUnsigned.IsPresent
@@ -1092,6 +1586,26 @@ try {
         Write-Utf8NoBomNew -Path (Join-Path $stageTemp 'ota-signing-public-key.txt') -Content "$publicKeyHex`n"
     }
 
+    $stagedMaintenanceInfo = $null
+    $stagedMaintenancePkgSha = ''
+    if ($hasMaintenancePackage) {
+        $dstMaintenancePkg = Join-Path $stageTemp $maintenanceAssetName
+        $dstMaintenanceExe = Join-Path $stageTemp $stagedMaintenanceExeName
+        $copyMaintenanceParams = @{
+            SourcePath = $maintenancePackageFull
+            DestinationPath = $dstMaintenancePkg
+            MaxBytes = $maintenanceMaxBytes
+        }
+        Copy-FileBoundedNoOverwrite @copyMaintenanceParams
+        $stagedMaintenanceParams = @{
+            PackagePath = $dstMaintenancePkg
+            ExecutablePath = $dstMaintenanceExe
+            MaxBytes = $maintenanceMaxBytes
+        }
+        $stagedMaintenanceInfo = Assert-MaintenanceEnvelope @stagedMaintenanceParams
+        $stagedMaintenancePkgSha = Get-Sha256Lower -Path $dstMaintenancePkg
+    }
+
     # Re-verify zero .NET artifacts and zero reparse points inside the staged layout.
     Assert-NoDotNetArtifacts -RootPath $stageTemp
 
@@ -1109,6 +1623,20 @@ try {
         layout = 'flat-root-executables'
         executables = $exeEntries.ToArray()
         optionalExecutablesStaged = $stagedOptionalExecutables.ToArray()
+    }
+    if ($hasMaintenancePackage) {
+        $provenance['maintenancePackage'] = [ordered]@{
+            name = $maintenanceAssetName
+            length = [long]$stagedMaintenanceInfo.packageLength
+            sha256 = $stagedMaintenancePkgSha
+            format = $stagedMaintenanceInfo.magic
+            sequence = $stagedMaintenanceInfo.sequence
+            payloadExecutable = $stagedMaintenanceExeName
+            payloadOffset = [int]$stagedMaintenanceInfo.payloadOffset
+            payloadLength = [long]$stagedMaintenanceInfo.payloadLength
+            payloadSha256 = $stagedMaintenanceInfo.payloadSha256
+            signatureVerified = $false
+        }
     }
     Write-Utf8NoBomNew -Path (Join-Path $stageTemp 'build-provenance.json') -Content ($provenance | ConvertTo-Json -Depth 6)
 
@@ -1207,7 +1735,7 @@ try {
     $stageTempMoved = $true
 
     $succeeded = $true
-    [ordered]@{
+    $outputSummary = [ordered]@{
         success = $true
         outputDir = $outputDirFull
         version = $Version
@@ -1217,12 +1745,19 @@ try {
         executableCount = $exeEntries.Count
         requiredExecutableCount = $requiredExecutables.Count
         optionalExecutablesStaged = $stagedOptionalExecutables.ToArray()
+        maintenancePackageStaged = $hasMaintenancePackage
         manifestSha256 = $manifestSha256
         zipPath = $zipPath
         zipSha256 = $zipSha256
         zipSize = $zipSize
         unsignedFeedPath = $feedPath
-    } | ConvertTo-Json -Depth 5
+    }
+    if ($hasMaintenancePackage) {
+        $outputSummary['maintenancePackageAsset'] = $maintenanceAssetName
+        $outputSummary['maintenancePackageLength'] = [long]$stagedMaintenanceInfo.packageLength
+        $outputSummary['maintenancePackageSha256'] = $stagedMaintenancePkgSha
+    }
+    $outputSummary | ConvertTo-Json -Depth 5
 }
 catch {
     for ($i = $createdSiblingFiles.Count - 1; $i -ge 0; $i--) {
