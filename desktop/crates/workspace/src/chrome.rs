@@ -19,8 +19,8 @@ pub(crate) const STATUS_BAR_HEIGHT: f32 = 28.0;
 pub(crate) const AUTO_COLLAPSE_WIDTH: f32 = 820.0;
 pub(crate) const HARD_COLLAPSE_WIDTH: f32 = 620.0;
 
-const MAX_SIDEBAR_FAVORITES: usize = 8;
-const MAX_SIDEBAR_RECENT: usize = 5;
+const MAX_SIDEBAR_FAVORITES: usize = 20;
+const MAX_SIDEBAR_RECENT: usize = 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NavGroup {
