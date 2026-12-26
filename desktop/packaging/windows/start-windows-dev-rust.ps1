@@ -8,6 +8,7 @@ param(
     [switch]$NoRestore,
     [switch]$ReplaceCurrent,
     [switch]$RollbackRust,
+    [switch]$RepairRustComponents,
     [string]$RustTargetDir,
     [switch]$NoOpenShell
 )
@@ -24,6 +25,10 @@ if (-not $IsWindows -or $MyInvocation.ScriptName -ne $startScript -or
 $desktop = Join-Path $root 'desktop'
 $live = Join-Path $env:LOCALAPPDATA 'Programs\MyPowerTools'
 $transaction = Join-Path $PSScriptRoot 'switch-windows-runtime.ps1'
+if ($RepairRustComponents) {
+    & $transaction -SyncedSource $SyncedSource -RepairComponents
+    return
+}
 if ($ReplaceCurrent -or $RollbackRust) {
     if ($NoOpenShell) { throw 'The live switch requires a desktop readiness check.' }
     if ($RollbackRust) {

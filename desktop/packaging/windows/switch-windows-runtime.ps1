@@ -4,6 +4,7 @@
 param(
     [Parameter(Mandatory)][psobject]$SyncedSource,
     [string]$Staged,
+    [switch]$RepairComponents,
     [switch]$Rollback
 )
 Set-StrictMode -Version Latest
@@ -53,9 +54,13 @@ function Move-InstallTree([string]$Source, [string]$Destination) {
     $movedItems = [Collections.Generic.List[string]]::new()
     $items = @('MyPowerTools.exe','mpt.exe','mpt-core.exe','mpt-transfer-mcp.exe','mpt-remap.exe',
         'mpt-web.exe','mpt-updater.exe','mpt-broker.exe','mpt-capture.exe','Cli','TransferMcpCLI',
-        'TransferMcp\Server','build-provenance.json','dev-update.manifest.json',
-        'ServiceManager','Runner','Shell','InputRemap','Broker','service-units','modules','Runtimes')
-    $items += @(Get-ChildItem -LiteralPath $Source -Directory -Filter 'Shell.bak-*' | Select-Object -ExpandProperty Name)
+        'TransferMcp\Server','build-provenance.json','dev-update.manifest.json')
+    # Shared interpreter assets belong to the installation, not a particular
+    # build. Keep their absolute paths stable, including during rollback.
+    if (!(Test-IsNative $Source)) {
+        $items += @('ServiceManager','Runner','Shell','InputRemap','Broker','service-units','modules')
+        $items += @(Get-ChildItem -LiteralPath $Source -Directory -Filter 'Shell.bak-*' | Select-Object -ExpandProperty Name)
+    }
     function Move-Component([string]$From, [string]$To, [string]$Name) {
         $src = [IO.Path]::GetFullPath((Join-Path $From $Name))
         $dst = [IO.Path]::GetFullPath((Join-Path $To $Name))
@@ -74,7 +79,7 @@ function Move-InstallTree([string]$Source, [string]$Destination) {
             if (!(Test-Path -LiteralPath (Join-Path $Source $name))) {continue}
             try { Move-Component $Source $Destination $name }
             catch {
-                if ($Source -eq $live -and $name -in 'modules','Runtimes','Broker','InputRemap','service-units') {
+                if ($Source -eq $live -and $name -in 'modules','Broker','InputRemap','service-units') {
                     Write-Warning "Inactive support directory held open: $name"
                     continue
                 }
@@ -233,6 +238,27 @@ function Backup-Profile([string]$To) {
         }
     }
 }
+function Read-NativeUnits {
+    $probe = [Diagnostics.ProcessStartInfo]::new()
+    $probe.FileName = Join-Path $live 'mpt.exe'
+    $probe.UseShellExecute = $false
+    $probe.CreateNoWindow = $true
+    $probe.RedirectStandardOutput = $true
+    $probe.StandardOutputEncoding = [Text.Encoding]::UTF8
+    foreach ($arg in @('service','list','--data-root',$data,'--json')) { $probe.ArgumentList.Add($arg) }
+    $reader = [Diagnostics.Process]::Start($probe)
+    try {
+        $read = $reader.StandardOutput.ReadToEndAsync()
+        if (!$reader.WaitForExit(5000)) { $reader.Kill(); return }
+        $raw = $read.GetAwaiter().GetResult()
+        if ($reader.ExitCode -eq 0 -and $raw) { $raw | ConvertFrom-Json }
+    } finally { $reader.Dispose() }
+}
+function Get-HealthyUnits($Services) {
+    $Services | Where-Object {
+        $_.running -and $_.state -eq 'Active' -and $_.generation -gt 0 -and !$_.lastError
+    } | Select-Object -ExpandProperty unitId
+}
 function Start-Checked([bool]$Native, [string[]]$Units=@()) {
     $timer = [Diagnostics.Stopwatch]::StartNew()
     if (!$Native -and !(Get-OwnedProcess $live | Where-Object ProcessName -eq 'MyPowerTools.ServiceManager')) {
@@ -240,6 +266,7 @@ function Start-Checked([bool]$Native, [string[]]$Units=@()) {
     }
     $p = Start-Installed 'MyPowerTools.exe' @('--data-root',$data)
     $firstWindow = $null
+    $requested = @{}
     do {
         $w = if ($Native) { 'MyPowerTools' } else { 'MyPowerTools.Shell.Avalonia' }
         $b = if ($Native) { 'mpt-core' } else { 'MyPowerTools.Runner' }
@@ -248,22 +275,18 @@ function Start-Checked([bool]$Native, [string[]]$Units=@()) {
         $core = Get-Process -Name $b -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $session -and $_.Path -like "$live\*" } | Select-Object -First 1
         if ($shell -and $core) {
             if (!$Native) { Write-Host "Restored desktop $($shell.Id) runner $($core.Id)"; return }
-            $probe = [Diagnostics.ProcessStartInfo]::new()
-            $probe.FileName = Join-Path $live 'mpt.exe'
-            $probe.UseShellExecute = $false
-            $probe.CreateNoWindow = $true
-            $probe.RedirectStandardOutput = $true
-            $probe.StandardOutputEncoding = [Text.Encoding]::UTF8
-            foreach ($arg in @('service','list','--data-root',$data,'--json')) { $probe.ArgumentList.Add($arg) }
-            $reader = [Diagnostics.Process]::Start($probe)
-            $raw = $reader.StandardOutput.ReadToEnd()
-            $reader.WaitForExit()
-            $ok = $reader.ExitCode -eq 0
-            $reader.Dispose()
-            if ($ok -and $raw) {
-                $services = @($raw | ConvertFrom-Json)
-                $running = @($services | Where-Object running | Select-Object -ExpandProperty unitId)
+            $services = @(Read-NativeUnits)
+            if ($services.Count) {
+                $running = @(Get-HealthyUnits $services)
                 $missing = @($Units | Where-Object {$_ -notin $running})
+                foreach ($service in $services) {
+                    $id = $service.unitId
+                    if ($id -in $missing -and !$service.autostart -and !$service.running -and
+                        $id -match '^[a-z0-9.-]+\.service$' -and !$requested.ContainsKey($id)) {
+                        $requested[$id] = $true
+                        Start-Installed 'mpt.exe' @('service','start',$id,'--data-root',$data,'--json') -Wait
+                    }
+                }
                 if (!$missing.Count -and $shell.Responding) {
                     Write-Host "Desktop ready session $session window $($shell.Id) core $($core.Id) firstWindowMs $firstWindow readyMs $($timer.ElapsedMilliseconds) active $($running -join ',')"
                     return
@@ -328,6 +351,68 @@ function Set-InitialUnits([string[]]$Active) {
 function Test-IsNative([string]$Directory) {
     return [IO.File]::Exists((Join-Path $Directory 'mpt-core.exe')) -and [IO.File]::Exists((Join-Path $Directory 'mpt.exe'))
 }
+function Test-RuntimeLayout([string]$Directory) {
+    Assert-LocalEntry $Directory
+    $required = @('Python312\python.exe','Doubao\.venv\Scripts\python.exe',
+        'Doubao\.venv\Scripts\mcp-server.exe','Doubao\tool_server\main.py','Doubao\tool_server\config.toml',
+        'Doubao\mcp_server\src\mcp_server\main.py','Doubao\planner\src\planner\app.py',
+        'Doubao\planner\config.toml','SmartBird\py_modules\logging_lib.py')
+    foreach ($file in $required) {
+        $item = $Directory
+        foreach ($segment in $file.Split('\')) {
+            $item = Join-Path $item $segment
+            Assert-LocalEntry $item
+        }
+        if (![IO.File]::Exists($item) -or (Get-Item -LiteralPath $item).Length -lt 1) {
+            throw "Incomplete runtime asset $file"
+        }
+    }
+}
+function Restore-SharedRuntime($Record) {
+    $destination = Join-Path $live 'Runtimes'
+    if (Test-Path -LiteralPath $destination) {
+        Test-RuntimeLayout $destination
+        Write-Host 'Shared runtime already present and verified.'
+        return
+    }
+    $seen = @{}
+    while ($Record) {
+        $key = $Record.key
+        if ($key -cnotmatch '^[a-f0-9]{32}$' -or $seen.ContainsKey($key)) { throw 'Invalid recovery chain' }
+        $seen[$key] = $true
+        $backup = Join-Path $parent ('MyPowerTools.previous-' + $key)
+        Assert-InstallPath $backup
+        $source = Join-Path $backup 'Runtimes'
+        if (Test-Path -LiteralPath $source) {
+            $saved = Join-Path $recovery $key
+            Assert-LocalEntry $saved
+            $proof = Join-Path $saved 'transaction.json'
+            Assert-LocalEntry $proof
+            $receipt = Get-Content -Raw -LiteralPath $proof | ConvertFrom-Json -AsHashtable
+            if ($receipt.key -cne $key -or $receipt.sourceCommit -cne $Record.sourceCommit) {
+                throw 'Runtime origin does not match the recovery record'
+            }
+            Test-RuntimeLayout $source
+            foreach ($item in Get-ChildItem -LiteralPath $source -Force) {
+                if ($item.Name -notin 'Doubao','Python312','SmartBird','README.dev-placeholder.txt') {
+                    throw 'Unexpected shared runtime entry'
+                }
+                Assert-LocalEntry $item.FullName
+            }
+            # Same-volume rename is atomic, refuses replacement, and restores
+            # the shared location used by the original version on rollback.
+            [IO.Directory]::Move($source,$destination)
+            try { Test-RuntimeLayout $destination } catch {
+                [IO.Directory]::Move($destination,$source)
+                throw
+            }
+            Write-Host "Verified shared runtime recovered from $key."
+            return
+        }
+        $Record = $Record.prior
+    }
+    throw 'Could not locate the recorded runtime assets'
+}
 $lease = [IO.File]::Open((Join-Path $recovery 'install.lock'),'OpenOrCreate','ReadWrite','None')
 try {
     $previous = $null
@@ -336,6 +421,11 @@ try {
         $previous = Get-Content -Raw -LiteralPath $journal | ConvertFrom-Json -AsHashtable
     }
     $native = Test-IsNative $live
+    if ($RepairComponents) {
+        if (!$native -or !$previous -or $Rollback -or $Staged) { throw 'Expected a live native installation' }
+        Restore-SharedRuntime $previous
+        return
+    }
     $ota = Get-LegacyOta
     if ($Rollback) {
         if (!$previous -or !$native -or $previous.key -notmatch '^[0-9a-f]{32}$') { throw 'No active Rust transaction to roll back.' }
@@ -385,6 +475,11 @@ try {
     foreach ($link in $links) { [IO.File]::Copy($link.FullName,(Join-Path $saved ([IO.Path]::GetFileName($link.FullName)))) }
     $active = @()
     $wasMcp = @(Get-OwnedProcess $live | Where-Object ProcessName -in 'MyPowerTools.TransferMcp','mpt-transfer-mcp').Count -gt 0
+    if ($native -and @(Get-OwnedProcess $live | Where-Object ProcessName -eq 'mpt-core').Count) {
+        $services = @(Read-NativeUnits)
+        if (!$services.Count) { throw 'Could not read the active services before updating' }
+        $active = @(Get-HealthyUnits $services)
+    }
     if (!$native) {
         foreach ($p in Get-OwnedProcess $live) {
             if ($p.ProcessName -in 'AdbForwarder.Service','RemoteNotifications.Service','ScreenEase.Service') {
@@ -458,7 +553,10 @@ try {
         Set-LaunchInfo $run
         Restore-Links $saved
         if ($pausedOta) { $ota.Enabled = $true }
-        Start-Checked $native
+        Start-Checked $native $active
+        if ($native -and $wasMcp -and (Test-Path -LiteralPath (Join-Path $live 'TransferMcp\http.token'))) {
+            $null = Start-Installed 'mpt-transfer-mcp.exe'
+        }
         throw $failure
     }
 } finally { $lease.Dispose() }
