@@ -963,8 +963,29 @@ fn host_control_additive_fields_preserve_legacy_compatibility() {
     });
     assert_eq!(full_diag.encode_to_vec(), additive_diag);
 
-    let mut future_diag = additive_diag;
-    future_diag.extend_from_slice(&[0xa8, 0x01, 0x01]); // 21: unknown future varint
+    // Field 21 is now a length-delimited resource sample. Keep the exact old
+    // payload checks above, including absence of this field for older senders.
+    let mut with_resources = additive_diag;
+    with_resources.extend_from_slice(&[
+        0xaa, 0x01, 0x0a, // 21: core_resources, length 10
+        0x08, 0x2a, // pid = 42
+        0x10, 0x00, // private_bytes = present zero
+        0x18, 0x02, // resident_bytes
+        0x20, 0x03, // cpu_time_us
+        0x28, 0x04, // physical_footprint_bytes
+    ]);
+    full_diag.core_resources = Some(mpt_protocol::host::RuntimeResourceSample {
+        pid: 42,
+        private_bytes: Some(0),
+        resident_bytes: Some(2),
+        cpu_time_us: Some(3),
+        physical_footprint_bytes: Some(4),
+    });
+    assert_eq!(full_diag.encode_to_vec(), with_resources);
+    assert_eq!(RuntimeDiagnostics::decode(with_resources.as_slice()).unwrap(), full_diag);
+
+    let mut future_diag = with_resources;
+    future_diag.extend_from_slice(&[0xc0, 0x3e, 0x01]); // 1000: unknown future varint
     assert_eq!(
         RuntimeDiagnostics::decode(future_diag.as_slice()).unwrap(),
         full_diag

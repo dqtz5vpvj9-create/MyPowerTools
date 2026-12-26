@@ -4,9 +4,11 @@
 //! `relay-account.json`, `cloud-accounts.json`, `assistant/assistant.json`) are never
 //! overwritten or silently reset — errors always report the offending path.
 
+use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, LazyLock, Mutex as StdMutex, Weak};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
@@ -20,7 +22,7 @@ use crate::models::{
     CloudAccountState, CloudPayloadMapping, OwnDevice, PROVENANCE_LOCAL_DEVICE,
     PROVENANCE_LOCAL_SHARED, PublishEntry, RelayAccount,
 };
-use crate::redact::{new_item_id, write_file_atomic};
+use crate::redact::{new_id_hex_32, new_item_id, write_file_atomic};
 use crate::validation::{
     MAX_PAYLOAD_BYTES, is_image_name, partial_path, sweep_partials_recursive, validate_device_id,
     validate_file_name, validate_item_id, validate_message_text,
@@ -370,7 +372,7 @@ pub struct AssistantStore {
     pub sync_gate: Arc<Mutex<()>>,
     state_gate: Arc<Mutex<()>>,
     bypass_cache: bool,
-    swept: AtomicBool,
+    swept: Arc<AtomicBool>,
     cache: StdMutex<Option<AssistantState>>,
 }
 
@@ -387,7 +389,7 @@ impl AssistantStore {
             sync_gate: Arc::new(Mutex::new(())),
             state_gate: Arc::new(Mutex::new(())),
             bypass_cache: false,
-            swept: AtomicBool::new(false),
+            swept: Arc::new(AtomicBool::new(false)),
             cache: StdMutex::new(None),
         }
     }
@@ -400,6 +402,7 @@ impl AssistantStore {
         sync_gate: Arc<Mutex<()>>,
         bypass_cache: bool,
     ) -> Self {
+        self.swept = shared_swept_flag(&state_gate);
         self.state_gate = state_gate;
         self.sync_gate = sync_gate;
         self.bypass_cache = bypass_cache;
@@ -784,11 +787,10 @@ impl AssistantStore {
     }
 
     async fn read_inner(&self, recover_in_flight: bool) -> Result<(AssistantState, bool)> {
-        if !self.path.exists() {
+        let Some(raw) = read_state_bytes(&self.path).await? else {
             return Ok((AssistantState::default(), false));
-        }
-        let raw = tokio::fs::read_to_string(&self.path).await?;
-        let mut state: AssistantState = serde_json::from_str(&raw).map_err(|_| {
+        };
+        let mut state: AssistantState = serde_json::from_slice(&raw).map_err(|_| {
             anyhow::anyhow!(
                 "助手会话文件已损坏，未做任何修改：{}。请修复或重命名该文件后重新加载工具。",
                 self.path.display()
@@ -918,8 +920,145 @@ impl AssistantStore {
 
     async fn write_inner(&self, state: &AssistantState) -> Result<()> {
         let bytes = serde_json::to_vec(state).context("序列化助手状态失败。")?;
-        write_file_atomic(&self.path, ".tmp", &bytes).await
+        write_state_atomic(&self.path, bytes).await
     }
+}
+
+const WINDOWS_IO_RETRY_DELAYS_MS: &[u64] = &[
+    2, 4, 6, 8, 10, 15, 20, 25, 30, 40, 50, 50, 50, 50, 50, 100, 100, 100, 100, 100,
+];
+
+#[cfg(windows)]
+fn is_transient_windows_io_error(err: &std::io::Error) -> bool {
+    matches!(err.raw_os_error(), Some(5 | 32 | 33)) || err.kind() == ErrorKind::PermissionDenied
+}
+
+#[cfg(not(windows))]
+fn is_transient_windows_io_error(_err: &std::io::Error) -> bool {
+    false
+}
+
+/// Shares the once-per-session recovery marker across `AssistantStore` instances bound to the
+/// same `state_gate`, preventing an unloaded sibling store from demoting a live `Sending` or
+/// `Downloading` item back to `Queued`/`Stored`. Keyed by live `Weak::upgrade()` + `Arc::ptr_eq`
+/// so a freed gate address can never be reused for a restarted store.
+fn shared_swept_flag(state_gate: &Arc<Mutex<()>>) -> Arc<AtomicBool> {
+    static FLAGS: LazyLock<StdMutex<Vec<(Weak<Mutex<()>>, Arc<AtomicBool>)>>> =
+        LazyLock::new(|| StdMutex::new(Vec::new()));
+    let mut flags = FLAGS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut found = None;
+    flags.retain(|(weak, flag)| match weak.upgrade() {
+        Some(live) => {
+            if Arc::ptr_eq(&live, state_gate) {
+                found = Some(Arc::clone(flag));
+            }
+            true
+        }
+        None => false,
+    });
+    if let Some(existing) = found {
+        return existing;
+    }
+    let fresh = Arc::new(AtomicBool::new(false));
+    flags.push((Arc::downgrade(state_gate), Arc::clone(&fresh)));
+    fresh
+}
+
+/// Reads `assistant.json` without using `Path::exists()` (which swallows Windows sharing/access
+/// errors as `false`), returning `Ok(None)` only for `ErrorKind::NotFound` and retrying transient
+/// Windows reader/writer locks.
+async fn read_state_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
+    let target = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let mut attempt = 0usize;
+        loop {
+            match std::fs::read(&target) {
+                Ok(bytes) => return Ok(Some(bytes)),
+                Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+                Err(err)
+                    if is_transient_windows_io_error(&err)
+                        && attempt < WINDOWS_IO_RETRY_DELAYS_MS.len() =>
+                {
+                    std::thread::sleep(Duration::from_millis(WINDOWS_IO_RETRY_DELAYS_MS[attempt]));
+                    attempt += 1;
+                }
+                Err(err) => {
+                    return Err(err)
+                        .with_context(|| format!("无法读取助手会话文件：{}", target.display()));
+                }
+            }
+        }
+    })
+    .await
+    .context("读取助手会话文件任务异常终止。")?
+}
+
+/// Atomically persists `assistant.json` via a unique sibling `.tmp` file inside one blocking task
+/// so the temporary handle is flushed, fsynced, and closed synchronously before `rename`, and
+/// retries transient Windows sharing/access violations during replacement.
+async fn write_state_atomic(path: &Path, bytes: Vec<u8>) -> Result<()> {
+    let nonce = new_id_hex_32()?;
+    let target = path.to_path_buf();
+    let mut tmp_name = target
+        .file_name()
+        .context("助手状态文件路径无效。")?
+        .to_os_string();
+    tmp_name.push(format!(".{nonce}.tmp"));
+    let tmp = target.with_file_name(tmp_name);
+    tokio::task::spawn_blocking(move || {
+        if let Some(parent) = target.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .with_context(|| format!("无法创建目录：{}", parent.display()))?;
+            }
+        }
+        let mut created = false;
+        let write_res: Result<()> = (|| {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)
+                .with_context(|| format!("无法创建临时文件：{}", tmp.display()))?;
+            created = true;
+            file.write_all(&bytes)
+                .with_context(|| format!("写入临时文件失败：{}", tmp.display()))?;
+            file.flush()
+                .with_context(|| format!("刷新临时文件失败：{}", tmp.display()))?;
+            file.sync_all()
+                .with_context(|| format!("刷盘临时文件失败：{}", tmp.display()))?;
+            drop(file);
+            let mut attempt = 0usize;
+            loop {
+                match std::fs::rename(&tmp, &target) {
+                    Ok(()) => return Ok(()),
+                    Err(err)
+                        if is_transient_windows_io_error(&err)
+                            && attempt < WINDOWS_IO_RETRY_DELAYS_MS.len() =>
+                    {
+                        std::thread::sleep(Duration::from_millis(
+                            WINDOWS_IO_RETRY_DELAYS_MS[attempt],
+                        ));
+                        attempt += 1;
+                    }
+                    Err(err) => {
+                        return Err(err).with_context(|| {
+                            format!(
+                                "无法原子替换文件：{} -> {}",
+                                tmp.display(),
+                                target.display()
+                            )
+                        });
+                    }
+                }
+            }
+        })();
+        if write_res.is_err() && created {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        write_res
+    })
+    .await
+    .context("持久化助手状态任务异常终止。")?
 }
 
 fn new_outgoing_item(

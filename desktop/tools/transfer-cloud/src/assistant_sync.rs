@@ -1556,4 +1556,172 @@ mod tests {
             AssistantItemState::Stored
         );
     }
+
+    #[tokio::test]
+    async fn publish_commit_survives_unswept_sibling_and_windows_reader_lock() {
+        let dir = TempDir::new("publish-win-lock");
+        let assistant_dir = dir.0.join("assistant");
+        let state_gate = Arc::new(Mutex::new(()));
+        let sync_gate = Arc::new(Mutex::new(()));
+        let store = Arc::new(
+            AssistantStore::new(assistant_dir.clone()).with_shared_gates(
+                Arc::clone(&state_gate),
+                Arc::clone(&sync_gate),
+                true,
+            ),
+        );
+        // Deliberately leave `sibling` unloaded until `store` is mid-flight in Sending.
+        let sibling = Arc::new(
+            AssistantStore::new(assistant_dir.clone()).with_shared_gates(
+                Arc::clone(&state_gate),
+                Arc::clone(&sync_gate),
+                true,
+            ),
+        );
+        let identity = AssistantIdentity {
+            device_id: "pc-local".to_string(),
+            name: "Local PC".to_string(),
+            conversation_id: "self-b3e8cc6d".to_string(),
+        };
+        store.configure(identity.clone()).await.unwrap();
+        let created = store
+            .enqueue(&identity, Some("hello shared relay"), &[], None)
+            .await
+            .unwrap();
+        let item = created[0].clone();
+        let item_id = item.id.clone();
+
+        let publish_calls = Arc::new(AtomicUsize::new(0));
+        let calls_hook = Arc::clone(&publish_calls);
+        let sibling_hook = Arc::clone(&sibling);
+        let assistant_dir_hook = assistant_dir.clone();
+        let reader_handle: Arc<std::sync::Mutex<Option<std::thread::JoinHandle<()>>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let reader_hook = Arc::clone(&reader_handle);
+
+        let hooks = AssistantSyncHooks {
+            cloud_publisher: Some(Arc::new(move |manifest, _payload, _ct| {
+                let calls = Arc::clone(&calls_hook);
+                let sibling = Arc::clone(&sibling_hook);
+                let assistant_dir = assistant_dir_hook.clone();
+                let reader_slot = Arc::clone(&reader_hook);
+                Box::pin(async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    let id = manifest.id.clone();
+
+                    // Un-swept sibling sharing state_gate must NOT demote live Sending back to Queued.
+                    let sibling_state = sibling.load().await?;
+                    assert_eq!(
+                        sibling_state.find(&id).unwrap().state,
+                        AssistantItemState::Sending
+                    );
+                    sibling
+                        .mutate(|s| {
+                            let live = s.find_mut(&id).unwrap();
+                            assert_eq!(live.state, AssistantItemState::Sending);
+                            live.receipt_checked_at = Some(Utc::now());
+                        })
+                        .await?;
+
+                    let state_path = assistant_dir.join("assistant.json");
+                    let disk_json: serde_json::Value =
+                        serde_json::from_slice(&std::fs::read(&state_path)?)?;
+                    let disk_state = disk_json["items"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|v| v["id"] == id)
+                        .unwrap()["state"]
+                        .as_str()
+                        .unwrap();
+                    assert_eq!(disk_state, "sending");
+
+                    // Hold a FILE_SHARE_READ-only handle across the Sending -> Stored rename on Windows.
+                    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+                    let handle = std::thread::spawn(move || {
+                        let file = {
+                            #[cfg(windows)]
+                            {
+                                use std::os::windows::fs::OpenOptionsExt;
+                                const FILE_SHARE_READ: u32 = 0x0000_0001;
+                                std::fs::OpenOptions::new()
+                                    .read(true)
+                                    .share_mode(FILE_SHARE_READ)
+                                    .open(&state_path)
+                                    .unwrap()
+                            }
+                            #[cfg(not(windows))]
+                            {
+                                std::fs::File::open(&state_path).unwrap()
+                            }
+                        };
+                        ready_tx.send(()).unwrap();
+                        std::thread::sleep(Duration::from_millis(20));
+                        drop(file);
+                    });
+                    ready_rx.await.unwrap();
+                    *reader_slot.lock().unwrap() = Some(handle);
+                    Ok(true)
+                })
+            })),
+            ..Default::default()
+        };
+
+        let client = OpenListClient::new("http://127.0.0.1:1/dav/", "u", "p").unwrap();
+        let sync = AssistantSync::new(
+            Arc::clone(&store),
+            client,
+            AssistantSyncLimits::default(),
+            hooks,
+        );
+        let cancel = CancellationToken::new();
+        sync.publish_item(&identity, &item, &cancel).await.unwrap();
+
+        let join = reader_handle.lock().unwrap().take().unwrap();
+        join.join().unwrap();
+
+        assert_eq!(publish_calls.load(Ordering::SeqCst), 1);
+        for candidate in [store.load().await.unwrap(), sibling.load().await.unwrap()] {
+            let committed = candidate.find(&item_id).unwrap();
+            assert_eq!(committed.state, AssistantItemState::Stored);
+            assert_eq!(committed.attempts, 0);
+            assert!(committed.error.is_none());
+            assert!(committed.receipt_checked_at.is_some());
+        }
+        let disk_json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(assistant_dir.join("assistant.json")).unwrap())
+                .unwrap();
+        let disk_item = disk_json["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["id"] == item_id)
+            .unwrap();
+        assert_eq!(disk_item["state"], "stored");
+        assert_eq!(disk_item["attempts"], 0);
+        assert!(disk_item["error"].is_null());
+        assert!(
+            !std::fs::read_dir(&assistant_dir)
+                .unwrap()
+                .any(|e| e.unwrap().file_name().to_string_lossy().ends_with(".tmp"))
+        );
+
+        // Fresh state_gate (simulated restart) still recovers stuck Sending back to Queued.
+        store
+            .mutate(|s| {
+                s.find_mut(&item_id).unwrap().state = AssistantItemState::Sending;
+            })
+            .await
+            .unwrap();
+        let restarted = AssistantStore::new(assistant_dir).with_shared_gates(
+            Arc::new(Mutex::new(())),
+            Arc::new(Mutex::new(())),
+            true,
+        );
+        let recovered = restarted.load().await.unwrap();
+        assert_eq!(
+            recovered.find(&item_id).unwrap().state,
+            AssistantItemState::Queued
+        );
+    }
 }
